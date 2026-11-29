@@ -39,30 +39,45 @@ pub enum StoreConfig {
     Memory,
 }
 
+/// The automatic partition evidence the readiness call may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Estimate {
+    /// The bottom price-law work estimate. The default on every network; only
+    /// mainnet uses it, because test networks permit minimum-difficulty
+    /// blocks.
+    PowerLaw,
+    /// No automatic estimate. A call that tests the estimate returns
+    /// `PartitionUnchecked`; the caller uses the trusted call.
+    Disabled,
+}
+
 /// Everything a [`Core`] is built from.
 ///
 /// [`Config::open`] and [`Config::in_memory`] fill the fields from the
 /// network defaults. The public fields let a test change a consensus parameter
-/// or disable the mainnet network-partition safety requirement.
+/// or tune the readiness policy.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Where the store lives.
     pub store: StoreConfig,
     /// Bitcoin consensus parameters used for header validation. The network
-    /// they name also selects the finality policy, so there is no second copy
+    /// they name also selects the readiness policy, so there is no second copy
     /// of the network on the handle. Change them through
     /// [`Config::with_params`] so the Rootstock configuration follows.
     pub params: Params,
     /// Rootstock consensus parameters the RSK tree validates against.
     /// [`Config::with_params`] keeps this in step with `params.network`.
     pub rsk_chain: Arc<ChainConfig>,
-    /// Require the mainnet network-partition safety work before the finality
-    /// mark advances.
-    ///
-    /// The default is `true`. A test sets this to `false` to run the mainnet
-    /// difficulty rules on a chain that is cheap to mine. A production node
-    /// must keep this enabled.
-    pub partition_safety: bool,
+    /// The automatic partition evidence. The default is
+    /// [`Estimate::PowerLaw`].
+    pub estimate: Estimate,
+    /// The freshness window of the automatic call, in seconds. The tip header's
+    /// own time must be within this window of the caller's clock. The default
+    /// is one hour.
+    pub freshness: u64,
+    /// The confirmation depth of the readiness target, in blocks. The default
+    /// is [`crate::COINBASE_MATURITY`], which is 100; zero names the tip.
+    pub final_confirmations: u64,
     /// The trusted checkpoints fixed at each open.
     ///
     /// The embedded set on mainnet, genesis on every other network, or a
@@ -70,6 +85,9 @@ pub struct Config {
     /// adopts the entries a shorter set left behind; a submission never
     /// extends the set.
     checkpoints: CheckpointSource,
+    /// A test-only expected-work override. Production never sets it.
+    #[cfg(test)]
+    pub(crate) estimate_override: Option<alloy_primitives::U256>,
 }
 
 /// Where the trusted checkpoints come from.
@@ -93,8 +111,12 @@ impl Config {
             store: StoreConfig::File(path.into()),
             params: Params::new(network),
             rsk_chain: rsk::chain_config(network),
-            partition_safety: true,
+            estimate: Estimate::PowerLaw,
+            freshness: 3_600,
+            final_confirmations: crate::COINBASE_MATURITY,
             checkpoints: CheckpointSource::Embedded,
+            #[cfg(test)]
+            estimate_override: None,
         }
     }
 
@@ -104,8 +126,12 @@ impl Config {
             store: StoreConfig::Memory,
             params: Params::new(network),
             rsk_chain: rsk::chain_config(network),
-            partition_safety: true,
+            estimate: Estimate::PowerLaw,
+            freshness: 3_600,
+            final_confirmations: crate::COINBASE_MATURITY,
             checkpoints: CheckpointSource::Embedded,
+            #[cfg(test)]
+            estimate_override: None,
         }
     }
 
@@ -178,12 +204,32 @@ impl Config {
         self
     }
 
-    /// Drop the mainnet network-partition safety requirement.
+    /// Set the automatic partition evidence.
+    pub fn with_estimate(mut self, estimate: Estimate) -> Self {
+        self.estimate = estimate;
+        self
+    }
+
+    /// Set the freshness window of the automatic call, in seconds.
+    pub fn with_freshness(mut self, seconds: u64) -> Self {
+        self.freshness = seconds;
+        self
+    }
+
+    /// Set the confirmation depth of the readiness target, in blocks.
+    pub fn with_final_confirmations(mut self, depth: u64) -> Self {
+        self.final_confirmations = depth;
+        self
+    }
+
+    /// Override the expected work with a fixed value.
     ///
-    /// Test-only: finality then needs only the tip block's work, so a
-    /// synthetic mainnet chain can reach the mark in a few blocks.
-    pub fn without_partition_safety(mut self) -> Self {
-        self.partition_safety = false;
+    /// Test-only: a scenario names the exact expected work, so the equal and
+    /// one-unit-below boundaries are reachable with the production difficulty
+    /// checks on. This is a test seam, not a production switch.
+    #[cfg(test)]
+    pub(crate) fn with_estimate_override(mut self, expected: alloy_primitives::U256) -> Self {
+        self.estimate_override = Some(expected);
         self
     }
 }
@@ -219,9 +265,8 @@ impl Core {
 
     /// Open a file-backed store for the given network.
     ///
-    /// The finality rule is selected by the network recorded in the store:
-    /// mainnet prices elapsed time, every other network falls back to the tip's
-    /// difficulty.
+    /// The readiness policy is selected by the network: mainnet can use the
+    /// automatic work estimate, every other network needs the trusted call.
     pub fn open(path: &Path, network: Network) -> Result<Self, Error> {
         Self::new(Config::open(path, network))
     }
@@ -232,7 +277,7 @@ impl Core {
     }
 
     /// Open an in-memory store with explicit consensus parameters. The network
-    /// they name selects the finality policy and the Rootstock configuration.
+    /// they name selects the readiness policy and the Rootstock configuration.
     pub fn in_memory_with_params(params: Params) -> Result<Self, Error> {
         Self::new(Config::in_memory(params.network).with_params(params))
     }
@@ -285,6 +330,12 @@ impl Core {
                 self.set_rsk_sync_tip_impl(hash)?;
                 Outcome::SyncTipSet
             }
+            Action::CheckRootstockIbdReadiness { now } => {
+                Outcome::ReadinessChecked(self.check_rootstock_ibd_readiness_impl(now)?)
+            }
+            Action::CheckRootstockIbdReadinessTrusted => Outcome::ReadinessChecked(
+                crate::Readiness::Ready(self.check_rootstock_ibd_readiness_trusted_impl()?),
+            ),
         })
     }
 
@@ -318,10 +369,23 @@ impl Core {
         let mut roots = txn.rsk_roots()?;
         roots.sort_unstable();
 
+        let finalized = match txn.finalized_mark()? {
+            None => None,
+            Some((height, hash)) => {
+                let time = match txn.locate(&hash)? {
+                    Some((fork, stored_height)) => txn
+                        .header_at(fork, stored_height)?
+                        .map_or(0, |header| u64::from(header.time)),
+                    None => 0,
+                };
+                Some(crate::FinalizedMark { height, hash, time })
+            }
+        };
+
         Ok(CoreState {
             network: txn.network()?,
             best_fork: txn.best_fork()?,
-            finalized: txn.finalized_height()?,
+            finalized,
             checkpoint_floor: txn.checkpoint_floor()?,
             now_hwm: txn.now_hwm()?,
             forks,
@@ -417,6 +481,11 @@ pub enum Action<'a> {
     SubmitRskHeadersWithoutUncles { entries: &'a [RskEntry] },
     /// Record the newest committed RSK header.
     SetRskSyncTip { hash: B256 },
+    /// Test the automatic readiness conditions and advance the mark when they
+    /// pass. `now` is the caller's clock.
+    CheckRootstockIbdReadiness { now: u64 },
+    /// Advance the mark on the caller's assertion that it is not partitioned.
+    CheckRootstockIbdReadinessTrusted,
 }
 
 /// What [`Core::apply`] did.
@@ -429,6 +498,7 @@ pub enum Outcome {
     CheckpointProposed(B256),
     RskSubmitted(RskSubmitOutcome),
     SyncTipSet,
+    ReadinessChecked(crate::Readiness),
 }
 
 /// The whole stored state, as [`Core::state`] reports it.
@@ -436,7 +506,8 @@ pub enum Outcome {
 pub struct CoreState {
     pub network: Option<Network>,
     pub best_fork: Option<u64>,
-    pub finalized: Option<u64>,
+    /// The finality mark as a stored block identity.
+    pub finalized: Option<crate::FinalizedMark>,
     /// The height of the highest stored trusted checkpoint.
     pub checkpoint_floor: Option<u64>,
     pub now_hwm: Option<u64>,

@@ -621,6 +621,8 @@ mod tests {
         // 2000 blocks of work, and the tail above the anchor carries 2016.
         core.submit_bitcoin_headers(&run, 1_600_000_001 + 1_200_000)
             .unwrap();
+        // The readiness call is the only writer of the mark after open.
+        core.check_rootstock_ibd_readiness_trusted().unwrap();
         core
     }
 

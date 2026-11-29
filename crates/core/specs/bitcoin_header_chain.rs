@@ -26,15 +26,23 @@ use proptest::prelude::*;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 
 use super::support::{
-    CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EASY_BITS, HeaderKind, HeaderUniverse, NOW,
+    CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EASY_BITS, EXPECTED_WORK, HeaderKind, HeaderUniverse, NOW,
     canonical_chain, expect_accepted, expect_err, header_universe, mainnet_core, mainnet_params,
     mine, mine_bad, mine_with_bits, proptest_cases, submit, synthetic_mainnet_core, testnet_params,
     work,
 };
 use crate::{
-    Action, Config, Core, DIFFICULTY_PERIOD, Error, ForkState, Outcome, RskState, StoredHeader,
-    SubmitBitcoinOutcome, header_work,
+    Action, Config, Core, DIFFICULTY_PERIOD, Error, ForkState, Outcome, Readiness, Reason,
+    RskState, StoredHeader, SubmitBitcoinOutcome, TrustedBlock, header_work,
 };
+
+// ── 1. Bitcoin delivery: forks, duplicates, errors, readiness ───────────────
+
+/// The confirmation depth the machine's readiness calls use. It is small so a
+/// short delivery universe can move the mark and exercise the gate and the trim.
+const MACHINE_DEPTH: u64 = 2;
+/// The automatic call's default freshness window, in seconds.
+const FRESHNESS: u64 = 3_600;
 
 /// The work of one header, computed here from the target.
 ///
@@ -44,9 +52,7 @@ fn model_work(header: &BitcoinHeader) -> Work {
     header.target().to_work()
 }
 
-// ── 1. Bitcoin delivery: forks, duplicates, errors ─────────────────────────
-
-/// What the model expects a batch to do.
+/// What the model expects one action to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HeaderPrediction {
     Noop {
@@ -65,6 +71,11 @@ enum HeaderPrediction {
     BadTimestamp,
     BadTarget,
     BadDifficulty,
+    ForkBelowFinalized {
+        fork: u64,
+        finalized: u64,
+    },
+    Readiness(Readiness),
 }
 
 /// One fork in the abstract reference model.
@@ -109,15 +120,25 @@ impl ModelFork {
 #[derive(Clone, Debug)]
 struct HeaderModel {
     universe: HeaderUniverse,
-    forks: Vec<ModelFork>,
+    /// Slots indexed by fork id. A pruned fork becomes `None`, so the surviving
+    /// ids stay stable, as they do in the store.
+    forks: Vec<Option<ModelFork>>,
     best_fork: u64,
+    mark_height: u64,
+    mark_hash: BlockHash,
+    high_water: Option<u64>,
     last: HeaderPrediction,
 }
 
 impl HeaderModel {
-    /// Locate a stored header by hash across all forks: `(fork_id, height)`.
+    /// The live fork with `id`.
+    fn fork(&self, id: u64) -> &ModelFork {
+        self.forks[id as usize].as_ref().expect("live fork")
+    }
+
+    /// Locate a stored header by hash across all live forks: `(fork_id, height)`.
     fn locate(&self, hash: BlockHash) -> Option<(u64, u64)> {
-        for fork in &self.forks {
+        for fork in self.forks.iter().flatten() {
             for (height, header, _) in &fork.rows {
                 if header.block_hash() == hash {
                     return Some((fork.id, *height));
@@ -127,31 +148,53 @@ impl HeaderModel {
         None
     }
 
-    /// Resolve `(header, cumulative_work)` at `height` on `fork_id`, walking
-    /// through ancestor forks below `forkpoint`.
-    fn row_at(&self, fork_id: u64, height: u64) -> (BitcoinHeader, Work) {
-        let mut cursor = fork_id;
-        loop {
-            let fork = &self.forks[cursor as usize];
-            if height >= fork.forkpoint {
-                let (_, header, cum_work) = fork
-                    .rows
-                    .iter()
-                    .find(|(h, _, _)| *h == height)
-                    .expect("contiguous heights on fork");
-                return (*header, *cum_work);
-            }
-            cursor = fork.parent.expect("ancestor fork covers height");
+    /// The block at `height` on `fork_id`'s chain, walking the ancestors below
+    /// its forkpoint. `None` above the chain's tip or through a pruned ancestor.
+    fn chain_block(&self, fork_id: u64, height: u64) -> Option<BlockHash> {
+        let fork = self.forks.get(fork_id as usize)?.as_ref()?;
+        if height > fork.tip_height() {
+            return None;
         }
+        if height >= fork.forkpoint {
+            return fork
+                .rows
+                .iter()
+                .find(|(h, _, _)| *h == height)
+                .map(|(_, header, _)| header.block_hash());
+        }
+        self.chain_block(fork.parent?, height)
+    }
+
+    /// The `(header, cumulative work)` at `height` on `fork_id`'s chain.
+    fn chain_row(&self, fork_id: u64, height: u64) -> (BitcoinHeader, Work) {
+        let fork = self.fork(fork_id);
+        if height >= fork.forkpoint {
+            let (_, header, cum_work) = fork
+                .rows
+                .iter()
+                .find(|(h, _, _)| *h == height)
+                .expect("contiguous heights on fork");
+            return (*header, *cum_work);
+        }
+        self.chain_row(fork.parent.expect("ancestor fork covers height"), height)
+    }
+
+    /// Whether `fork_id`'s chain has `hash` at `height`.
+    fn contains(&self, fork_id: u64, height: u64, hash: BlockHash) -> bool {
+        self.chain_block(fork_id, height) == Some(hash)
     }
 
     fn expected_forks(&self) -> Vec<ForkState> {
-        self.forks.iter().map(ModelFork::to_fork_state).collect()
+        self.forks
+            .iter()
+            .flatten()
+            .map(ModelFork::to_fork_state)
+            .collect()
     }
 
     fn expected_stored_headers(&self) -> Vec<StoredHeader> {
         let mut rows = Vec::new();
-        for fork in &self.forks {
+        for fork in self.forks.iter().flatten() {
             for (height, header, _) in &fork.rows {
                 rows.push(StoredHeader {
                     fork: fork.id,
@@ -164,18 +207,145 @@ impl HeaderModel {
     }
 
     fn expected_canonical_chain(&self) -> Vec<BitcoinHeader> {
-        let tip = self.forks[self.best_fork as usize].tip_height();
+        let tip = self.fork(self.best_fork).tip_height();
         (CHECKPOINT_HEIGHT..=tip)
-            .map(|h| self.row_at(self.best_fork, h).0)
+            .map(|h| self.chain_row(self.best_fork, h).0)
             .collect()
+    }
+
+    /// The chain time at the best tip: the median of the last 11 header times,
+    /// or the tip's own time when the window is not fully stored.
+    fn chain_time(&self) -> u64 {
+        let tip = self.fork(self.best_fork).tip_height();
+        if tip < CHECKPOINT_HEIGHT + 10 {
+            return u64::from(self.chain_row(self.best_fork, tip).0.time);
+        }
+        let mut times = [0u32; crate::MEDIAN_TIME_PAST];
+        for (offset, slot) in times.iter_mut().enumerate() {
+            *slot = self.chain_row(self.best_fork, tip - offset as u64).0.time;
+        }
+        u64::from(crate::btc::validation::median_time_past(times))
+    }
+
+    /// The trusted block the call would return for `height`.
+    fn trusted_block(&self, height: u64) -> TrustedBlock {
+        let (header, _) = self.chain_row(self.best_fork, height);
+        TrustedBlock {
+            height,
+            hash: header.block_hash(),
+            time: u64::from(header.time),
+        }
+    }
+
+    /// The cumulative work from the mark to the best tip.
+    fn received_work(&self) -> Work {
+        let tip = self.fork(self.best_fork).tip_height();
+        let (_, from) = self.chain_row(self.best_fork, self.mark_height);
+        let (_, to) = self.chain_row(self.best_fork, tip);
+        to - from
+    }
+
+    /// Move the mark and trim every fork that excludes it.
+    fn advance_mark(&mut self, height: u64) {
+        self.mark_height = height;
+        self.mark_hash = self
+            .chain_block(self.best_fork, height)
+            .expect("the target is on the best chain");
+        self.prune_to_mark();
+    }
+
+    /// Trim every fork whose chain does not contain the mark at its first
+    /// divergence from the canonical chain. A fork with no row left goes.
+    fn prune_to_mark(&mut self) {
+        let best = self.best_fork;
+        for id in 0..self.forks.len() as u64 {
+            let Some(fork) = self.forks[id as usize].as_ref() else {
+                continue;
+            };
+            if id == best || self.contains(id, self.mark_height, self.mark_hash) {
+                continue;
+            }
+            let tip = fork.tip_height();
+            let forkpoint = fork.forkpoint;
+            let mut divergence = None;
+            for height in CHECKPOINT_HEIGHT..=tip {
+                if self.chain_block(id, height) != self.chain_block(best, height) {
+                    divergence = Some(height);
+                    break;
+                }
+            }
+            let Some(first) = divergence else {
+                continue;
+            };
+            let from = first.max(forkpoint);
+            let fork = self.forks[id as usize].as_mut().expect("live fork");
+            fork.rows.retain(|(height, _, _)| *height < from);
+            if from <= forkpoint || fork.rows.is_empty() {
+                self.forks[id as usize] = None;
+            }
+        }
+    }
+
+    /// Apply one readiness call to the model.
+    fn readiness(mut self, trusted: bool, now: Option<u64>) -> Self {
+        let best = self.best_fork;
+        let tip = self.fork(best).tip_height();
+        let tip_time = u64::from(self.chain_row(best, tip).0.time);
+        let standard = tip.saturating_sub(MACHINE_DEPTH).max(CHECKPOINT_HEIGHT);
+
+        // The standard target at or below the mark is already final.
+        if standard <= self.mark_height {
+            self.last =
+                HeaderPrediction::Readiness(Readiness::Ready(self.trusted_block(self.mark_height)));
+            return self;
+        }
+
+        if !trusted {
+            let now = now.expect("the automatic call has a clock");
+            let effective = now.max(self.high_water.unwrap_or(0)).max(self.chain_time());
+            self.high_water = Some(
+                self.high_water
+                    .map_or(effective, |seen| seen.max(effective)),
+            );
+            if tip_time.abs_diff(now) > FRESHNESS {
+                self.last = HeaderPrediction::Readiness(Readiness::NotReady(Reason::StaleTip));
+                return self;
+            }
+            // Mainnet with the estimate enabled: the fixture's positive value.
+            let expected = EXPECTED_WORK;
+            let received = self.received_work();
+            if U256::from_be_bytes(received.to_be_bytes()) < expected {
+                self.last = HeaderPrediction::Readiness(Readiness::NotReady(Reason::WorkShort {
+                    received,
+                    expected,
+                }));
+                return self;
+            }
+        }
+
+        let block = self.trusted_block(standard);
+        self.advance_mark(standard);
+        self.last = HeaderPrediction::Readiness(Readiness::Ready(block));
+        self
     }
 }
 
 #[derive(Clone, Debug)]
+enum HeaderAction {
+    Submit {
+        batch: Vec<usize>,
+        /// The caller clock for this submission. `None` is the clockless path.
+        now: Option<u64>,
+    },
+    Check {
+        now: u64,
+    },
+    CheckTrusted,
+}
+
+#[derive(Clone, Debug)]
 struct HeaderTransition {
-    batch: Vec<usize>,
-    /// The caller clock for this submission. `None` is the clockless path.
-    now: Option<u64>,
+    action: HeaderAction,
 }
 
 struct HeaderMachine;
@@ -191,12 +361,15 @@ impl ReferenceStateMachine for HeaderMachine {
             id: 0,
             forkpoint: CHECKPOINT_HEIGHT,
             parent: None,
-            rows: vec![(CHECKPOINT_HEIGHT, genesis, header_work(&genesis))],
+            rows: vec![(CHECKPOINT_HEIGHT, genesis, model_work(&genesis))],
         };
         Just(HeaderModel {
             universe,
-            forks: vec![root],
+            forks: vec![Some(root)],
             best_fork: 0,
+            mark_height: CHECKPOINT_HEIGHT,
+            mark_hash: genesis.block_hash(),
+            high_water: None,
             last: HeaderPrediction::Noop {
                 best_fork: 0,
                 tip_height: CHECKPOINT_HEIGHT,
@@ -207,20 +380,44 @@ impl ReferenceStateMachine for HeaderMachine {
 
     fn transitions(state: &Self::State) -> BoxedStrategy<Self::Transition> {
         let batches = state.universe.batches.clone();
-        (0..batches.len(), prop_oneof![Just(NOW), Just(NOW + 3_600)])
-            .prop_map(move |(i, now)| HeaderTransition {
-                batch: batches[i].clone(),
-                now: Some(now),
-            })
-            .boxed()
+        let best = state.best_fork;
+        let tip_time = u64::from(state.chain_row(best, state.fork(best).tip_height()).0.time);
+        let fresh = tip_time + 60;
+        let stale = tip_time + 2 * FRESHNESS;
+        let submit =
+            (0..batches.len(), prop_oneof![Just(NOW), Just(fresh)]).prop_map(move |(i, now)| {
+                HeaderTransition {
+                    action: HeaderAction::Submit {
+                        batch: batches[i].clone(),
+                        now: Some(now),
+                    },
+                }
+            });
+        prop_oneof![
+            4 => submit,
+            2 => Just(HeaderTransition {
+                action: HeaderAction::Check { now: fresh },
+            }),
+            1 => Just(HeaderTransition {
+                action: HeaderAction::Check { now: stale },
+            }),
+            2 => Just(HeaderTransition {
+                action: HeaderAction::CheckTrusted,
+            }),
+        ]
+        .boxed()
     }
 
-    /// Apply one transition to the reference model according to BTC-02..BTC-08
-    /// and HDR-01..HDR-03, HDR-07.
+    /// Apply one transition to the reference model according to BTC-02..BTC-08,
+    /// HDR-01..HDR-03, HDR-07, RIB-01, RIB-02, RIB-05 and RIB-11.
     fn apply(mut state: Self::State, transition: &Self::Transition) -> Self::State {
-        let batch = &transition.batch;
+        let batch = match &transition.action {
+            HeaderAction::Submit { batch, .. } => batch,
+            HeaderAction::Check { now } => return state.readiness(false, Some(*now)),
+            HeaderAction::CheckTrusted => return state.readiness(true, None),
+        };
         let prev_best_fork = state.best_fork;
-        let current_tip = state.forks[prev_best_fork as usize].tip_height();
+        let current_tip = state.fork(prev_best_fork).tip_height();
         let headers: Vec<BitcoinHeader> =
             batch.iter().map(|&i| state.universe.headers[i]).collect();
 
@@ -246,6 +443,24 @@ impl ReferenceStateMachine for HeaderMachine {
             state.last = HeaderPrediction::UnknownAncestor;
             return state;
         };
+
+        // BTC-03: a new fork at or below the checkpoint floor is refused. The
+        // fixture's forkpoints are all above the floor, so this model keeps no
+        // branch for it; `btc_03_checkpoint_floor` covers it directly.
+        let parent_tip = state.fork(parent_fork).tip_height();
+        let forkpoint = parent_height + 1;
+        let new_fork = parent_height != parent_tip;
+
+        // RIB-02: the chain this submission extends must contain the mark.
+        let contains = parent_height >= state.mark_height
+            && state.contains(parent_fork, state.mark_height, state.mark_hash);
+        if !contains {
+            state.last = HeaderPrediction::ForkBelowFinalized {
+                fork: forkpoint,
+                finalized: state.mark_height,
+            };
+            return state;
+        }
 
         // BTC-04 and HDR-02, HDR-03, HDR-07 validation on the new run.
         let mut prev = parent_hash;
@@ -278,37 +493,38 @@ impl ReferenceStateMachine for HeaderMachine {
 
         // BTC-05 / BTC-06: extend the parent fork if `parent` is its tip, else
         // create a new fork at `parent_height + 1`.
-        let parent_tip = state.forks[parent_fork as usize].tip_height();
-        let mut cumulative = state.row_at(parent_fork, parent_height).1;
-        let forkpoint = parent_height + 1;
+        let mut cumulative = state.chain_row(parent_fork, parent_height).1;
         let mut new_rows = Vec::with_capacity(headers.len() - start);
         for (offset, header) in headers[start..].iter().enumerate() {
             cumulative = cumulative + model_work(header);
             new_rows.push((forkpoint + offset as u64, *header, cumulative));
         }
 
-        let target_fork = if parent_height == parent_tip {
-            state.forks[parent_fork as usize].rows.extend(new_rows);
+        let target_fork = if !new_fork {
+            let fork = state.forks[parent_fork as usize]
+                .as_mut()
+                .expect("live fork");
+            fork.rows.extend(new_rows);
             parent_fork
         } else {
             let id = state.forks.len() as u64;
-            state.forks.push(ModelFork {
+            state.forks.push(Some(ModelFork {
                 id,
                 forkpoint,
                 parent: Some(parent_fork),
                 rows: new_rows,
-            });
+            }));
             id
         };
 
         // BTC-07: switch best_fork only when strictly heavier.
-        let best_work = state.forks[state.best_fork as usize].tip_work();
-        let target_work = state.forks[target_fork as usize].tip_work();
+        let best_work = state.fork(state.best_fork).tip_work();
+        let target_work = state.fork(target_fork).tip_work();
         if target_fork != state.best_fork && target_work > best_work {
             state.best_fork = target_fork;
         }
 
-        let tip_height = state.forks[state.best_fork as usize].tip_height();
+        let tip_height = state.fork(state.best_fork).tip_height();
         state.last = HeaderPrediction::Connected {
             accepted: headers.len() - start,
             prev_best_fork,
@@ -331,25 +547,37 @@ impl StateMachineTest for HeaderMachine {
     type Reference = HeaderMachine;
 
     fn init_test(model: &HeaderModel) -> HeaderSut {
-        let core = mainnet_core(&[(CHECKPOINT_HEIGHT, model.universe.genesis)]);
+        let config = Config::in_memory(Network::Bitcoin)
+            .with_params(mainnet_params())
+            .with_estimate_override(EXPECTED_WORK)
+            .with_final_confirmations(MACHINE_DEPTH)
+            .with_checkpoints(&[(CHECKPOINT_HEIGHT, model.universe.genesis)]);
+        let core = Core::new(config).expect("in-memory store");
         let last_work = work(&core);
         HeaderSut { core, last_work }
     }
 
     fn apply(mut sut: HeaderSut, model: &HeaderModel, transition: HeaderTransition) -> HeaderSut {
-        let headers: Vec<BitcoinHeader> = transition
-            .batch
-            .iter()
-            .map(|&i| model.universe.headers[i])
-            .collect();
+        let headers: Vec<BitcoinHeader> = match &transition.action {
+            HeaderAction::Submit { batch, .. } => {
+                batch.iter().map(|&i| model.universe.headers[i]).collect()
+            }
+            _ => Vec::new(),
+        };
         let before = sut.core.state().expect("state");
-        let outcome = sut.core.apply(Action::SubmitBitcoinHeaders {
-            headers: &headers,
-            now: transition.now,
-        });
+        let outcome = match &transition.action {
+            HeaderAction::Submit { now, .. } => sut.core.apply(Action::SubmitBitcoinHeaders {
+                headers: &headers,
+                now: *now,
+            }),
+            HeaderAction::Check { now } => sut
+                .core
+                .apply(Action::CheckRootstockIbdReadiness { now: *now }),
+            HeaderAction::CheckTrusted => sut.core.apply(Action::CheckRootstockIbdReadinessTrusted),
+        };
         let after = sut.core.state().expect("state");
 
-        // BTC-02, BTC-03, BTC-08: compare the outcome against the full model prediction.
+        // Compare the outcome against the full model prediction.
         match (&model.last, &outcome) {
             (
                 HeaderPrediction::Noop {
@@ -401,6 +629,19 @@ impl StateMachineTest for HeaderMachine {
             {
                 assert_eq!(before, after, "a rejected target changed the store");
             }
+            (
+                HeaderPrediction::ForkBelowFinalized { fork, finalized },
+                Err(Error::ForkBelowFinalized {
+                    fork: got_fork,
+                    finalized: got_mark,
+                }),
+            ) => {
+                assert_eq!((got_fork, got_mark), (fork, finalized));
+                assert_eq!(before, after, "a refused fork changed the store");
+            }
+            (HeaderPrediction::Readiness(expected), Ok(Outcome::ReadinessChecked(got))) => {
+                assert_eq!(got, expected, "the readiness decision diverged");
+            }
             (expected, other) => panic!("model expected {expected:?}, core returned {other:?}"),
         }
         sut.last_work = work(&sut.core);
@@ -417,8 +658,8 @@ impl StateMachineTest for HeaderMachine {
             "the checkpoint floor moved"
         );
 
-        // BTC-05, BTC-06: every fork's id, parent, forkpoint, tip height, tip
-        // hash and cumulative work must match the model.
+        // BTC-05, BTC-06: every surviving fork's id, parent, forkpoint, tip
+        // height, tip hash and cumulative work must match the model.
         assert_eq!(
             state.forks,
             model.expected_forks(),
@@ -447,7 +688,35 @@ impl StateMachineTest for HeaderMachine {
             "canonical chain diverged"
         );
 
-        let best_fork = &state.forks[model.best_fork as usize];
+        // RIB-01: the mark is the model's stored block identity, with the
+        // stored header's time.
+        let (mark_header, _) = model.chain_row(model.best_fork, model.mark_height);
+        assert_eq!(
+            state.finalized,
+            Some(crate::FinalizedMark {
+                height: model.mark_height,
+                hash: model.mark_hash,
+                time: u64::from(mark_header.time),
+            }),
+            "the finality mark diverged"
+        );
+        // RIB-02: the best chain contains the mark after every accepted
+        // submission.
+        assert!(
+            model.contains(model.best_fork, model.mark_height, model.mark_hash),
+            "the best chain lost the finality mark"
+        );
+        // RIB-10: the high-water mark follows the automatic calls.
+        assert_eq!(
+            state.now_hwm, model.high_water,
+            "the high-water mark diverged"
+        );
+
+        let best_fork = &state.forks[model
+            .expected_forks()
+            .iter()
+            .position(|fork| fork.id == model.best_fork)
+            .expect("the best fork is live")];
         assert_eq!(
             sut.core
                 .chainwork()
@@ -533,7 +802,6 @@ fn btc_00_trusted_checkpoints() {
     let not_a_boundary = Core::new(
         Config::in_memory(Network::Bitcoin)
             .with_params(mainnet_params())
-            .without_partition_safety()
             .with_checkpoints(&[(CHECKPOINT_HEIGHT + 1, first)]),
     );
     assert!(
@@ -543,7 +811,6 @@ fn btc_00_trusted_checkpoints() {
     let uneven = Core::new(
         Config::in_memory(Network::Bitcoin)
             .with_params(mainnet_params())
-            .without_partition_safety()
             .with_checkpoints(&[(CHECKPOINT_HEIGHT, first), (high + 1, second)]),
     );
     assert!(
@@ -604,7 +871,6 @@ fn btc_02_store_identity() {
         Core::new(
             Config::open(&path, Network::Bitcoin)
                 .with_params(params)
-                .without_partition_safety()
                 .with_checkpoints(checkpoints),
         )
     };
@@ -643,7 +909,6 @@ fn btc_02_store_identity() {
     let err = match Core::new(
         Config::open(&path, Network::Testnet)
             .with_params(testnet_params())
-            .without_partition_safety()
             .with_checkpoints(&checkpoints),
     ) {
         Ok(_) => panic!("a different network must be refused"),
@@ -1571,7 +1836,6 @@ fn btc_11_prune_to_the_floor() {
         Core::new(
             Config::open(&path, Network::Bitcoin)
                 .with_params(params)
-                .without_partition_safety()
                 .with_checkpoints(entries),
         )
         .expect("open")
@@ -1664,7 +1928,6 @@ fn btc_11_legacy_ladder_is_pruned() {
         Core::new(
             Config::open(&path, Network::Bitcoin)
                 .with_params(params)
-                .without_partition_safety()
                 .with_checkpoints(entries),
         )
         .expect("open")

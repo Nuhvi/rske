@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use anyhow::{Context, Result, bail};
 use bitcoin::Network;
 use bitcoin::consensus::Encodable;
-use rsk_core::Core;
+use rsk_core::{Core, Readiness};
 use tracing::{info, warn};
 
 use crate::config::Config;
@@ -105,6 +105,12 @@ impl Node {
             &mut candidates,
             Some(&self.peer_cache),
         )?;
+        // The header sync decides readiness. The RSK scan starts only from a
+        // final block, so a not-ready answer skips it.
+        if let Readiness::NotReady(reason) = &report.readiness {
+            warn!("ibd: skipped, the readiness call is not ready ({reason:?})");
+            return Ok(report);
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -142,7 +148,7 @@ impl Node {
 
     /// The **checkpoints** — period-boundary headers at or below the finality
     /// mark — as `checkpoints.txt` text (one hex header per line, line `i` at
-    /// height `i * DIFFICULTY_PERIOD`).
+    /// height `i * DIFFICULTY_PERIOD`). It reads the mark, not the tip.
     ///
     /// Only boundaries the mark has reached are written: a checkpoint is a
     /// period start *and* finalized, so these are safe to treat as

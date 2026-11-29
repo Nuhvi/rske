@@ -1,8 +1,9 @@
 //! # rsk-core — the side-effect-free core
 //!
 //! The deterministic heart of Rske's fast-IBD plan: keep the Bitcoin
-//! canonical chain, finalize it at difficulty-period boundaries, and carry
-//! Rootstock header trees rooted at trusted anchors in the same store.
+//! canonical chain, decide when its view is final enough to start a Rootstock
+//! sync, and carry Rootstock header trees rooted at trusted anchors in the
+//! same store.
 //!
 //! No concurrency, no network, no internal clock, no hidden I/O. Time is an
 //! input, never a hidden dependency. The only state is a
@@ -29,15 +30,16 @@ mod store;
 #[path = "../specs/mod.rs"]
 mod specs;
 
-pub use btc::finality::{COINBASE_MATURITY, FinalityStatus, is_checkpoint};
+pub use btc::finality::{COINBASE_MATURITY, is_checkpoint};
+pub use btc::readiness::{Readiness, Reason, TrustedBlock};
 pub use btc::validation::MEDIAN_TIME_PAST;
 pub use btc::{
-    Coinbase, CoinbaseTag, CoinbaseTags, FinalizedCheckpoints, SubmitBitcoinOutcome, bip34_height,
-    header_work,
+    Coinbase, CoinbaseTag, CoinbaseTags, FinalizedCheckpoints, FinalizedMark, SubmitBitcoinOutcome,
+    bip34_height, header_work,
 };
 pub use core::{
-    Action, CanonicalHeaders, Config, Core, CoreState, ForkState, Outcome, RskState, StoreConfig,
-    StoredHeader, StoredHeaders,
+    Action, CanonicalHeaders, Config, Core, CoreState, Estimate, ForkState, Outcome, RskState,
+    StoreConfig, StoredHeader, StoredHeaders,
 };
 pub use error::Error;
 pub use rsk::{

@@ -66,8 +66,10 @@ rename is a visible break. Examples: `btc_07_best_fork` and
 
 Every scenario calls `Core::apply(Action)`. Do not call a private helper, and
 do not disable a production validation flag. The only permitted test switches
-are `Config::with_checkpoints`, `Config::without_partition_safety` and a
-relaxed proof-of-work limit.
+are `Config::with_checkpoints`, `Config::with_final_confirmations`,
+`Config::with_freshness`, the `#[cfg(test)] Config::with_estimate_override` and
+a relaxed proof-of-work limit. The override names the exact expected work, so
+the work boundaries are reachable with the production difficulty checks on.
 
 Rules:
 
@@ -107,9 +109,12 @@ the generated sequence varies the order and the batch cut, not the graph.
 Extend the fixture when a rule needs it. Cover:
 
 - forks with different per-block work, so a shorter but heavier fork exists;
-- forks above and below the moving finality mark, so the admittance rule runs;
-- caller clock steps (`now: Some` and `now: None`), so the high-water mark
-  moves;
+- forks above and below the moving finality mark, so the gate and the
+  divergence trim run;
+- readiness calls at a tip-relative clock, both automatic and trusted, so the
+  mark and the high-water mark move;
+- caller clock steps (`now: Some` and `now: None`), so the header future-time
+  check and the high-water mark both see them;
 - a child proposed before its parent, for the Rootstock forest;
 - batch cuts at the first new header, at the fork point and at a stored
   suffix.
@@ -266,12 +271,14 @@ a random test samples poorly:
 
 - compact-target decode, encode and range check in `btc/validation.rs`;
 - the retarget timespan clamp and the 256-bit multiply;
-- the estimated-work finality law in `btc/finality.rs`;
+- the estimated-work law and its genesis guard in `btc/finality.rs`;
+- the depth subtraction, the clock-anchored target, the mark comparison and the
+  zero-estimate guard in `btc/readiness.rs`;
 - the CPV sample reach in `rsk/score.rs`.
 
 A proof lives next to the function it proves, in a `#[cfg(kani)] mod proofs`
-block in the same file: `btc/validation.rs`, `btc/finality.rs` and
-`rsk/score.rs`. A block in the same module reaches the private helpers that a
+block in the same file: `btc/validation.rs`, `btc/finality.rs`,
+`btc/readiness.rs` and `rsk/score.rs`. A block in the same module reaches the private helpers that a
 sibling module cannot. Run one:
 
 ```bash
@@ -346,15 +353,27 @@ filled. The `Two ancestor forks` scenario has its own test:
 checkpoint text parser, RSK header RLP decoding and Bitcoin header decoding.
 It runs under `cargo test`. `fuzz/` holds the coverage-guided equivalents.
 
-### Finality and the Rootstock policy
+### `rootstock-ibd-readiness` (RIB-01 to RIB-12)
 
-- `finality_matches_the_spec` — the mark on a trunk of 240 blocks, delivered
-  in runs. The chain path no longer gates on the mark; `bitcoin-finality` will
-  own the rule.
-- `the_finality_requirement_gates_the_mark` — mainnet estimated work does not
-  clear, so the mark stays.
-- `rsk_checkpoint_policy_matches_the_spec` — proposals, the checkpoint attempt
-  and the sync tip over a real finalized Bitcoin tail.
+`crates/core/specs/rootstock_ibd_readiness.rs` holds one test per requirement,
+`rib_01_finality_mark` to `rib_12_zero_estimate_target`, plus the trimmed-prefix
+gate and the production-estimate test.
+
+The readiness call tests the conditions and writes the mark in one
+transaction. That is the atomicity rule: a failed call leaves the mark, every
+header row and every coinbase row unchanged, and a target at or below the mark
+writes nothing. The automatic call may still raise the high-water mark. The
+scenarios compare the stored rows before and after a refusal.
+
+The work boundaries use `Config::with_estimate_override`, because the
+production estimate is far above a synthetic chain's work. One test runs
+without the override and expects `WorkShort`; that is the only positive
+production-estimate case the layer can reach. The fixture clock is the tip
+header's time plus a small delta, so the freshness window has its production
+scale.
+
+`rsk_checkpoint_policy_matches_the_spec` runs over a real finalized Bitcoin
+tail; its fixture now advances the mark with the trusted readiness call.
 
 ### Shared fixture
 
@@ -364,6 +383,41 @@ parameter builders, `mainnet_core`, `header_universe` and the submit helpers.
 as a test-only module.
 
 ## Audit record
+
+### 2026-11-29 — `rootstock-ibd-readiness`
+
+Scope: the readiness call, the mark write, the fork gate and the divergence trim
+in `crates/core/src/btc.rs` and `crates/core/src/store/btc.rs`, plus the
+estimate in `crates/core/src/btc/finality.rs`.
+
+Layer 1 covers RIB-01 to RIB-12. Layer 2 extends the header-chain machine with
+the stored mark, the high-water mark, both readiness calls and the gate; it
+predicts the mark, the surviving fork rows, the canonical chain, `CoreState`
+and the exact `Error`. The negative control changes the model's target rule and
+confirms the machine fails. Layer 3 is skipped: the rule is a small function of
+the tip, the mark, the clock and the check.
+
+Layer 4 mutation is diff-scoped, not whole-file:
+
+```text
+cargo mutants --in-diff pr.diff -p rsk-core -- --lib specs::rootstock_ibd_readiness
+```
+
+The run tested 111 mutants in the change: 82 caught, 28 unviable and one
+survivor. The survivor is the year divisor in `estimated_work_f`. The fast
+filter does not run the estimate's unit tests; at `--lib btc::finality` all
+eight diff mutants in `finality.rs` are caught. Ten mutants are excluded as
+equivalent or unreachable. The two `>` to `>=` fail-safe writes are no-ops: a
+checkpoint at the mark's height is the same validated block, and writing an
+equal high-water mark stores the same value. The `received_work` underflow
+guard is unreachable because the call advances only above the mark. The
+terminal guards in `clock_anchored_block` and `highest_stored_at_or_below` are
+unreachable because the first stored row always satisfies the predicate. Each
+reason is next to its pattern in `.cargo/mutants.toml`.
+
+Layer 5 adds the Kani proofs in `readiness.rs` and retargets the genesis proof
+in `finality.rs`; all of them verify. Fuzzing is skipped because the change
+adds no byte parser.
 
 ### 2026-11-25 — `bitcoin_header_chain`
 
@@ -409,9 +463,9 @@ a state machine transition, or an entry in this list.
 
 - The clockless connect path (`now: None`) inside the chain machine. The
   machine submits at two explicit clocks.
-- The finality rule still advances the mark inside the submit path. The chain
-  capability states no finality rule, and the chain path no longer gates on the
-  mark. `bitcoin-finality` owns it.
+- The production estimate at a passing boundary. A synthetic chain cannot do
+  real mainnet work, so the passing cases use the override and the single
+  production case expects `WorkShort`.
 - Variable per-block work inside the chain machine. Every valid header there
   carries the same `bits`, so fork choice by work equals fork choice by length.
   The `btc_09` scenario covers a shorter but heavier fork on testnet.
@@ -421,8 +475,8 @@ a state machine transition, or an entry in this list.
   are tested by their own scenarios only. The coinbase prune on a best-fork
   switch has no test.
 - A fork tree deeper than the fixed delivery universe.
-- One machine that interleaves Bitcoin and Rootstock actions. The Bitcoin mark
-  cannot move inside the Rootstock fixture, so the cross-capability seam is not
+- One machine that interleaves Bitcoin and Rootstock actions. The Rootstock
+  fixture opens its own Bitcoin tail, so the cross-capability seam is not
   covered.
 - The node driver in `crates/rsk` has no state machine. `sync`, `ibd`,
   `coinbase` and `peers` are covered by unit tests and by mutation testing

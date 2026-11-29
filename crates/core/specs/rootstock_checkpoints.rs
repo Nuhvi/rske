@@ -64,6 +64,9 @@ fn btc_with_tail() -> Core {
     }
     core.submit_bitcoin_headers(&run, u64::from(BASE_TIME) + 1 + 1_200_000)
         .expect("submit");
+    // The readiness call is the only writer of the mark after open.
+    core.check_rootstock_ibd_readiness_trusted()
+        .expect("trusted readiness");
     core
 }
 

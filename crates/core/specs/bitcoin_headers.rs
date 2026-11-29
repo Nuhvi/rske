@@ -1,23 +1,19 @@
 //! Remaining executable specifications for the legacy `specs/bitcoin-headers.md`.
 //!
 //! The chain delivery machine moved to `bitcoin_header_chain.rs` with the
-//! `bitcoin-header-chain` capability. This file keeps the clauses that do not
-//! have an OpenSpec capability yet:
+//! `bitcoin-header-chain` capability, and the finality mark moved to
+//! `rootstock_ibd_readiness.rs`. This file keeps the clauses that do not have an
+//! OpenSpec capability yet:
 //!
-//! - `finality_matches_the_spec` checks E6 on a long trunk delivered in runs,
-//!   at the production depth.
 //! - `difficulty_matches_the_spec` checks HDR-04 with the mainnet expected-bits
 //!   rule.
 //! - `future_time_matches_the_spec` checks HDR-08 against the caller clock.
 //!
-//! `the_finality_requirement_gates_the_mark` pins E6. The rule scenarios live in
-//! `bitcoin_header_validation.rs`; the chain scenarios live in
-//! `bitcoin_header_chain.rs`. Clause IDs in comments (`E*`) stay until the
-//! `bitcoin-finality` capability replaces them.
+//! The rule scenarios live in `bitcoin_header_validation.rs`; the chain
+//! scenarios live in `bitcoin_header_chain.rs`.
 //!
 //! The synthetic chain starts at a recent mainnet height and relaxes the
-//! proof-of-work limit, so it mines in no time. The mainnet estimated-work
-//! finality requirement is disabled because a synthetic chain cannot clear it.
+//! proof-of-work limit, so it mines in no time.
 //!
 //! Run just this document's spec:
 //!
@@ -28,308 +24,16 @@
 
 use std::collections::HashSet;
 
-use alloy_primitives::U256;
-use bitcoin::Network;
 use bitcoin::block::{BlockHash, Header as BitcoinHeader};
 use bitcoin::hashes::Hash as _;
 use proptest::prelude::*;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 
 use super::support::{
-    CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EASY_BITS, NOW, canonical_chain, mainnet_core,
-    mainnet_params, mine, mine_with_bits, work,
+    CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EASY_BITS, NOW, canonical_chain, mainnet_core, mine,
+    mine_with_bits,
 };
-use crate::{Action, Config, Core, Error, Outcome, RskState};
-
-// ── 2. Finality: a trunk, the production depth and a fork gate ──────────────
-
-/// Long enough that a batch-driven run buries a mark at the production depth.
-const FINALITY_BLOCKS: usize = 240;
-/// Trunk headers delivered per `Advance`, so a short proptest sequence can
-/// still reach the coinbase-maturity depth.
-const FINALITY_BATCH: usize = 12;
-
-#[derive(Clone, Debug)]
-struct FinalityUniverse {
-    genesis: BitcoinHeader,
-    headers: Vec<BitcoinHeader>,
-}
-
-fn finality_universe() -> FinalityUniverse {
-    let genesis = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
-    let mut headers = Vec::with_capacity(FINALITY_BLOCKS);
-    let mut prev = genesis;
-    for i in 1..=FINALITY_BLOCKS as u32 {
-        prev = mine(prev.block_hash(), CHECKPOINT_TIME + i, 0);
-        headers.push(prev);
-    }
-    FinalityUniverse { genesis, headers }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum FinalityPrediction {
-    Noop,
-    UnknownAncestor,
-    Connected { connected: usize, advanced: bool },
-}
-
-#[derive(Clone, Debug)]
-struct FinalityModel {
-    universe: FinalityUniverse,
-    stored: HashSet<BlockHash>,
-    tip: u64,
-    mark: u64,
-    last: FinalityPrediction,
-}
-
-#[derive(Clone, Debug)]
-enum FinalityTransition {
-    /// One header by index: a duplicate, an orphan, or the next trunk header.
-    Deliver(usize),
-    /// A contiguous run of fresh trunk headers, the way a sync delivers them.
-    Advance { start: usize, len: usize },
-}
-
-struct FinalityMachine;
-
-impl ReferenceStateMachine for FinalityMachine {
-    type State = FinalityModel;
-    type Transition = FinalityTransition;
-
-    fn init_state() -> BoxedStrategy<Self::State> {
-        let universe = finality_universe();
-        let mut stored = HashSet::new();
-        stored.insert(universe.genesis.block_hash());
-        Just(FinalityModel {
-            universe,
-            stored,
-            tip: CHECKPOINT_HEIGHT,
-            mark: CHECKPOINT_HEIGHT,
-            last: FinalityPrediction::Noop,
-        })
-        .boxed()
-    }
-
-    fn transitions(state: &Self::State) -> BoxedStrategy<Self::Transition> {
-        let len = state.universe.headers.len();
-        let frontier = state.tip.saturating_sub(CHECKPOINT_HEIGHT) as usize;
-        let any_deliver = (0..len).prop_map(FinalityTransition::Deliver);
-        if frontier >= len {
-            // The trunk is exhausted: only duplicates remain.
-            return any_deliver.boxed();
-        }
-        let advance = (1usize..=FINALITY_BATCH).prop_map(move |n| FinalityTransition::Advance {
-            start: frontier,
-            len: n.min(len - frontier),
-        });
-        prop_oneof![3 => advance, 1 => any_deliver].boxed()
-    }
-
-    fn apply(mut state: Self::State, transition: &Self::Transition) -> Self::State {
-        match transition {
-            FinalityTransition::Deliver(index) => {
-                let header = state.universe.headers[*index];
-                let height = CHECKPOINT_HEIGHT + *index as u64 + 1;
-                if state.stored.contains(&header.block_hash()) {
-                    state.last = FinalityPrediction::Noop;
-                } else if !state.stored.contains(&header.prev_blockhash) {
-                    state.last = FinalityPrediction::UnknownAncestor;
-                } else {
-                    state.stored.insert(header.block_hash());
-                    state.tip = state.tip.max(height);
-                    let before = state.mark;
-                    advance_mark(&mut state);
-                    state.last = FinalityPrediction::Connected {
-                        connected: 1,
-                        advanced: state.mark > before,
-                    };
-                }
-            }
-            FinalityTransition::Advance { start, len } => {
-                let before = state.mark;
-                for offset in 0..*len {
-                    let header = state.universe.headers[start + offset];
-                    state.stored.insert(header.block_hash());
-                    state.tip = state
-                        .tip
-                        .max(CHECKPOINT_HEIGHT + (start + offset) as u64 + 1);
-                }
-                // One finality step per batch, like the core: the rule runs after
-                // the whole run is stored.
-                advance_mark(&mut state);
-                state.last = FinalityPrediction::Connected {
-                    connected: *len,
-                    advanced: state.mark > before,
-                };
-            }
-        }
-        state
-    }
-}
-
-/// E6: the mark follows the tip at the production depth.
-///
-/// The specs disable the mainnet partition-safety requirement. The remaining
-/// requirement is the tip block's own work, which the tip always carries above
-/// the mark, so nothing else gates the advance.
-fn advance_mark(state: &mut FinalityModel) {
-    let candidate = state.tip.saturating_sub(crate::COINBASE_MATURITY);
-    if candidate > state.mark {
-        state.mark = candidate;
-    }
-}
-
-struct FinalitySut {
-    core: Core,
-    finalized_prefix: Vec<BlockHash>,
-    last_work: U256,
-}
-
-impl StateMachineTest for FinalityMachine {
-    type SystemUnderTest = FinalitySut;
-    type Reference = FinalityMachine;
-
-    fn init_test(model: &FinalityModel) -> FinalitySut {
-        let core = mainnet_core(&[(CHECKPOINT_HEIGHT, model.universe.genesis)]);
-        let last_work = work(&core);
-        FinalitySut {
-            core,
-            finalized_prefix: vec![model.universe.genesis.block_hash()],
-            last_work,
-        }
-    }
-
-    fn apply(
-        mut sut: FinalitySut,
-        model: &FinalityModel,
-        transition: FinalityTransition,
-    ) -> FinalitySut {
-        let headers: &[BitcoinHeader] = match transition {
-            FinalityTransition::Deliver(index) => {
-                std::slice::from_ref(&model.universe.headers[index])
-            }
-            FinalityTransition::Advance { start, len } => {
-                &model.universe.headers[start..start + len]
-            }
-        };
-        let before = sut.core.state().expect("state");
-        let outcome = sut
-            .core
-            .apply(Action::SubmitBitcoinHeaders { headers, now: None });
-        let after = sut.core.state().expect("state");
-
-        // E6: `SubmitBitcoinOutcome::finalized` reports exactly the mark movement the
-        // model predicted.
-        match (&model.last, &outcome) {
-            (FinalityPrediction::Noop, Ok(Outcome::BitcoinSubmitted(result))) => {
-                assert_eq!(result.accepted, 0, "model expected a no-op");
-                assert!(result.finalized.is_none(), "a no-op advanced the mark");
-            }
-            (FinalityPrediction::UnknownAncestor, Err(Error::UnknownAncestor(_))) => {
-                assert_eq!(before, after, "a rejected header changed the store");
-            }
-            (
-                FinalityPrediction::Connected {
-                    connected,
-                    advanced: true,
-                },
-                Ok(Outcome::BitcoinSubmitted(result)),
-            ) => {
-                assert_eq!(result.accepted, *connected);
-                assert_eq!(result.tip_height, model.tip);
-                assert_eq!(
-                    result.finalized,
-                    Some(model.mark),
-                    "the submission did not report the new mark"
-                );
-            }
-            (
-                FinalityPrediction::Connected {
-                    connected,
-                    advanced: false,
-                },
-                Ok(Outcome::BitcoinSubmitted(result)),
-            ) => {
-                assert_eq!(result.accepted, *connected);
-                assert_eq!(result.tip_height, model.tip);
-                assert_eq!(result.finalized, None, "the mark advanced unexpectedly");
-            }
-            (expected, other) => panic!("model expected {expected:?}, core returned {other:?}"),
-        }
-
-        let mark = after.finalized.expect("initialized store has a mark");
-        while CHECKPOINT_HEIGHT + sut.finalized_prefix.len() as u64 <= mark {
-            let height = CHECKPOINT_HEIGHT + sut.finalized_prefix.len() as u64;
-            sut.finalized_prefix.push(
-                sut.core
-                    .header_at(height)
-                    .expect("read")
-                    .unwrap_or_else(|| panic!("no canonical header at {height}"))
-                    .block_hash(),
-            );
-        }
-        sut.last_work = work(&sut.core);
-        sut
-    }
-
-    fn check_invariants(sut: &FinalitySut, model: &FinalityModel) {
-        let state = sut.core.state().expect("state");
-        // E6: the mark is the model's mark and sits exactly at the depth.
-        assert_eq!(state.finalized, Some(model.mark));
-        assert_eq!(state.best_fork, Some(0));
-        assert_eq!(sut.core.tip_height().expect("read"), Some(model.tip));
-        assert_eq!(
-            model.mark,
-            model
-                .tip
-                .saturating_sub(crate::COINBASE_MATURITY)
-                .max(CHECKPOINT_HEIGHT),
-            "the mark is not tip - depth"
-        );
-
-        // E4 (shared): the stored set includes the branches.
-        let stored: HashSet<BlockHash> = sut
-            .core
-            .stored_headers()
-            .expect("read")
-            .map(|header| header.expect("read").hash)
-            .collect();
-        assert_eq!(stored, model.stored, "the stored header set diverged");
-        // One root fork plus one fork per stored branch header.
-        let trunk = model.tip - CHECKPOINT_HEIGHT + 1;
-        let branches = model.stored.len() as u64 - trunk;
-        assert_eq!(
-            state.forks.len() as u64,
-            1 + branches,
-            "a stored branch must have its own fork"
-        );
-
-        // S3 (shared): the best chain still links through the trunk.
-        let chain = canonical_chain(&sut.core);
-        assert_eq!(chain.len() as u64, trunk);
-        assert_eq!(chain[0].block_hash(), model.universe.genesis.block_hash());
-        for pair in chain.windows(2) {
-            assert_eq!(pair[1].prev_blockhash, pair[0].block_hash());
-        }
-        assert_eq!(
-            sut.finalized_prefix.len() as u64,
-            model.mark - CHECKPOINT_HEIGHT + 1
-        );
-        assert_eq!(
-            sut.finalized_prefix,
-            chain[..=(model.mark - CHECKPOINT_HEIGHT) as usize]
-                .iter()
-                .map(|header| header.block_hash())
-                .collect::<Vec<_>>()
-        );
-        assert!(work(&sut.core) >= sut.last_work, "chainwork regressed");
-        assert_eq!(
-            state.rootstock,
-            RskState::default(),
-            "RSK state was touched"
-        );
-    }
-}
+use crate::{Action, Core, Error, Outcome, RskState};
 
 // ── 3. Expected difficulty: a network that enforces the retarget ────────────
 
@@ -491,7 +195,10 @@ impl StateMachineTest for DifficultyMachine {
             .collect();
         assert_eq!(stored, model.stored, "the stored header set diverged");
         assert_eq!(state.best_fork, Some(0));
-        assert_eq!(state.finalized, Some(CHECKPOINT_HEIGHT));
+        assert_eq!(
+            state.finalized.map(|mark| mark.height),
+            Some(CHECKPOINT_HEIGHT)
+        );
 
         let chain = canonical_chain(&sut.core);
         assert_eq!(chain[0].block_hash(), model.universe.genesis.block_hash());
@@ -656,7 +363,10 @@ impl StateMachineTest for FutureMachine {
             .collect();
         assert_eq!(stored, model.stored, "the stored header set diverged");
         assert_eq!(state.best_fork, Some(0));
-        assert_eq!(state.finalized, Some(CHECKPOINT_HEIGHT));
+        assert_eq!(
+            state.finalized.map(|mark| mark.height),
+            Some(CHECKPOINT_HEIGHT)
+        );
 
         let chain = canonical_chain(&sut.core);
         assert_eq!(chain[0].block_hash(), model.universe.genesis.block_hash());
@@ -665,62 +375,6 @@ impl StateMachineTest for FutureMachine {
         }
         assert_eq!(state.rootstock, RskState::default());
     }
-}
-
-// ── the runnable specs ───────────────────────────────────────────────────────
-
-// ── clause boundaries the machines cannot reach ─────────────────────────────
-
-/// E6: on mainnet the requirement gates the mark, not the depth alone. The
-/// synthetic chain is deeper than the window but cannot clear the estimated
-/// work, so the mark must not move.
-#[test]
-fn the_finality_requirement_gates_the_mark() {
-    let universe = finality_universe();
-    // The default configuration keeps the mainnet partition safety on.
-    let core = Core::new(
-        Config::in_memory(Network::Bitcoin)
-            .with_params(mainnet_params())
-            .with_checkpoints(&[(CHECKPOINT_HEIGHT, universe.genesis)]),
-    )
-    .expect("in-memory store");
-    let outcome = core
-        .apply(Action::SubmitBitcoinHeaders {
-            headers: &universe.headers,
-            now: None,
-        })
-        .expect("submit");
-    let Outcome::BitcoinSubmitted(result) = outcome else {
-        panic!("expected a submitted outcome");
-    };
-    assert_eq!(result.accepted, FINALITY_BLOCKS);
-    assert_eq!(
-        result.tip_height,
-        CHECKPOINT_HEIGHT + FINALITY_BLOCKS as u64
-    );
-
-    let finality = result.finality.expect("the requirement is measurable");
-    assert!(
-        !finality.clears(),
-        "a synthetic mainnet chain must not clear the estimated work"
-    );
-    assert_eq!(result.finalized, None, "the mark advanced without the work");
-    assert_eq!(
-        core.state().expect("state").finalized,
-        Some(CHECKPOINT_HEIGHT),
-        "the mark advanced without the required work"
-    );
-}
-
-prop_state_machine! {
-    #![proptest_config(ProptestConfig {
-        cases: 48,
-        .. ProptestConfig::default()
-    })]
-
-    /// E3 and E6: the fork gate and the mark on a trunk.
-    #[test]
-    fn finality_matches_the_spec(sequential 1..64 => FinalityMachine);
 }
 
 prop_state_machine! {

@@ -11,19 +11,19 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use bitcoin::Network;
 use bitcoin::block::BlockHash;
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::hashes::Hash as _;
 use bitcoin::pow::Work;
-use rsk_core::{COINBASE_MATURITY, Core, DIFFICULTY_PERIOD, FinalityStatus};
+use rsk_core::{Core, Readiness};
 use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::peers::{Peer, Pool};
 
-/// The caller's clock, in unix seconds, for the finality rule. The core keeps
-/// no internal clock of its own; this is where the header check and the
-/// finality rule get one.
+/// The caller's clock, in unix seconds. The core keeps no internal clock of its
+/// own; this is where the header check and the readiness call get one.
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -42,60 +42,6 @@ fn fmt_age(seconds: u64) -> String {
     } else {
         format!("{seconds} s")
     }
-}
-
-/// Network-partition safety in blocks at the anchor's work per block, with `Φ`
-/// — the requirement relative to the work carried. Below one the honest chain clears it; a
-/// fork with network share `s` is kept out while `Φ > s/(1-s)`.
-fn fmt_safety(status: &FinalityStatus) -> String {
-    let phi = status
-        .phi()
-        .map(|phi| format!(", Φ {phi:.3}"))
-        .unwrap_or_default();
-    format!(
-        "{}/{} blocks ({}%{phi})",
-        status.have_blocks(),
-        status.need_blocks(),
-        status.progress_percent()
-    )
-}
-
-/// The finality state a run starts from. The mark is the anchor of the next
-/// requirement: a fresh store starts at the initial trusted checkpoint, a
-/// resumed one at the newest mark it already finalized.
-fn log_finality_start(core: &Core, now: u64) -> Result<()> {
-    let Some(mark) = core.finalized_height()? else {
-        return Ok(());
-    };
-    let Some(header) = core.header_at(mark)? else {
-        return Ok(());
-    };
-    let tip = core.tip_height()?.unwrap_or(mark);
-    let age = fmt_age(now.saturating_sub(header.time as u64));
-    if tip == mark {
-        info!(
-            "finality: mark #{mark} (age {age}) is the initial trusted checkpoint; \
-             the first requirement is measured from it"
-        );
-    } else {
-        info!(
-            "finality: mark #{mark} (age {age}), tip #{tip}; \
-             the next requirement is measured from the mark, not the checkpoint"
-        );
-    }
-    if mark == 0 {
-        warn!(
-            "finality: genesis anchor — partition-safe finality is unavailable; \
-             ship a checkpoint"
-        );
-    } else if let Some(status) = core.finality_status(now)? {
-        info!(
-            "finality: partition safety {} at anchor #{} (estimated work since the mark)",
-            fmt_safety(&status),
-            status.anchor,
-        );
-    }
-    Ok(())
 }
 
 /// One mark advance, with the requirement that cleared it and when it happened.
@@ -147,42 +93,6 @@ fn partition_note(
     })
 }
 
-/// One mark advance, with the requirement that cleared it, when it happened, and (on
-/// the first one) whether the run looks partitioned.
-fn log_advance(
-    new: u64,
-    status: Option<FinalityStatus>,
-    nth: usize,
-    elapsed: f64,
-    now: u64,
-    partition: &str,
-) {
-    let which = if nth == 1 {
-        "first mark advance".to_string()
-    } else {
-        format!("mark advance #{nth}")
-    };
-    let note = if partition.is_empty() {
-        String::new()
-    } else {
-        format!("; {partition}")
-    };
-    match status {
-        Some(status) => {
-            let blocks = new.saturating_sub(status.anchor);
-            let checkpoints = new / DIFFICULTY_PERIOD - status.anchor / DIFFICULTY_PERIOD;
-            info!(
-                "finality: {which}: #{new} (from #{}, +{blocks} block(s), \
-                 +{checkpoints} checkpoint(s)) at {elapsed:.2}s — anchor age {}, partition safety {}{note}",
-                status.anchor,
-                fmt_age(now.saturating_sub(status.anchor_time)),
-                fmt_safety(&status),
-            );
-        }
-        None => info!("finality: {which}: #{new} at {elapsed:.2}s{note}"),
-    }
-}
-
 /// What a completed sync did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncReport {
@@ -192,8 +102,11 @@ pub struct SyncReport {
     pub batches: usize,
     /// Canonical tip height after the sync.
     pub tip: u64,
-    /// Finality mark after the sync.
+    /// Finality mark height after the sync.
     pub finalized: u64,
+    /// The readiness decision after the header sync. A not-ready decision
+    /// means the RSK scan must not start.
+    pub readiness: Readiness,
     /// Cumulative chain work at the tip.
     pub chainwork: Work,
     /// The greatest height advertised by the peers that drove the sync.
@@ -240,12 +153,6 @@ struct Stats {
     peer_height: u64,
     /// Peers the run connected to (used for the partition note).
     peers: usize,
-    /// Mark advances this run.
-    advances: usize,
-    /// Seconds from sync start to the first advance.
-    first_advance: Option<f64>,
-    /// The most recent requirement evaluation.
-    last_status: Option<FinalityStatus>,
 }
 
 /// Download and validate the tail above the current tip, driving the pool of
@@ -278,14 +185,7 @@ pub(crate) fn run(
             .max()
             .unwrap_or(0),
         peers: n,
-        advances: 0,
-        first_advance: None,
-        last_status: None,
     };
-
-    // What the first requirement will be measured from: the store's mark. A fresh
-    // starts at the checkpoint; a resumed one at its own last finalization.
-    log_finality_start(core, unix_now())?;
 
     // Every peer is a worker; `alive[i]` marks those still usable. The sync
     // round-robins across them and prefetches the next batch while the current
@@ -326,36 +226,11 @@ pub(crate) fn run(
         let out = core.submit_bitcoin_headers(&headers, now)?;
         stats.batches += 1;
         stats.total += out.accepted;
-        stats.last_status = out.finality;
         stats
             .works
             .push(core.chainwork()?.context("chainwork after submission")?);
         let tip = core.tip_height()?.context("tip after submission")?;
         let seen = first + out.accepted as u64 - 1;
-
-        // Every mark advance is reported, whenever it happens. The first one
-        // also says whether the run looks partitioned.
-        if let Some(finalized) = out.finalized {
-            stats.advances += 1;
-            let elapsed = stats.started.elapsed().as_secs_f64();
-            if stats.first_advance.is_none() {
-                stats.first_advance = Some(elapsed);
-            }
-            let partition = if stats.advances == 1 {
-                let live = alive.iter().filter(|a| **a).count();
-                partition_note(core, now, stats.peer_height, live, false)?
-            } else {
-                String::new()
-            };
-            log_advance(
-                finalized,
-                out.finality,
-                stats.advances,
-                elapsed,
-                now,
-                &partition,
-            );
-        }
 
         // Print the first handful, then every 20th batch, so a long run stays
         // readable. Until the first advance, show how far along the requirement is.
@@ -367,12 +242,8 @@ pub(crate) fn run(
             };
             let rate = stats.total as f64 / stats.started.elapsed().as_secs_f64().max(0.001);
             let live = alive.iter().filter(|a| **a).count();
-            let safety = match (stats.advances, out.finalized, out.finality) {
-                (0, None, Some(status)) => format!("  partition safety {}", fmt_safety(&status)),
-                _ => String::new(),
-            };
             info!(
-                "[{:>4}] headers {first}..={seen}  tip {tip}{percent}  {rate:.0} h/s  peer {server} ({live}/{n} up){safety}",
+                "[{:>4}] headers {first}..={seen}  tip {tip}{percent}  {rate:.0} h/s  peer {server} ({live}/{n} up)",
                 stats.batches
             );
         }
@@ -447,70 +318,59 @@ fn report(core: &Core, config: &Config, stats: &Stats) -> Result<SyncReport> {
     let chainwork = core.chainwork()?.context("chainwork after sync")?;
     info!("chainwork: {chainwork} (log2 {:.1})", chainwork.log2());
 
-    // 3. Genesis survived and the canonical (root) chain won.
+    // 3. Genesis survived and the best chain contains the finality mark.
     let genesis = core.header_at(0)?.context("genesis pruned")?;
     anyhow::ensure!(
         genesis.block_hash() == genesis_block(config.network).header.block_hash(),
         "genesis hash changed"
     );
+    let mark = core
+        .finality_mark()?
+        .context("no finality mark after sync")?;
     anyhow::ensure!(
-        core.best_fork()? == Some(0),
-        "a fork won the canonical chain"
+        core.header_at(mark.height)?
+            .is_some_and(|header| header.block_hash() == mark.hash),
+        "the best chain does not contain the finality mark"
     );
 
-    // 4. Finality. A lag is legitimate — the requirement may deny a chain —
-    // so this reports the state rather than asserting progress.
-    let finalized = core.finalized_height()?.unwrap_or(0);
-    let expected = tip.saturating_sub(COINBASE_MATURITY);
-    match stats.first_advance {
-        Some(first) => info!(
-            "finality: {} mark advance(s) this run; first at {first:.2}s, mark now #{finalized}",
-            stats.advances
-        ),
-        None => info!("finality: no mark advance this run; mark is still #{finalized}"),
-    }
+    // 4. Readiness. The mark is the block the RSK scan may start from. The
+    //    automatic call runs on mainnet; every other network has no automatic
+    //    evidence and needs the trusted call.
     let now = unix_now();
-    if finalized == 0 {
-        warn!(
-            "finality: genesis anchor — partition-safe finality is unavailable; \
-             ship a checkpoint"
-        );
+    let readiness = if config.network == Network::Bitcoin {
+        core.check_rootstock_ibd_readiness(now)?
     } else {
-        // Show the requirement whenever the mark is not where it should be, including
-        // after advances: a lagging mark says *why* (e.g. 92% of the requirement).
-        if (stats.advances == 0 || finalized < expected)
-            && let Some(status) = stats.last_status
-        {
-            info!(
-                "finality: partition safety {} at anchor #{} (age {})",
-                fmt_safety(&status),
-                status.anchor,
-                fmt_age(now.saturating_sub(status.anchor_time)),
-            );
-        }
-        if finalized < expected {
-            warn!(
-                "finality: mark #{finalized} is {} block(s) behind the expected mark \
-                 #{expected} — the requirement has not cleared",
-                expected - finalized
-            );
-        } else {
-            info!("finality: mark #{finalized} (expected mark ~#{expected})");
+        Readiness::Ready(core.check_rootstock_ibd_readiness_trusted()?)
+    };
+    match &readiness {
+        Readiness::Ready(block) => info!(
+            "readiness: ready at mark #{} ({}){}",
+            block.height,
+            block.hash,
+            match now.checked_sub(block.time) {
+                Some(age) => format!(", {} old", fmt_age(age)),
+                None => String::new(),
+            }
+        ),
+        Readiness::NotReady(reason) => {
+            warn!("readiness: not ready ({reason:?}); the RSK scan is skipped");
         }
     }
 
     // 5. Whether this run looked partitioned. Evidence, not proof: a fork served
     // at the peers' height would pass it, but a stale or lagging tip will not.
     match partition_note(core, now, stats.peer_height, stats.peers, true) {
-        Ok(note) => info!("finality: {note}"),
-        Err(e) => warn!("finality: could not judge partitioning: {e}"),
+        Ok(note) => info!("partition: {note}"),
+        Err(e) => warn!("partition: could not judge partitioning: {e}"),
     }
 
+    let finalized = core.finalized_height()?.unwrap_or(0);
     Ok(SyncReport {
         headers: stats.total,
         batches: stats.batches,
         tip,
         finalized,
+        readiness,
         chainwork,
         peer_height: stats.peer_height,
         coinbase: crate::CoinbaseReport::default(),

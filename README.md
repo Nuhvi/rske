@@ -40,26 +40,29 @@ See `cargo run -p rsk-cli -- <command> --help` for the flags of each command.
 First, we sync Bitcoin headers like any SPV wallet.
 
 Second, because our Rootstock checkpoints are derived from evidence on Bitcoin,
-the node must first decide which Bitcoin blocks it can treat as practically
-impossible to reorg. The simplest definition of a final block is a block with
-100 confirmations. However, waiting to find the best chain from your peers slows
-this finalization down, which delays the next steps — and it assumes no network
-partitioning attack.
+the node must first decide which Bitcoin block it can treat as practically
+impossible to reorg. It stores that block as the **finality mark**: a height and
+a hash. A **checkpoint** is the newest difficulty-period start at or below the
+mark.
 
-The solution is to estimate the cumulative work expected since the latest
-trusted final block, and treat a block as **final** once the work above the
-previous mark passes that bar. A **checkpoint** is the newest difficulty-period
-start at or below the mark. The bar is the larger of:
+The readiness call answers one question: is the Bitcoin view final enough, and
+from which block may the Rootstock scan start? The automatic call tests three
+conditions:
 
-- 100 blocks' worth of work at the current final block's difficulty
-- the cumulative work we estimate the network would have done since that block.
+1. the tip is recent relative to the caller's clock;
+2. the cumulative work since the mark is at least the work a price-law model
+   expects for the elapsed time;
+3. the target block sits at the confirmation depth below the tip.
 
-
-Creating a bitcoin non-canonical fork that passes that bar is assumed to cost
-100s of millions of dollars worth energy consumption and opportunity cost.
+The call advances the mark to the target in the same transaction and refuses
+any header whose chain does not contain the mark. A caller with no clock, or a
+caller that has already checked for a partition, uses the trusted call, which
+skips the first two conditions. The estimate is a config switch: a hashrate
+boom can make it too low to be evidence, and a hashrate bust can make it too
+high to pass.
 
 See [Partition-safe IBD](https://github.com/Nuhvi/partition-safe-ibd) for the
-derivation and backtest of the estimation of cumulative, and cost calculations.
+derivation and backtest of the estimate.
 
 ## Acknowledgment
 

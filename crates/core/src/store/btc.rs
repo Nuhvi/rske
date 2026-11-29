@@ -5,6 +5,8 @@
 //! write them all live here, so every Bitcoin persistence detail is in one
 //! place.
 
+use std::str::FromStr;
+
 use bitcoin::Network;
 use bitcoin::block::BlockHash;
 use bitcoin::block::Header as BitcoinHeader;
@@ -35,11 +37,14 @@ const BTC_META: TableDefinition<&str, Meta> = TableDefinition::new("btc_meta");
 
 /// The finality **mark**: the newest header settled as un-reorgable. Any height,
 /// advanced only forward; it is also the **anchor** the next bar is measured
-/// from, and the period starts at or below it are the **checkpoints**. See
-/// [`crate::btc::finality`] for the rule.
+/// from, and the period starts at or below it are the **checkpoints**. The
+/// store keeps the height and the hash together. See [`crate::btc::readiness`]
+/// for the rule.
 const META_FINALIZED: &str = "finalized_height";
-/// The greatest clock ([`crate::Core::submit_bitcoin_headers`]'s `now`) ever seen, so
-/// a later one cannot shrink the bar by winding the clock back.
+/// The block hash of the finality mark, written with [`META_FINALIZED`].
+const META_FINALIZED_HASH: &str = "finalized_hash";
+/// The greatest clock the automatic readiness call has seen, so a later call
+/// cannot shrink the estimate window by winding the clock back.
 const META_NOW: &str = "finality_now";
 const META_BEST_FORK: &str = "best_fork";
 const META_NEXT_FORK: &str = "next_fork";
@@ -56,14 +61,9 @@ pub(super) fn open_tables(txn: &WriteTransaction) -> Result<(), Error> {
     Ok(())
 }
 
-/// The Bitcoin reads the finality rule needs. Implemented for both transaction
-/// types so the rule runs identically in a read snapshot (status output) and in
-/// the writer (a submission).
+/// The stored-header reads the readiness helpers need. Implemented for both
+/// transaction types so the helpers run inside the writer.
 pub(crate) trait BtcReads {
-    fn network(&self) -> Result<Option<Network>, Error>;
-    fn best_fork(&self) -> Result<Option<u64>, Error>;
-    fn fork_tip(&self, fork_id: u64) -> Result<Option<(u64, BlockHash)>, Error>;
-    fn finalized_height(&self) -> Result<Option<u64>, Error>;
     fn header_at(&self, fork_id: u64, height: u64) -> Result<Option<BitcoinHeader>, Error>;
     fn work_at(&self, fork_id: u64, height: u64) -> Result<Option<Work>, Error>;
 }
@@ -71,22 +71,6 @@ pub(crate) trait BtcReads {
 macro_rules! impl_btc_reads {
     ($txn:ty) => {
         impl BtcReads for $txn {
-            fn network(&self) -> Result<Option<Network>, Error> {
-                <$txn>::network(self)
-            }
-
-            fn best_fork(&self) -> Result<Option<u64>, Error> {
-                <$txn>::best_fork(self)
-            }
-
-            fn fork_tip(&self, fork_id: u64) -> Result<Option<(u64, BlockHash)>, Error> {
-                <$txn>::fork_tip(self, fork_id)
-            }
-
-            fn finalized_height(&self) -> Result<Option<u64>, Error> {
-                <$txn>::finalized_height(self)
-            }
-
             fn header_at(&self, fork_id: u64, height: u64) -> Result<Option<BitcoinHeader>, Error> {
                 <$txn>::header_at(self, fork_id, height)
             }
@@ -435,14 +419,41 @@ macro_rules! btc_read_methods {
             Ok(table.last()?.map(|(height, _)| height.value()))
         }
 
-        /// The finality mark, if the store is initialized. Monotonic: only the
-        /// submit path
-        /// advances it, and only forward.
-        pub(crate) fn finalized_height(&self) -> Result<Option<u64>, Error> {
-            self.meta_u64(META_FINALIZED)
+        /// The finality mark as a block identity, if the store is initialized.
+        /// The height and the hash are written together, so the pair is always
+        /// complete.
+        pub(crate) fn finalized_mark(&self) -> Result<Option<(u64, BlockHash)>, Error> {
+            let height = self.meta_u64(META_FINALIZED)?;
+            let text = {
+                let table = self.txn.open_table(BTC_META)?;
+                table
+                    .get(META_FINALIZED_HASH)?
+                    .and_then(|value| value.value().as_text().map(str::to_owned))
+            };
+            match (height, text) {
+                (None, None) => Ok(None),
+                (Some(height), Some(text)) => {
+                    let hash = BlockHash::from_str(&text).map_err(|error| {
+                        Error::Internal(format!("stored finality hash {text}: {error}"))
+                    })?;
+                    Ok(Some((height, hash)))
+                }
+                (Some(height), None) => Err(Error::Internal(format!(
+                    "finality mark at {height} has no stored hash"
+                ))),
+                (None, Some(text)) => Err(Error::Internal(format!(
+                    "finality hash {text} has no stored height"
+                ))),
+            }
         }
 
-        /// The greatest clock the finality rule has seen, if any.
+        /// The finality mark height, if the store is initialized. Monotonic:
+        /// only the readiness calls advance it, and only forward.
+        pub(crate) fn finalized_height(&self) -> Result<Option<u64>, Error> {
+            Ok(self.finalized_mark()?.map(|(height, _)| height))
+        }
+
+        /// The greatest clock the readiness call has seen, if any.
         pub(crate) fn now_hwm(&self) -> Result<Option<u64>, Error> {
             self.meta_u64(META_NOW)
         }
@@ -640,6 +651,7 @@ impl WriteTxn {
         };
         forks.insert(0, root)?;
         meta.insert(META_FINALIZED, Meta::U64(last))?;
+        meta.insert(META_FINALIZED_HASH, Meta::Text(last_hash.to_string()))?;
         meta.insert(META_BEST_FORK, Meta::U64(0))?;
         meta.insert(META_NEXT_FORK, Meta::U64(1))?;
         Ok(())
@@ -831,6 +843,89 @@ impl WriteTxn {
         Ok(())
     }
 
+    /// Trim every fork that excludes the finality mark.
+    ///
+    /// The canonical chain is the best chain once the mark has moved onto it.
+    /// For every other fork, the chain contains the mark when its block at the
+    /// mark's height is the mark block. A fork that contains the mark keeps
+    /// every row, so a branch above the mark stays extendable. A fork that does
+    /// not contain the mark loses every row from its first divergence from the
+    /// canonical chain to its tip, and the fork itself goes when no row is
+    /// left. The canonical chain's own rows are never touched.
+    pub(crate) fn prune_to_mark(&self, height: u64, hash: BlockHash) -> Result<(), Error> {
+        let Some(best) = self.best_fork()? else {
+            return Err(Error::Internal(
+                "the finality mark moved without a best chain".into(),
+            ));
+        };
+        if !self.fork_contains(best, height, hash)? {
+            return Err(Error::Internal(format!(
+                "the best chain does not contain the finality mark at {height}"
+            )));
+        }
+        let first_stored = self.fork_meta(0)?.map_or(0, |meta| meta.forkpoint);
+
+        for (fork, meta) in self.all_forks()? {
+            if fork == best || self.fork_contains(fork, height, hash)? {
+                continue;
+            }
+            // The first height whose block on this fork's chain differs from
+            // the canonical block there. Below its forkpoint the chain resolves
+            // through the ancestors, so a shared prefix compares equal and is
+            // kept: the canonical chain needs those rows.
+            let mut divergence = None;
+            for h in first_stored..=meta.tip_height {
+                let here = self.header_at(fork, h)?.map(|header| header.block_hash());
+                let canonical = self.header_at(best, h)?.map(|header| header.block_hash());
+                if here != canonical {
+                    divergence = Some(h);
+                    break;
+                }
+            }
+            let Some(first) = divergence else {
+                // Every surviving row is canonical. Keep the fork so a caller
+                // can still see the shared prefix; its old branch is gone.
+                continue;
+            };
+            let from = first.max(meta.forkpoint);
+            self.remove_fork_rows(fork, from, meta.tip_height)?;
+            if from == meta.forkpoint {
+                let mut forks = self.txn.open_table(BTC_FORKS)?;
+                forks.remove(fork)?;
+                continue;
+            }
+            // Keep the rows below the divergence and move the tip to the last
+            // kept row.
+            let mut meta = meta;
+            meta.tip_height = from - 1;
+            meta.tip_hash = self
+                .header_at(fork, from - 1)?
+                .ok_or_else(|| Error::Internal(format!("no kept row below {from}")))?
+                .block_hash();
+            meta.tip_work = self.work_at(fork, from - 1)?.ok_or_else(|| {
+                Error::Internal(format!("no work at the trimmed tip {}", from - 1))
+            })?;
+            let mut forks = self.txn.open_table(BTC_FORKS)?;
+            forks.insert(fork, meta)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `fork`'s chain has `hash` at `height`. A fork whose tip is below
+    /// `height` does not reach it.
+    fn fork_contains(&self, fork: u64, height: u64, hash: BlockHash) -> Result<bool, Error> {
+        let Some(meta) = self.fork_meta(fork)? else {
+            return Ok(false);
+        };
+        if meta.tip_height < height {
+            return Ok(false);
+        }
+        Ok(self
+            .header_at(fork, height)?
+            .is_some_and(|header| header.block_hash() == hash))
+    }
+
+    /// Delete every row of `fork` in `from..=tip`.
     fn remove_fork_rows(&self, fork: u64, from: u64, tip: u64) -> Result<(), Error> {
         if tip < from {
             return Ok(());
@@ -948,14 +1043,15 @@ impl WriteTxn {
         Ok(())
     }
 
-    /// Record the finality mark.
-    pub(crate) fn set_finalized(&self, height: u64) -> Result<(), Error> {
+    /// Record the finality mark: the height and the block hash, together.
+    pub(crate) fn set_finalized(&self, height: u64, hash: BlockHash) -> Result<(), Error> {
         let mut meta = self.txn.open_table(BTC_META)?;
         meta.insert(META_FINALIZED, Meta::U64(height))?;
+        meta.insert(META_FINALIZED_HASH, Meta::Text(hash.to_string()))?;
         Ok(())
     }
 
-    /// Record the greatest clock the finality rule has seen.
+    /// Record the greatest clock the readiness call has seen.
     pub(crate) fn set_now_hwm(&self, now: u64) -> Result<(), Error> {
         let mut meta = self.txn.open_table(BTC_META)?;
         meta.insert(META_NOW, Meta::U64(now))?;
