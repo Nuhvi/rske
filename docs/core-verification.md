@@ -119,8 +119,10 @@ Extend the fixture when a rule needs it. Cover:
 - batch cuts at the first new header, at the fork point and at a stored
   suffix.
 
-The regression file is `crates/core/specs/<machine>.txt`. Keep it in version
-control.
+The regression file is
+`crates/core/proptest-regressions/specs/<source>.txt`. The machine config sets
+this path with `FileFailurePersistence::Direct`, because the default path does
+not resolve for sources outside `src/`. Keep the file in version control.
 
 The model must not call the crate helper that the system under test uses. A
 model that shares the helper agrees with a broken helper by construction. For

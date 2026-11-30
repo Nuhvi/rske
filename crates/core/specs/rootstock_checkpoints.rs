@@ -16,6 +16,7 @@ use bitcoin::consensus::Encodable as _;
 use bitcoin::hashes::Hash as _;
 use bitcoin::pow::CompactTarget;
 use proptest::prelude::*;
+use proptest::test_runner::FileFailurePersistence;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 use rsk_consensus::types::header::Header as RskHeader;
 
@@ -552,9 +553,20 @@ impl StateMachineTest for RskMachine {
     }
 }
 
+/// The failure seeds for the Rootstock checkpoint machine.
+///
+/// `proptest` cannot derive the path here. It looks for `lib.rs` next to the
+/// test source, and `specs/` is outside `src/`. The default then writes into
+/// the test folder. This constant keeps the seeds in `proptest-regressions/`.
+const REGRESSION_FILE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/proptest-regressions/specs/rootstock_checkpoints.txt"
+);
+
 prop_state_machine! {
     #![proptest_config(ProptestConfig {
         cases: 48,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSION_FILE))),
         .. ProptestConfig::default()
     })]
 

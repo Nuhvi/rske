@@ -23,6 +23,7 @@ use bitcoin::block::{BlockHash, Header as BitcoinHeader};
 use bitcoin::hashes::Hash as _;
 use bitcoin::pow::Work;
 use proptest::prelude::*;
+use proptest::test_runner::FileFailurePersistence;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 
 use super::support::{
@@ -1812,9 +1813,20 @@ fn btc_10_outcome() {
     assert_eq!(out.tip_height, CHECKPOINT_HEIGHT + 6);
 }
 
+/// The failure seeds for the chain machine.
+///
+/// `proptest` cannot derive the path here. It looks for `lib.rs` next to the
+/// test source, and `specs/` is outside `src/`. The default then writes into
+/// the test folder. This constant keeps the seeds in `proptest-regressions/`.
+const REGRESSION_FILE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/proptest-regressions/specs/bitcoin_header_chain.txt"
+);
+
 prop_state_machine! {
     #![proptest_config(ProptestConfig {
         cases: proptest_cases(64),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSION_FILE))),
         .. ProptestConfig::default()
     })]
 
