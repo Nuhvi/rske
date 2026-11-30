@@ -171,9 +171,10 @@ mod proofs {
         assert_eq!(is_above_mark(target, mark), target > mark);
     }
 
-    /// The clock-anchored block is a stored row at or before the clock.
+    /// The clock-anchored block is the highest stored best-chain block at or
+    /// before the clock, and `None` means every row is after it.
     #[kani::proof]
-    fn the_clock_anchored_block_is_at_or_before_the_clock() {
+    fn the_clock_anchored_block_is_the_highest_row_at_or_before_the_clock() {
         let t0: u64 = kani::any();
         let t1: u64 = kani::any();
         let t2: u64 = kani::any();
@@ -183,8 +184,75 @@ mod proofs {
             Ok::<_, ()>(Some(times[height as usize]))
         })
         .expect("infallible");
-        if let Some(height) = anchored {
-            assert!(times[height as usize] <= clock);
+        match anchored {
+            Some(height) => {
+                assert!(times[height as usize] <= clock);
+                // No higher row qualifies.
+                assert!(!(height < 1 && times[1] <= clock));
+                assert!(!(height < 2 && times[2] <= clock));
+            }
+            None => {
+                assert!(times[0] > clock);
+                assert!(times[1] > clock);
+                assert!(times[2] > clock);
+            }
+        }
+    }
+
+    /// The stored-height lookup names the highest stored row at or below
+    /// `from`, and `None` means no row in the range is stored.
+    #[kani::proof]
+    fn the_stored_height_lookup_is_the_highest_stored_row() {
+        let s0: bool = kani::any();
+        let s1: bool = kani::any();
+        let s2: bool = kani::any();
+        let s3: bool = kani::any();
+        let stored = [s0, s1, s2, s3];
+        let found = highest_stored_at_or_below(3, 0, |height| Ok::<_, ()>(stored[height as usize]))
+            .expect("infallible");
+        match found {
+            Some(height) => {
+                assert!(stored[height as usize]);
+                // No higher row is stored.
+                assert!(!(height < 1 && stored[1]));
+                assert!(!(height < 2 && stored[2]));
+                assert!(!(height < 3 && stored[3]));
+            }
+            None => {
+                assert!(!stored[0]);
+                assert!(!stored[1]);
+                assert!(!stored[2]);
+                assert!(!stored[3]);
+            }
+        }
+    }
+
+    /// The recency window is absolute: the same answer in either direction.
+    #[kani::proof]
+    fn the_recency_window_is_symmetric() {
+        let a: u64 = kani::any();
+        let b: u64 = kani::any();
+        let window: u64 = kani::any();
+        assert_eq!(is_recent(a, b, window), is_recent(b, a, window));
+    }
+
+    /// The effective clock is at least each of its inputs.
+    #[kani::proof]
+    fn the_effective_clock_is_the_greatest() {
+        let now: u64 = kani::any();
+        let chain: u64 = kani::any();
+        let has_high_water: bool = kani::any();
+        let high_water_value: u64 = kani::any();
+        let high_water = if has_high_water {
+            Some(high_water_value)
+        } else {
+            None
+        };
+        let effective = effective_clock(now, high_water, chain);
+        assert!(effective >= now);
+        assert!(effective >= chain);
+        if has_high_water {
+            assert!(effective >= high_water_value);
         }
     }
 

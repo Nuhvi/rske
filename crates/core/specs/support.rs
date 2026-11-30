@@ -257,11 +257,16 @@ pub(super) struct HeaderUniverse {
     /// adjacent pair and triple in a run, plus link-break, bad-PoW, duplicate
     /// and empty batches.
     pub(super) batches: Vec<Vec<usize>>,
+    /// A canonical coinbase row for the genesis, so the machine can check that
+    /// a readiness call never drops one.
+    pub(super) coinbase: Transaction,
+    pub(super) coinbase_proof: MerkleBlock,
 }
 
 /// Build the chain-delivery fixture.
 pub(super) fn header_universe() -> HeaderUniverse {
-    let genesis = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let (genesis, coinbase, coinbase_proof) =
+        coinbase_fixture(BlockHash::all_zeros(), CHECKPOINT_TIME);
     let g = genesis.block_hash();
     let mut headers = Vec::new();
     let mut kinds = Vec::new();
@@ -355,6 +360,8 @@ pub(super) fn header_universe() -> HeaderUniverse {
         headers,
         kinds,
         batches,
+        coinbase,
+        coinbase_proof,
     }
 }
 

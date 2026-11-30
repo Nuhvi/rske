@@ -14,6 +14,10 @@
 //! extension and a trimmed prefix; the divergence trim, including a fork of a
 //! fork; and coinbase retention across a mark move and a failed call.
 //!
+//! The same file holds the readiness state machine. It composes the
+//! `bitcoin-header-chain` model and adds the mark, the high-water mark, the
+//! estimate switch, the zero-estimate target and coinbase retention.
+//!
 //! Run just this capability's spec:
 //!
 //! ```text
@@ -25,15 +29,23 @@ use bitcoin::Network;
 use bitcoin::block::{BlockHash, Header as BitcoinHeader};
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::hashes::Hash as _;
+use bitcoin::pow::Work;
+use proptest::prelude::*;
+use proptest::test_runner::FileFailurePersistence;
+use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 
+use super::bitcoin_header_chain::{
+    HeaderModel, HeaderPrediction, HeaderSut, assert_outcome, check_chain_invariants,
+};
 use super::support::{
-    CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EXPECTED_WORK, coinbase_fixture, expect_accepted,
-    expect_err, mainnet_params, mine, received_work, testnet_params, tip_clock,
+    CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EXPECTED_WORK, NOW, coinbase_fixture, expect_accepted,
+    expect_err, header_universe, mainnet_params, mine, proptest_cases, received_work,
+    testnet_params, tip_clock, work,
 };
 use crate::btc::finality::{estimated_work, is_checkpoint};
 use crate::{
-    Action, COINBASE_MATURITY, Config, Core, DIFFICULTY_PERIOD, Error, Estimate, FinalizedMark,
-    Outcome, Readiness, Reason, TrustedBlock,
+    Action, COINBASE_MATURITY, Config, Core, CoreState, DIFFICULTY_PERIOD, Error, Estimate,
+    FinalizedMark, Outcome, Readiness, Reason, TrustedBlock,
 };
 
 // ── fixtures ────────────────────────────────────────────────────────────────
@@ -1229,4 +1241,444 @@ fn rib_12_zero_estimate_target() {
         check(&stale_core, stale),
         Readiness::NotReady(Reason::StaleTip)
     );
+}
+
+// ── the readiness state machine ─────────────────────────────────────────────
+
+/// The confirmation depth the machine's readiness calls use. It is small so a
+/// short delivery universe can move the mark and exercise the gate and the trim.
+const READINESS_DEPTH: u64 = 2;
+/// The automatic call's default freshness window, in seconds.
+const FRESHNESS: u64 = 3_600;
+
+/// The failure seeds for the readiness machine.
+const REGRESSION_FILE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/proptest-regressions/specs/rootstock_ibd_readiness.txt"
+);
+
+/// The header-chain model plus the readiness dimensions.
+///
+/// The chain model owns the delivery and fork state. This model owns the
+/// policy: the mark, the high-water mark, the estimate switch and the
+/// zero-estimate target. A later capability can embed this model in the same
+/// way.
+#[derive(Clone, Debug)]
+struct ReadinessModel {
+    chain: HeaderModel,
+    mark_height: u64,
+    mark_hash: BlockHash,
+    high_water: Option<u64>,
+    /// The expected work the automatic call compares against. Zero exercises
+    /// the zero-estimate target; a value above the fixture's work exercises
+    /// `WorkShort`.
+    expected: U256,
+    /// Whether the automatic estimate is enabled.
+    estimate_enabled: bool,
+    last: ReadinessPrediction,
+}
+
+impl ReadinessModel {
+    fn new(chain: HeaderModel, expected: U256, estimate_enabled: bool) -> Self {
+        let last = ReadinessPrediction::Chain(chain.last.clone());
+        let mark_hash = chain.universe.genesis.block_hash();
+        Self {
+            chain,
+            mark_height: CHECKPOINT_HEIGHT,
+            mark_hash,
+            high_water: None,
+            expected,
+            estimate_enabled,
+            last,
+        }
+    }
+
+    /// The chain time at the best tip: the median of the last 11 header times,
+    /// or the tip's own time when the window is not fully stored.
+    fn chain_time(&self) -> u64 {
+        let tip = self.chain.tip();
+        if tip < CHECKPOINT_HEIGHT + 10 {
+            return u64::from(self.chain.chain_row(self.chain.best_fork, tip).0.time);
+        }
+        let mut times = [0u32; crate::MEDIAN_TIME_PAST];
+        for (offset, slot) in times.iter_mut().enumerate() {
+            *slot = self
+                .chain
+                .chain_row(self.chain.best_fork, tip - offset as u64)
+                .0
+                .time;
+        }
+        times.sort_unstable();
+        u64::from(times[times.len() / 2])
+    }
+
+    /// The trusted block the call would return for `height`.
+    fn trusted_block(&self, height: u64) -> TrustedBlock {
+        let (header, _) = self.chain.chain_row(self.chain.best_fork, height);
+        TrustedBlock {
+            height,
+            hash: header.block_hash(),
+            time: u64::from(header.time),
+        }
+    }
+
+    /// The cumulative work from the mark to the best tip.
+    fn received_work(&self) -> Work {
+        let tip = self.chain.tip();
+        let (_, from) = self.chain.chain_row(self.chain.best_fork, self.mark_height);
+        let (_, to) = self.chain.chain_row(self.chain.best_fork, tip);
+        to - from
+    }
+
+    /// Move the mark and trim every fork that excludes it.
+    fn advance_mark(&mut self, height: u64) {
+        self.mark_height = height;
+        self.mark_hash = self
+            .chain
+            .chain_block(self.chain.best_fork, height)
+            .expect("the target is on the best chain");
+        self.chain.trim_forks(height, self.mark_hash);
+    }
+
+    /// The highest best-chain height at or before `clock`, from the spec.
+    fn clock_anchored_block(&self, clock: u64) -> u64 {
+        let mut height = self.chain.tip();
+        loop {
+            if u64::from(self.chain.chain_row(self.chain.best_fork, height).0.time) <= clock {
+                return height;
+            }
+            assert!(
+                height > CHECKPOINT_HEIGHT,
+                "the checkpoint time is after the effective clock"
+            );
+            height -= 1;
+        }
+    }
+
+    /// Apply one readiness call to the model.
+    fn readiness(mut self, trusted: bool, now: Option<u64>) -> Self {
+        let tip = self.chain.tip();
+        let tip_time = self.chain.tip_time();
+        let standard = tip.saturating_sub(READINESS_DEPTH).max(CHECKPOINT_HEIGHT);
+
+        // The standard target at or below the mark is already final.
+        if standard <= self.mark_height {
+            self.last = ReadinessPrediction::Readiness(Readiness::Ready(
+                self.trusted_block(self.mark_height),
+            ));
+            return self;
+        }
+
+        if !trusted {
+            let now = now.expect("the automatic call has a clock");
+            let effective = now.max(self.high_water.unwrap_or(0)).max(self.chain_time());
+            self.high_water = Some(
+                self.high_water
+                    .map_or(effective, |seen| seen.max(effective)),
+            );
+            if tip_time.abs_diff(now) > FRESHNESS {
+                self.last = ReadinessPrediction::Readiness(Readiness::NotReady(Reason::StaleTip));
+                return self;
+            }
+            if !self.estimate_enabled {
+                self.last =
+                    ReadinessPrediction::Readiness(Readiness::NotReady(Reason::PartitionUnchecked));
+                return self;
+            }
+            let expected = self.expected;
+            let received = self.received_work();
+            if U256::from_be_bytes(received.to_be_bytes()) < expected {
+                self.last =
+                    ReadinessPrediction::Readiness(Readiness::NotReady(Reason::WorkShort {
+                        received,
+                        expected,
+                    }));
+                return self;
+            }
+
+            // A zero estimate does not fail: the depth alone decides, from the
+            // latest block at or before the effective clock.
+            let target = if expected.is_zero() {
+                self.clock_anchored_block(effective)
+                    .saturating_sub(READINESS_DEPTH)
+                    .max(CHECKPOINT_HEIGHT)
+            } else {
+                standard
+            };
+            if target <= self.mark_height {
+                self.last = ReadinessPrediction::Readiness(Readiness::Ready(
+                    self.trusted_block(self.mark_height),
+                ));
+                return self;
+            }
+            let block = self.trusted_block(target);
+            self.advance_mark(target);
+            self.last = ReadinessPrediction::Readiness(Readiness::Ready(block));
+            return self;
+        }
+
+        let block = self.trusted_block(standard);
+        self.advance_mark(standard);
+        self.last = ReadinessPrediction::Readiness(Readiness::Ready(block));
+        self
+    }
+
+    /// Apply one submission, with the fork gate the chain capability delegates
+    /// to readiness.
+    fn submit(&mut self, batch: &[usize]) {
+        if let Some((fork, height)) = self.first_new_parent(batch)
+            && (height < self.mark_height
+                || !self.chain.contains(fork, self.mark_height, self.mark_hash))
+        {
+            self.last = ReadinessPrediction::ForkBelowFinalized {
+                fork: height + 1,
+                finalized: self.mark_height,
+            };
+            return;
+        }
+        self.chain.submit(batch);
+        self.last = ReadinessPrediction::Chain(self.chain.last.clone());
+    }
+
+    /// The `(fork, height)` of the parent of the first new header in a batch.
+    fn first_new_parent(&self, batch: &[usize]) -> Option<(u64, u64)> {
+        let headers: Vec<BitcoinHeader> = batch
+            .iter()
+            .map(|&i| self.chain.universe.headers[i])
+            .collect();
+        let start = headers
+            .iter()
+            .position(|header| self.chain.locate(header.block_hash()).is_none())?;
+        let parent_hash = if start == 0 {
+            headers[0].prev_blockhash
+        } else {
+            headers[start - 1].block_hash()
+        };
+        self.chain.locate(parent_hash)
+    }
+}
+
+/// What the model expects one action to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReadinessPrediction {
+    Chain(HeaderPrediction),
+    ForkBelowFinalized { fork: u64, finalized: u64 },
+    Readiness(Readiness),
+}
+
+#[derive(Clone, Debug)]
+enum ReadinessAction {
+    Submit { batch: Vec<usize>, now: Option<u64> },
+    Check { now: u64 },
+    CheckTrusted,
+}
+
+#[derive(Clone, Debug)]
+struct ReadinessTransition {
+    action: ReadinessAction,
+}
+
+struct ReadinessMachine;
+
+impl ReferenceStateMachine for ReadinessMachine {
+    type State = ReadinessModel;
+    type Transition = ReadinessTransition;
+
+    fn init_state() -> BoxedStrategy<Self::State> {
+        let universe = header_universe();
+        (
+            prop_oneof![
+                Just(U256::ZERO),
+                Just(EXPECTED_WORK),
+                Just(U256::from(1_000u64)),
+            ],
+            any::<bool>(),
+        )
+            .prop_map(move |(expected, estimate_enabled)| {
+                ReadinessModel::new(
+                    HeaderModel::new(universe.clone()),
+                    expected,
+                    estimate_enabled,
+                )
+            })
+            .boxed()
+    }
+
+    fn transitions(state: &Self::State) -> BoxedStrategy<Self::Transition> {
+        let batches = state.chain.universe.batches.clone();
+        let tip_time = state.chain.tip_time();
+        let fresh = tip_time + 60;
+        let early = tip_time.saturating_sub(600);
+        let stale = tip_time + 2 * FRESHNESS;
+        let submit =
+            (0..batches.len(), prop_oneof![Just(NOW), Just(fresh)]).prop_map(move |(i, now)| {
+                ReadinessTransition {
+                    action: ReadinessAction::Submit {
+                        batch: batches[i].clone(),
+                        now: Some(now),
+                    },
+                }
+            });
+        prop_oneof![
+            4 => submit,
+            2 => Just(ReadinessTransition {
+                action: ReadinessAction::Check { now: fresh },
+            }),
+            1 => Just(ReadinessTransition {
+                action: ReadinessAction::Check { now: early },
+            }),
+            1 => Just(ReadinessTransition {
+                action: ReadinessAction::Check { now: stale },
+            }),
+            2 => Just(ReadinessTransition {
+                action: ReadinessAction::CheckTrusted,
+            }),
+        ]
+        .boxed()
+    }
+
+    fn apply(mut state: Self::State, transition: &Self::Transition) -> Self::State {
+        match &transition.action {
+            ReadinessAction::Submit { batch, .. } => state.submit(batch),
+            ReadinessAction::Check { now } => state = state.readiness(false, Some(*now)),
+            ReadinessAction::CheckTrusted => state = state.readiness(true, None),
+        }
+        state
+    }
+}
+
+impl StateMachineTest for ReadinessMachine {
+    type SystemUnderTest = HeaderSut;
+    type Reference = ReadinessMachine;
+
+    fn init_test(model: &ReadinessModel) -> HeaderSut {
+        let config = Config::in_memory(Network::Bitcoin)
+            .with_params(mainnet_params())
+            .with_estimate_override(model.expected)
+            .with_final_confirmations(READINESS_DEPTH)
+            .with_checkpoints(&[(CHECKPOINT_HEIGHT, model.chain.universe.genesis)]);
+        let config = if model.estimate_enabled {
+            config
+        } else {
+            config.with_estimate(Estimate::Disabled)
+        };
+        let core = Core::new(config).expect("in-memory store");
+        core.store_coinbase(
+            CHECKPOINT_HEIGHT,
+            model.chain.universe.genesis.block_hash(),
+            &model.chain.universe.coinbase,
+            &model.chain.universe.coinbase_proof,
+        )
+        .expect("store the canonical coinbase");
+        let last_work = work(&core);
+        HeaderSut { core, last_work }
+    }
+
+    fn apply(
+        mut sut: HeaderSut,
+        model: &ReadinessModel,
+        transition: ReadinessTransition,
+    ) -> HeaderSut {
+        let headers: Vec<BitcoinHeader> = match &transition.action {
+            ReadinessAction::Submit { batch, .. } => batch
+                .iter()
+                .map(|&i| model.chain.universe.headers[i])
+                .collect(),
+            _ => Vec::new(),
+        };
+        let before = sut.core.state().expect("state");
+        let outcome = match &transition.action {
+            ReadinessAction::Submit { now, .. } => sut.core.apply(Action::SubmitBitcoinHeaders {
+                headers: &headers,
+                now: *now,
+            }),
+            ReadinessAction::Check { now } => sut
+                .core
+                .apply(Action::CheckRootstockIbdReadiness { now: *now }),
+            ReadinessAction::CheckTrusted => {
+                sut.core.apply(Action::CheckRootstockIbdReadinessTrusted)
+            }
+        };
+        let after = sut.core.state().expect("state");
+        assert_readiness_outcome(&model.last, &outcome, &before, &after);
+        sut.last_work = work(&sut.core);
+        sut
+    }
+
+    fn check_invariants(sut: &HeaderSut, model: &ReadinessModel) {
+        check_chain_invariants(sut, &model.chain);
+
+        let state = sut.core.state().expect("state");
+        let (mark_header, _) = model
+            .chain
+            .chain_row(model.chain.best_fork, model.mark_height);
+        assert_eq!(
+            state.finalized,
+            Some(FinalizedMark {
+                height: model.mark_height,
+                hash: model.mark_hash,
+                time: u64::from(mark_header.time),
+            }),
+            "the finality mark diverged"
+        );
+        assert!(
+            model
+                .chain
+                .contains(model.chain.best_fork, model.mark_height, model.mark_hash),
+            "the best chain lost the finality mark"
+        );
+        assert_eq!(
+            state.now_hwm, model.high_water,
+            "the high-water mark diverged"
+        );
+        assert!(
+            sut.core
+                .coinbase_at(CHECKPOINT_HEIGHT)
+                .expect("read")
+                .is_some(),
+            "a step dropped the canonical coinbase"
+        );
+    }
+}
+
+fn assert_readiness_outcome(
+    prediction: &ReadinessPrediction,
+    outcome: &Result<Outcome, Error>,
+    before: &CoreState,
+    after: &CoreState,
+) {
+    match prediction {
+        ReadinessPrediction::Chain(chain) => assert_outcome(chain, outcome, before, after),
+        ReadinessPrediction::ForkBelowFinalized { fork, finalized } => match outcome {
+            Err(Error::ForkBelowFinalized {
+                fork: got_fork,
+                finalized: got_mark,
+            }) => {
+                assert_eq!((*got_fork, *got_mark), (*fork, *finalized));
+                assert_eq!(before, after, "a refused fork changed the store");
+            }
+            other => panic!("expected ForkBelowFinalized, got {other:?}"),
+        },
+        ReadinessPrediction::Readiness(expected) => match outcome {
+            Ok(Outcome::ReadinessChecked(got)) => {
+                assert_eq!(got, expected, "the readiness decision diverged");
+            }
+            other => panic!("expected ReadinessChecked, got {other:?}"),
+        },
+    }
+}
+
+prop_state_machine! {
+    #![proptest_config(ProptestConfig {
+        cases: proptest_cases(64),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSION_FILE))),
+        .. ProptestConfig::default()
+    })]
+
+    /// RIB-01, RIB-02, RIB-05 and RIB-10 to RIB-12 over delivery sequences:
+    /// submissions, automatic calls and trusted calls, with the estimate
+    /// enabled or disabled and expected work at zero, at the fixture value and
+    /// above the fixture's work.
+    #[test]
+    fn rootstock_ibd_readiness_machine_matches_the_spec(sequential 1..24 => ReadinessMachine);
 }
