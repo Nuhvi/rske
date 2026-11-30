@@ -315,7 +315,6 @@ The surfaces:
 
 `crates/core/specs/bitcoin_header_validation.rs` holds the tests
 `hdr_00_supported_networks` to `hdr_10_network_parameters`.
-`crates/core/specs/bitcoin_headers.rs` holds the HDR-04 and HDR-08 machines.
 
 HDR-01 moved to `bitcoin-header-chain` as BTC-07. The unknown-parent scenario
 lives in `btc_07_forks`; `btc_06_contiguity` covers the link cases.
