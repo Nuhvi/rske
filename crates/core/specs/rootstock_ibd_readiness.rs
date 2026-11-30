@@ -8,9 +8,11 @@
 //! Boundaries covered here: the confirmation depth at, below and above the
 //! mark; the work at the expected value and one unit below it; the freshness
 //! window at and one second past both directions; the estimate at zero and at
-//! genesis; the estimate switch; the effective clock; the zero-estimate target;
-//! the fork gate on a new fork, an extension and a trimmed prefix; and the
-//! divergence trim.
+//! genesis; the estimate switch; the effective clock, including the 11-row
+//! median and the high-water mark write; the zero-estimate target, both the
+//! advance and the return-mark branch; the fork gate on a new fork, an
+//! extension and a trimmed prefix; the divergence trim, including a fork of a
+//! fork; and coinbase retention across a mark move and a failed call.
 //!
 //! Run just this capability's spec:
 //!
@@ -25,8 +27,8 @@ use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::hashes::Hash as _;
 
 use super::support::{
-    CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EXPECTED_WORK, expect_accepted, expect_err, mainnet_params,
-    mine, received_work, testnet_params, tip_clock,
+    CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EXPECTED_WORK, coinbase_fixture, expect_accepted,
+    expect_err, mainnet_params, mine, received_work, testnet_params, tip_clock,
 };
 use crate::btc::finality::{estimated_work, is_checkpoint};
 use crate::{
@@ -253,6 +255,8 @@ fn rib_02_fork_gate() {
 
     // Scenario: New fork at the mark. Its parent stops below the mark.
     let at_mark = mine(run[8].block_hash(), run[8].time + 1, 41);
+    let before = core.state().expect("state");
+    let rows = stored(&core);
     let err = expect_err(&core, &[at_mark], None);
     assert!(
         matches!(
@@ -262,13 +266,39 @@ fn rib_02_fork_gate() {
         ),
         "got {err:?}"
     );
+    assert_eq!(
+        core.state().expect("state"),
+        before,
+        "a refused fork changed the store"
+    );
+    assert_eq!(
+        stored(&core),
+        rows,
+        "a refused fork changed the header rows"
+    );
 
     // Scenario: New fork below the mark.
     let below = mine(run[7].block_hash(), run[7].time + 1, 42);
+    let before = core.state().expect("state");
+    let rows = stored(&core);
     let err = expect_err(&core, &[below], None);
     assert!(
-        matches!(err, Error::ForkBelowFinalized { .. }),
+        matches!(
+            err,
+            Error::ForkBelowFinalized { fork, finalized }
+                if fork == CHECKPOINT_HEIGHT + 9 && finalized == CHECKPOINT_HEIGHT + 10
+        ),
         "got {err:?}"
+    );
+    assert_eq!(
+        core.state().expect("state"),
+        before,
+        "a refused fork changed the store"
+    );
+    assert_eq!(
+        stored(&core),
+        rows,
+        "a refused fork changed the header rows"
     );
 
     // Scenario: New fork one above the mark. The mark is on its parent chain.
@@ -330,10 +360,22 @@ fn rib_02_checkpoint_floor_precedence() {
     // A fork from the first entry has forkpoint `CHECKPOINT_HEIGHT + 1`, at or
     // below the floor.
     let below_floor = mine(first.block_hash(), first.time + 5, 2);
+    let before = core.state().expect("state");
+    let rows = stored(&core);
     let err = expect_err(&core, &[below_floor], None);
     assert!(
         matches!(err, Error::ForkBelowCheckpoint { checkpoint, .. } if checkpoint == high),
         "got {err:?}"
+    );
+    assert_eq!(
+        core.state().expect("state"),
+        before,
+        "a refused fork changed the store"
+    );
+    assert_eq!(
+        stored(&core),
+        rows,
+        "a refused fork changed the header rows"
     );
 }
 
@@ -382,6 +424,8 @@ fn rib_02_trimmed_prefix_extension() {
 
     // The prefix tip is still stored, so the submission reaches the gate.
     let extension = mine(root[2].block_hash(), root[2].time + 1, 60);
+    let before = core.state().expect("state");
+    let rows = stored(&core);
     let err = expect_err(&core, &[extension], None);
     assert!(
         matches!(
@@ -390,6 +434,16 @@ fn rib_02_trimmed_prefix_extension() {
                 if fork == CHECKPOINT_HEIGHT + 4 && finalized == CHECKPOINT_HEIGHT + 7
         ),
         "got {err:?}"
+    );
+    assert_eq!(
+        core.state().expect("state"),
+        before,
+        "a refused fork changed the store"
+    );
+    assert_eq!(
+        stored(&core),
+        rows,
+        "a refused fork changed the header rows"
     );
 }
 
@@ -506,7 +560,6 @@ fn rib_05_the_advance() {
         .expect("stored");
 
     // Scenario: Advance.
-    let rows_before = stored(&core);
     let mark = trusted(&core);
     assert_eq!(mark.height, CHECKPOINT_HEIGHT + 7);
 
@@ -518,7 +571,6 @@ fn rib_05_the_advance() {
             .is_none(),
         "a fork that excludes the mark must be trimmed"
     );
-    let _ = rows_before;
     for height in [
         CHECKPOINT_HEIGHT,
         CHECKPOINT_HEIGHT + 1,
@@ -550,8 +602,8 @@ fn rib_05_the_advance() {
     assert_eq!(core.finalized_height().expect("read"), Some(mark.height));
 }
 
-/// RIB-05: a failed call leaves the mark, every header row and every coinbase
-/// row unchanged.
+/// RIB-05: a failed call leaves the mark and every header row unchanged.
+/// Coinbase retention is covered by `rib_05_the_advance_keeps_coinbases`.
 #[test]
 fn rib_05_failure_keeps_the_mark_and_rows() {
     let core = core_at_depth(1);
@@ -566,6 +618,115 @@ fn rib_05_failure_keeps_the_mark_and_rows() {
     assert_eq!(check(&core, stale), Readiness::NotReady(Reason::StaleTip));
     assert_eq!(core.finality_mark().expect("read"), Some(mark));
     assert_eq!(stored(&core), before);
+}
+
+/// RIB-01, RIB-05 and RIB-11: a mark move and a failed call keep every
+/// coinbase row.
+#[test]
+fn rib_05_the_advance_keeps_coinbases() {
+    let (header, coinbase, proof) = coinbase_fixture(BlockHash::all_zeros(), CHECKPOINT_TIME);
+    let core = Core::new(
+        Config::in_memory(Network::Bitcoin)
+            .with_params(mainnet_params())
+            .with_estimate_override(EXPECTED_WORK)
+            .with_final_confirmations(1)
+            .with_checkpoints(&[(CHECKPOINT_HEIGHT, header)]),
+    )
+    .expect("in-memory store");
+    core.store_coinbase(CHECKPOINT_HEIGHT, header.block_hash(), &coinbase, &proof)
+        .expect("store the canonical coinbase");
+    let row = core
+        .coinbase_at(CHECKPOINT_HEIGHT)
+        .expect("read")
+        .expect("a coinbase row");
+    assert_eq!(row.height, CHECKPOINT_HEIGHT);
+    assert_eq!(row.block_hash, header.block_hash());
+
+    let run = extend(&header, 10, 1);
+    assert_eq!(expect_accepted(&core, &run, None), run.len());
+
+    // Scenario: a failed call keeps the row.
+    let tip = *run.last().expect("tip");
+    let stale = u64::from(tip.time) + 2 * 3_600;
+    assert_eq!(check(&core, stale), Readiness::NotReady(Reason::StaleTip));
+    assert!(
+        core.coinbase_at(CHECKPOINT_HEIGHT).expect("read").is_some(),
+        "a failed call dropped a coinbase row"
+    );
+
+    // Scenario: a successful automatic advance past the row keeps it.
+    let readiness = check(&core, u64::from(tip.time) + 60);
+    let Readiness::Ready(block) = readiness else {
+        panic!("expected ready, got {readiness:?}");
+    };
+    assert_eq!(block.height, CHECKPOINT_HEIGHT + 9);
+    assert_eq!(
+        core.coinbase_at(CHECKPOINT_HEIGHT)
+            .expect("read")
+            .map(|row| row.block_hash),
+        Some(header.block_hash()),
+        "the automatic mark move dropped a canonical coinbase row"
+    );
+
+    // Scenario: the trusted call at the same target keeps it too.
+    assert_eq!(trusted(&core), block);
+    assert!(
+        core.coinbase_at(CHECKPOINT_HEIGHT).expect("read").is_some(),
+        "the trusted mark move dropped a canonical coinbase row"
+    );
+}
+
+/// RIB-05: a fork of a fork that excludes the mark is trimmed with its parent,
+/// and the canonical rows stay.
+#[test]
+fn rib_05_a_fork_of_a_fork_trims() {
+    let core = core_at_depth(2);
+    let base = checkpoint();
+    let root = extend(&base, 10, 1);
+    assert_eq!(expect_accepted(&core, &root, None), root.len());
+
+    // Fork A from root[2] (H+3): rows H+4..H+8, lighter than root.
+    let a = extend(&root[2], 5, 20);
+    assert_eq!(expect_accepted(&core, &a, None), a.len());
+    // Fork B of A from a[1] (H+5): rows H+6..H+7.
+    let b = extend(&a[1], 2, 40);
+    assert_eq!(expect_accepted(&core, &b, None), b.len());
+    let (a_fork, _) = core
+        .locate(&a[0].block_hash())
+        .expect("read")
+        .expect("stored");
+    let (b_fork, _) = core
+        .locate(&b[0].block_hash())
+        .expect("read")
+        .expect("stored");
+    assert_ne!(a_fork, b_fork);
+    assert_eq!(core.best_fork().expect("read"), Some(0));
+
+    // The mark moves to H+8 on the canonical chain.
+    let mark = trusted(&core);
+    assert_eq!(mark.height, CHECKPOINT_HEIGHT + 8);
+
+    // A's tip is at the mark height, but its block is not the mark, so A goes
+    // with B.
+    assert!(
+        core.locate(&a[0].block_hash()).expect("read").is_none(),
+        "a fork that excludes the mark must be trimmed"
+    );
+    assert!(
+        core.locate(&b[0].block_hash()).expect("read").is_none(),
+        "a fork of a trimmed fork must be trimmed with it"
+    );
+    for height in CHECKPOINT_HEIGHT..=CHECKPOINT_HEIGHT + 8 {
+        assert!(
+            core.header_at(height).expect("read").is_some(),
+            "canonical row {height} was trimmed"
+        );
+    }
+    assert_eq!(
+        core.state().expect("state").forks.len(),
+        1,
+        "only the canonical fork is live"
+    );
 }
 
 // ── RIB-06: the work evidence ───────────────────────────────────────────────
@@ -834,6 +995,12 @@ fn rib_10_effective_clock() {
         other => panic!("expected WorkShort, got {other:?}"),
     }
 
+    // RIB-04 and RIB-10: the trusted call advances the mark but does not change
+    // the high-water mark.
+    let mark = trusted(&core);
+    assert_eq!(mark.height, CHECKPOINT_HEIGHT + 9);
+    assert_eq!(core.state().expect("state").now_hwm, Some(higher));
+
     // Scenario: Chain time floor and Short chain. Fewer than 11 rows are
     // stored, so the chain time is the tip's own time and it floors the clock.
     let short = production(1, 2);
@@ -848,6 +1015,24 @@ fn rib_10_effective_clock() {
         }
         other => panic!("expected WorkShort, got {other:?}"),
     }
+
+    // Scenario: Chain time floor with a full window. The chain time is the
+    // median of the last 11 header times, not the tip's own time.
+    let long = production(1, 20);
+    let long_tip = canonical(&long, CHECKPOINT_HEIGHT + 20);
+    let mut times: Vec<u64> = (0..11)
+        .map(|offset| u64::from(canonical(&long, CHECKPOINT_HEIGHT + 20 - offset).time))
+        .collect();
+    times.sort_unstable();
+    let median = times[5];
+    assert!(median < u64::from(long_tip.time));
+    match check(&long, median - 1_000) {
+        Readiness::NotReady(Reason::WorkShort { expected, .. }) => {
+            assert_eq!(expected, estimated_work(mark_time, genesis_time, median));
+        }
+        other => panic!("expected WorkShort, got {other:?}"),
+    }
+    assert_eq!(long.state().expect("state").now_hwm, Some(median));
 }
 
 // ── RIB-11: the automatic call ──────────────────────────────────────────────
@@ -872,6 +1057,8 @@ fn rib_11_automatic_call() {
         })
     );
     assert_eq!(stored(&core), rows);
+    // A standard-target return writes no clock value (RIB-10).
+    assert_eq!(core.state().expect("state").now_hwm, None);
 
     // Scenario: Mark inside the depth.
     let core = core_at_depth(COINBASE_MATURITY);
@@ -952,12 +1139,15 @@ fn rib_11_automatic_call() {
 fn rib_12_zero_estimate_target() {
     let base = checkpoint();
 
-    // Scenario: Zero estimate returns the mark. A two-block tip with a depth of
-    // two names the block at the mark.
-    let core = core_at_depth_with(2, U256::ZERO);
-    let run = extend(&base, 2, 1);
+    // Scenario: Zero estimate returns the mark. A 101-block tip keeps the
+    // standard target above the mark, but the chain-time floor makes the
+    // clock-anchored block `tip - 5`, so the zero-estimate target saturates at
+    // the first stored block and the call returns the mark.
+    let core = core_at_depth_with(COINBASE_MATURITY, U256::ZERO);
+    let run = extend(&base, 101, 1);
     assert_eq!(expect_accepted(&core, &run, None), run.len());
-    let now = tip_clock(&core);
+    let rows = stored(&core);
+    let now = u64::from(run[4].time);
     assert_eq!(
         check(&core, now),
         Readiness::Ready(TrustedBlock {
@@ -969,6 +1159,31 @@ fn rib_12_zero_estimate_target() {
     assert_eq!(
         core.finalized_height().expect("read"),
         Some(CHECKPOINT_HEIGHT)
+    );
+    assert_eq!(stored(&core), rows);
+    assert_eq!(
+        core.state().expect("state").now_hwm,
+        Some(u64::from(base.time) + 96),
+        "the chain time is the median of the last 11 header times"
+    );
+
+    // Scenario: Zero estimate returns an existing mark. The mark is already
+    // above the zero-estimate target, so the call must not move it.
+    let core = core_at_depth_with(2, U256::ZERO);
+    let run = extend(&base, 10, 8);
+    assert_eq!(expect_accepted(&core, &run, None), run.len());
+    let first = trusted(&core);
+    assert_eq!(first.height, CHECKPOINT_HEIGHT + 8);
+    let more = mine(run[9].block_hash(), run[9].time + 1, 80);
+    assert_eq!(expect_accepted(&core, &[more], None), 1);
+    // The chain time of the new tip is H+6, so the zero-estimate target is
+    // H+4, below the mark.
+    let now = u64::from(run[0].time);
+    assert_eq!(check(&core, now), Readiness::Ready(first));
+    assert_eq!(
+        core.finalized_height().expect("read"),
+        Some(first.height),
+        "a zero-estimate target below the mark moved the mark"
     );
 
     // Scenario: Zero estimate advances. A ten-block tip with a depth of two

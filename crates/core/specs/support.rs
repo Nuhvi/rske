@@ -15,10 +15,13 @@
 use alloy_primitives::U256;
 use bitcoin::Network;
 use bitcoin::TxMerkleNode;
-use bitcoin::block::{BlockHash, Header as BitcoinHeader, Version};
+use bitcoin::block::{Block, BlockHash, Header as BitcoinHeader, Version};
+use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::consensus::Params;
 use bitcoin::hashes::Hash as _;
+use bitcoin::merkle_tree::MerkleBlock;
 use bitcoin::pow::{CompactTarget, Target};
+use bitcoin::transaction::Transaction;
 
 use crate::{Action, Config, Core, Error, Outcome};
 
@@ -190,6 +193,47 @@ pub(super) fn mine_with_version(
         nonce = nonce.wrapping_add(1);
         assert!(nonce != 0, "could not mine a header");
     }
+}
+
+/// A one-transaction block (the real Bitcoin genesis coinbase) with a matching
+/// header and a Merkle proof for that coinbase.
+///
+/// The readiness rule names coinbase rows, so a scenario must be able to store
+/// one. The header is mined at [`EASY_BITS`]; its Merkle root commits to the
+/// coinbase, so `store_coinbase` accepts the proof.
+pub(super) fn coinbase_fixture(
+    prev: BlockHash,
+    time: u32,
+) -> (BitcoinHeader, Transaction, MerkleBlock) {
+    let coinbase = genesis_block(Network::Bitcoin).txdata[0].clone();
+    let mut header = BitcoinHeader {
+        version: Version::ONE,
+        prev_blockhash: prev,
+        merkle_root: TxMerkleNode::all_zeros(),
+        time,
+        bits: CompactTarget::from_consensus(EASY_BITS),
+        nonce: 0,
+    };
+    let block = Block {
+        header,
+        txdata: vec![coinbase.clone()],
+    };
+    header.merkle_root = block
+        .compute_merkle_root()
+        .expect("one transaction has a root");
+    loop {
+        if header.validate_pow(header.target()).is_ok() {
+            break;
+        }
+        header.nonce = header.nonce.wrapping_add(1);
+    }
+    let block = Block {
+        header,
+        txdata: vec![coinbase.clone()],
+    };
+    let proof =
+        MerkleBlock::from_block_with_predicate(&block, |txid| *txid == coinbase.compute_txid());
+    (header, coinbase, proof)
 }
 
 /// One header in the delivery universe and the rule that rejects it.
