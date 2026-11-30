@@ -434,12 +434,11 @@ exact `Error` variant.
 tip, the mark, the clock and the check. The state machine covers the
 transitions, and the scenarios cover the constants.
 
-**Layer 4, mutation.** Run `cargo mutants -p rsk-core -f
-crates/core/src/btc/readiness.rs -- --lib`, and the same for the readiness,
-advance and gate parts of `crates/core/src/btc.rs`, the mark parts of
-`crates/core/src/store/btc.rs` and the estimate in
-`crates/core/src/btc/finality.rs`. Triage every survivor with the rule in
-`docs/core-verification.md`.
+**Layer 4, mutation.** Scope the audit to the change. Generate `pr.diff` from
+`git diff origin/master` plus the new files, then run `cargo mutants --in-diff
+pr.diff -p rsk-core -- --lib`. Triage every survivor with the rule in
+`docs/core-verification.md`. Do not mutate a whole file: the change is the
+scope, and a whole-file run repeats unchanged code.
 
 Excluded targets:
 
@@ -447,6 +446,10 @@ Excluded targets:
 |---|---|---|
 | `crates/rsk/src/sync.rs` | `fmt_age`, `partition_note`, log strings | display text only; no caller reads it as a decision |
 | `crates/core/src/core.rs` | `Config::with_estimate_override` | a `#[cfg(test)]` seam; no production branch |
+| `crates/core/src/btc.rs` | the checkpoint filter in `initialize_with_checkpoints` | a checkpoint at the stored mark's height is the same validated block; rewriting the pair is a no-op |
+| `crates/core/src/btc.rs` | the high-water mark comparison in the automatic call | writing an equal high-water mark stores the same value |
+| `crates/core/src/btc.rs` | the underflow guard in `received_work` | unreachable: the call advances only above the mark |
+| `crates/core/src/btc/readiness.rs` | the terminal guards in `clock_anchored_block` and `highest_stored_at_or_below` | unreachable: the first stored row always satisfies the predicate |
 
 **Layer 5, symbolic.** Kani proofs for the depth subtraction, the
 clock-anchored zero-estimate target, the mark height comparison and the

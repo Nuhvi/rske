@@ -104,8 +104,9 @@ header.
 The checkpoint floor SHALL be the height of the highest trusted entry that the
 store holds. A submission SHALL refuse a new fork whose forkpoint is at or
 below the floor with `ForkBelowCheckpoint`. A submission SHALL extend a stored
-fork without this test. A fork above the floor SHALL pass this rule, and no
-other depth rule SHALL refuse a fork.
+fork without this test. A fork above the floor SHALL pass this rule, except
+that the finality gate in `rootstock-ibd-readiness` SHALL refuse a submission
+whose chain does not contain the finality mark.
 
 #### Scenario: Fork below the floor
 - **WHEN** a submission names a non-tip block on an entry below the highest
@@ -115,8 +116,9 @@ other depth rule SHALL refuse a fork.
 - **AND** the store is unchanged
 
 #### Scenario: First fork above the floor
-- **WHEN** the highest entry is not a tip and a submission names it with a
-  different first header, so the forkpoint is the floor plus one
+- **WHEN** the highest entry is not a tip, the finality mark is at the floor,
+  and a submission names the entry with a different first header, so the
+  forkpoint is the floor plus one
 - **THEN** the submission creates the fork and accepts the header
 
 #### Scenario: Extension skips the floor
@@ -135,8 +137,9 @@ other depth rule SHALL refuse a fork.
 - **THEN** the submission accepts the header
 
 #### Scenario: Testnet first header after a long gap
-- **WHEN** the first header above a testnet floor comes more than twice the
-  target spacing after the floor entry and carries the limit bits
+- **WHEN** the finality mark is at the floor, and the first header above a
+  testnet floor comes more than twice the target spacing after the floor entry
+  and carries the limit bits
 - **THEN** the submission accepts the header
 
 ### Requirement: [BTC-04] Atomicity
