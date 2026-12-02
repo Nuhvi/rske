@@ -18,7 +18,7 @@
 //! saturation; the margin above, at and below a distance of one, at the
 //! 2.3-year weight and at five years, and from the block's own header across a
 //! difficulty boundary; the effective clock with 10 rows and with 11, the bar
-//! on the high-water mark and on the chain time; the fork gate at the block,
+//! on the caller-clock mark and on the chain time; the fork gate at the block,
 //! above it, on a trimmed prefix and on a fork of a fork; the trim of a dead
 //! fork and the retention of a fork above the block; and coinbase retention
 //! across a move.
@@ -827,11 +827,25 @@ fn fin_08_the_distance_comes_from_the_final_block() {
 // ── FIN-09: the effective clock ───────────────────────────────────────────
 
 #[test]
-fn fin_09_a_forward_clock_raises_the_high_water_mark() {
+fn fin_09_a_forward_clock_raises_the_caller_clock_mark() {
     let core = testnet_core(100);
     let now = clock_after(5);
     grow_at(&core, 5, now, 1);
-    assert_eq!(core.state().expect("state").now_hwm, Some(now));
+    assert_eq!(core.state().expect("state").caller_clock_mark, Some(now));
+}
+
+#[test]
+fn fin_09_a_later_forward_clock_raises_the_caller_clock_mark() {
+    let core = testnet_core(100);
+    let first = clock_after(5);
+    grow_at(&core, 5, first, 1);
+    assert_eq!(core.state().expect("state").caller_clock_mark, Some(first));
+
+    // A second clock, later than the first, must raise the mark again. A guard
+    // that only accepts the first clock, or only an equal one, fails here.
+    let second = first + 1_000;
+    grow_at(&core, 1, second, 2);
+    assert_eq!(core.state().expect("state").caller_clock_mark, Some(second));
 }
 
 #[test]
@@ -839,37 +853,55 @@ fn fin_09_a_backward_clock_does_not_lower_it() {
     let core = testnet_core(100);
     let now = clock_after(5);
     grow_at(&core, 5, now, 1);
-    let high = core.state().expect("state").now_hwm.expect("a clock");
+    let high = core
+        .state()
+        .expect("state")
+        .caller_clock_mark
+        .expect("a clock");
     // A clock far below the stored mark: the mark holds.
     grow_at(&core, 1, CHECKPOINT_TIME as u64, 2);
-    assert_eq!(core.state().expect("state").now_hwm, Some(high));
+    assert_eq!(core.state().expect("state").caller_clock_mark, Some(high));
 }
 
 #[test]
-fn fin_09_the_chain_time_floors_a_short_chain() {
-    let core = testnet_core(100);
-    // Five rows are fewer than the 11-row window, so the chain time is the
-    // tip's own time.
-    grow_at(&core, 5, CHECKPOINT_TIME as u64, 1);
-    let tip = CHECKPOINT_TIME + 5;
-    assert_eq!(core.state().expect("state").now_hwm, Some(tip as u64));
-}
+fn fin_09_the_chain_time_is_the_median_of_the_window() {
+    // Eleven rows make the chain time the sixth smallest of the last eleven
+    // header times. The bar sits exactly at the received work when read at
+    // that median, so the block advances only if the median is used. It is
+    // also above the received work when read at the tip time, so a bar built
+    // from the tip would hold the block.
+    let anchor = checkpoint();
+    let count = crate::MEDIAN_TIME_PAST;
+    let median_time = CHECKPOINT_TIME as u64 + count as u64 / 2 + 1;
+    let tip_time = CHECKPOINT_TIME as u64 + count as u64;
+    let received = count as u64 * block_work_u64();
+    let scale = scale_for_header(&anchor, median_time, received);
 
-#[test]
-fn fin_09_the_chain_time_floors_a_full_window() {
-    let core = testnet_core(100);
-    grow_at(&core, 11, CHECKPOINT_TIME as u64, 1);
-    // The tip is 11, and the median of the last 11 times is the time at height
-    // 6 (the median slot of the ascending 11-row window).
+    // The tip-time bar is strictly above the received work, so it would fail.
+    assert!(
+        bar(
+            u64::from(anchor.time),
+            anchor.target().to_work(),
+            genesis_time(),
+            tip_time,
+            scale,
+        ) > U256::from(received)
+    );
+
+    let core = core_at_depth_with(2, scale);
+    grow_at(&core, count, CHECKPOINT_TIME as u64, 1);
+
+    assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 9);
+    // The chain time floors the bar; it does not become the stored mark.
     assert_eq!(
-        core.state().expect("state").now_hwm,
-        Some(CHECKPOINT_TIME as u64 + 6)
+        core.state().expect("state").caller_clock_mark,
+        Some(CHECKPOINT_TIME as u64)
     );
 }
 
 #[test]
-fn fin_09_a_backward_clock_keeps_the_bar_on_the_high_water_mark() {
-    // Step one raises the high-water mark without moving the block: the bar
+fn fin_09_a_backward_clock_keeps_the_bar_on_the_caller_clock_mark() {
+    // Step one raises the caller-clock mark without moving the block: the bar
     // sits one unit above the five blocks that arrive.
     let anchor = checkpoint();
     let first_now = CHECKPOINT_TIME as u64 + 1_000;
@@ -878,36 +910,47 @@ fn fin_09_a_backward_clock_keeps_the_bar_on_the_high_water_mark() {
     grow_clockless(&core, 4, 1);
     grow_at(&core, 1, first_now, 2);
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT);
-    assert_eq!(core.state().expect("state").now_hwm, Some(first_now));
+    assert_eq!(
+        core.state().expect("state").caller_clock_mark,
+        Some(first_now)
+    );
 
     // A backward clock: the six blocks that arrive would clear a bar read at
     // the raw clock. The stored mark must decide, so the block stays.
     grow_at(&core, 1, CHECKPOINT_TIME as u64 + 10, 3);
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT);
-    assert_eq!(core.state().expect("state").now_hwm, Some(first_now));
+    assert_eq!(
+        core.state().expect("state").caller_clock_mark,
+        Some(first_now)
+    );
 }
 
 #[test]
-fn fin_09_the_chain_time_floors_the_bar() {
+fn fin_09_the_chain_time_floors_the_bar_on_a_short_chain() {
     // The caller's clock is the block's own time, so a bar built from it would
-    // be zero. The chain time is five seconds later, and the bar must use it.
+    // be zero. Five rows are fewer than the 11-row window, so the chain time
+    // is the tip's own time, five seconds later, and the bar must use it.
     let anchor = checkpoint();
     let tip_time = CHECKPOINT_TIME as u64 + 5;
     let wanted = 5 * block_work_u64() + 1;
     let core = core_at_depth_with(2, scale_for_header(&anchor, tip_time, wanted));
     grow_at(&core, 5, CHECKPOINT_TIME as u64, 1);
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT);
-    assert_eq!(core.state().expect("state").now_hwm, Some(tip_time));
+    // The chain time floored the bar, but only the caller's clock is stored.
+    assert_eq!(
+        core.state().expect("state").caller_clock_mark,
+        Some(CHECKPOINT_TIME as u64)
+    );
 }
 
 #[test]
 fn fin_09_the_trusted_call_leaves_the_clock_alone() {
     let core = testnet_core(2);
     grow_at(&core, 10, clock_after(10), 1);
-    let high = core.state().expect("state").now_hwm;
+    let high = core.state().expect("state").caller_clock_mark;
     trust(&core);
     assert_eq!(
-        core.state().expect("state").now_hwm,
+        core.state().expect("state").caller_clock_mark,
         Some(high.expect("a clock"))
     );
 }
@@ -954,7 +997,7 @@ fn fin_10_a_short_chain_keeps_its_block() {
     let after = stored_rows(&core);
     assert_eq!(after.len(), before.len() + count);
     // The clock rose even though the bar failed.
-    assert_eq!(core.state().expect("state").now_hwm, Some(now));
+    assert_eq!(core.state().expect("state").caller_clock_mark, Some(now));
 }
 
 // ── the machine ────────────────────────────────────────────────────────────
@@ -988,7 +1031,7 @@ struct FinalityModel {
     chain: HeaderModel,
     mark_height: u64,
     mark_hash: BlockHash,
-    high_water: Option<u64>,
+    caller_clock_mark: Option<u64>,
     /// The bar scale of the system under test.
     scale: f64,
     last: FinalityPrediction,
@@ -1002,7 +1045,7 @@ impl FinalityModel {
             chain,
             mark_height: CHECKPOINT_HEIGHT,
             mark_hash,
-            high_water: None,
+            caller_clock_mark: None,
             scale: machine_scale(),
             last,
         }
@@ -1058,11 +1101,12 @@ impl FinalityModel {
     /// The automatic advance: the clock, then the target, then the bar.
     fn advance(&mut self, now: u64) {
         let tip = self.chain.tip();
-        let effective = now.max(self.high_water.unwrap_or(0)).max(self.chain_time());
-        self.high_water = Some(
-            self.high_water
-                .map_or(effective, |seen| seen.max(effective)),
-        );
+        let effective = now
+            .max(self.caller_clock_mark.unwrap_or(0))
+            .max(self.chain_time());
+        if self.caller_clock_mark.is_none_or(|seen| now > seen) {
+            self.caller_clock_mark = Some(now);
+        }
 
         let target = tip.saturating_sub(MACHINE_DEPTH).max(CHECKPOINT_HEIGHT);
         if target <= self.mark_height {
@@ -1170,7 +1214,7 @@ impl ReferenceStateMachine for FinalityMachine {
         let batches = state.chain.universe.batches.clone();
         // The clock varies over the fixture's times. A draw can be ahead of the
         // chain, behind its own tip time (the chain floor), or behind the
-        // stored high-water mark (the backward clock).
+        // stored caller-clock mark (the backward clock).
         let clock = prop_oneof![
             2 => Just(None),
             3 => Just(Some(machine_now())),
@@ -1266,8 +1310,8 @@ impl StateMachineTest for FinalityMachine {
             "the best chain lost the Bitcoin final block"
         );
         assert_eq!(
-            state.now_hwm, model.high_water,
-            "the high-water mark diverged"
+            state.caller_clock_mark, model.caller_clock_mark,
+            "the caller-clock mark diverged"
         );
         assert!(
             sut.core
@@ -1315,7 +1359,7 @@ prop_state_machine! {
 
     /// FIN-00 to FIN-10 over delivery sequences: submissions with and without a
     /// clock, and trusted advances. The model predicts the block, the
-    /// high-water mark, the surviving rows, the canonical chain, `CoreState`
+    /// caller-clock mark, the surviving rows, the canonical chain, `CoreState`
     /// and the exact error.
     #[test]
     fn bitcoin_finality_machine_matches_the_spec(sequential 1..24 => FinalityMachine);

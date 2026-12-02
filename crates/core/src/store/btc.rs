@@ -43,9 +43,9 @@ const BTC_META: TableDefinition<&str, Meta> = TableDefinition::new("btc_meta");
 const META_FINALIZED: &str = "finalized_height";
 /// The block hash of the finality mark, written with [`META_FINALIZED`].
 const META_FINALIZED_HASH: &str = "finalized_hash";
-/// The greatest clock the automatic readiness call has seen, so a later call
-/// cannot shrink the estimate window by winding the clock back.
-const META_NOW: &str = "finality_now";
+/// The greatest caller clock seen, so a later call cannot shrink the estimate
+/// window by winding the clock back.
+const META_CALLER_CLOCK_MARK: &str = "caller_clock_mark";
 const META_BEST_FORK: &str = "best_fork";
 const META_NEXT_FORK: &str = "next_fork";
 const META_NETWORK: &str = "network";
@@ -453,9 +453,9 @@ macro_rules! btc_read_methods {
             Ok(self.finalized_mark()?.map(|(height, _)| height))
         }
 
-        /// The greatest clock the readiness call has seen, if any.
-        pub(crate) fn now_hwm(&self) -> Result<Option<u64>, Error> {
-            self.meta_u64(META_NOW)
+        /// The greatest caller clock seen, if any.
+        pub(crate) fn caller_clock_mark(&self) -> Result<Option<u64>, Error> {
+            self.meta_u64(META_CALLER_CLOCK_MARK)
         }
 
         /// Cached tag states for the coinbase rows in `from..=to`.
@@ -1051,10 +1051,10 @@ impl WriteTxn {
         Ok(())
     }
 
-    /// Record the greatest clock the readiness call has seen.
-    pub(crate) fn set_now_hwm(&self, now: u64) -> Result<(), Error> {
+    /// Record the greatest caller clock seen.
+    pub(crate) fn set_caller_clock_mark(&self, now: u64) -> Result<(), Error> {
         let mut meta = self.txn.open_table(BTC_META)?;
-        meta.insert(META_NOW, Meta::U64(now))?;
+        meta.insert(META_CALLER_CLOCK_MARK, Meta::U64(now))?;
         Ok(())
     }
 }

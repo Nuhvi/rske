@@ -347,7 +347,7 @@ impl Core {
             best_fork: txn.best_fork()?,
             btc_final,
             checkpoint_floor: txn.checkpoint_floor()?,
-            now_hwm: txn.now_hwm()?,
+            caller_clock_mark: txn.caller_clock_mark()?,
             forks,
             rootstock: RskState {
                 forest: txn.rsk_all_hashes()?,
@@ -418,7 +418,7 @@ pub enum Action<'a> {
     SubmitBitcoinHeaders {
         headers: &'a [BitcoinHeader],
         /// The caller's clock, when it has one. `None` skips the future-time
-        /// check and runs the requirement on the stored high-water mark and
+        /// check and runs the requirement on the stored caller-clock mark and
         /// the chain time at the best tip.
         now: Option<u64>,
     },
@@ -468,7 +468,8 @@ pub struct CoreState {
     pub btc_final: Option<crate::BtcFinalBlock>,
     /// The height of the highest stored trusted checkpoint.
     pub checkpoint_floor: Option<u64>,
-    pub now_hwm: Option<u64>,
+    /// The greatest caller clock seen, if any.
+    pub caller_clock_mark: Option<u64>,
     pub forks: Vec<ForkState>,
     pub rootstock: RskState,
 }

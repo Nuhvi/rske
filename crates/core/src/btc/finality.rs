@@ -268,9 +268,9 @@ pub(crate) fn is_above_mark(target: u64, mark: u64) -> bool {
 }
 
 /// The clock the bar runs on: the greatest of the caller's clock, the stored
-/// high-water mark and the chain time at the tip.
-pub(crate) fn effective_clock(now: u64, high_water: Option<u64>, chain_time: u64) -> u64 {
-    now.max(high_water.unwrap_or(0)).max(chain_time)
+/// caller-clock mark and the chain time at the tip.
+pub(crate) fn effective_clock(now: u64, caller_clock_mark: Option<u64>, chain_time: u64) -> u64 {
+    now.max(caller_clock_mark.unwrap_or(0)).max(chain_time)
 }
 
 /// The highest stored best-chain height at or below `from`.
@@ -395,18 +395,18 @@ mod proofs {
     fn the_effective_clock_is_the_greatest() {
         let now: u64 = kani::any();
         let chain: u64 = kani::any();
-        let has_high_water: bool = kani::any();
-        let high_water_value: u64 = kani::any();
-        let high_water = if has_high_water {
-            Some(high_water_value)
+        let has_caller_clock_mark: bool = kani::any();
+        let caller_clock_mark_value: u64 = kani::any();
+        let caller_clock_mark = if has_caller_clock_mark {
+            Some(caller_clock_mark_value)
         } else {
             None
         };
-        let effective = effective_clock(now, high_water, chain);
+        let effective = effective_clock(now, caller_clock_mark, chain);
         assert!(effective >= now);
         assert!(effective >= chain);
-        if has_high_water {
-            assert!(effective >= high_water_value);
+        if has_caller_clock_mark {
+            assert!(effective >= caller_clock_mark_value);
         }
     }
 }

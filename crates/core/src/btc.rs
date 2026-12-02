@@ -942,7 +942,7 @@ impl Core {
     /// The call takes no clock. It skips the bar, advances the Bitcoin final
     /// block to the confirmation-depth target when that target is above the
     /// current block, and returns the block. It does not change the
-    /// high-water mark.
+    /// caller-clock mark.
     pub fn trust_best_chain(&self) -> Result<BtcFinalBlock, Error> {
         match self.apply(crate::Action::TrustBestChain)? {
             crate::Outcome::FinalMarkTrusted(block) => Ok(block),
@@ -970,16 +970,18 @@ impl Core {
     /// The automatic advance, inside a header submission that carries a clock.
     ///
     /// It runs in the submission's transaction, after the batch is stored and
-    /// the best fork is chosen. It raises the high-water mark from the caller's
-    /// clock. A target at or below the current block writes nothing more.
-    /// Otherwise it compares the chainwork from the block to the new tip with
-    /// the bar; a short chain keeps the block where it is.
+    /// the best fork is chosen. It records the caller's clock as the caller-clock
+    /// mark when greater; the chain time floors the bar for this call but is not
+    /// persisted.
+    /// A target at or below the current block writes nothing more. Otherwise
+    /// it compares the chainwork from the block to the new tip with the bar; a
+    /// short chain keeps the block where it is.
     pub(crate) fn advance_mark_in(&self, txn: &WriteTxn, now: u64) -> Result<BtcFinalBlock, Error> {
         let (best, tip, first, block, block_work) = open_mark(txn)?;
-        let high_water = txn.now_hwm()?;
-        let effective = effective_clock(now, high_water, chain_time_at(txn, best, tip)?);
-        if high_water.is_none_or(|seen| effective > seen) {
-            txn.set_now_hwm(effective)?;
+        let caller_clock_mark = txn.caller_clock_mark()?;
+        let effective = effective_clock(now, caller_clock_mark, chain_time_at(txn, best, tip)?);
+        if caller_clock_mark.is_none_or(|seen| now > seen) {
+            txn.set_caller_clock_mark(now)?;
         }
 
         let target = standard_target(txn, best, tip, first, self.config.final_confirmations)?;
@@ -1330,9 +1332,11 @@ impl Core {
         self.submit_bitcoin_headers_with_clock(headers, Some(now))
     }
 
-    /// Submit a run of Bitcoin headers with no caller clock. The clock is the
-    /// greatest of the stored high-water mark and the chain time at the best
-    /// tip: the median of its last 11 header times.
+    /// Submit a run of Bitcoin headers with no caller clock.
+    ///
+    /// The future-time check is skipped, and the Bitcoin final block does not
+    /// advance. The stored caller-clock mark is unchanged, so a caller that
+    /// resumes later still has the last clock it supplied.
     pub fn submit_bitcoin_headers_clockless(
         &self,
         headers: &[BitcoinHeader],
@@ -2023,11 +2027,10 @@ mod tests {
         Ok(())
     }
 
-    /// The automatic call stores the greatest clock it sees, even when a
-    /// A clocked submission stores its clock as the high-water mark, and a
+    /// A clocked submission stores its clock as the caller-clock mark, and a
     /// clockless submission writes none.
     #[test]
-    fn a_clocked_submission_stores_the_clock_high_water_mark() -> eyre::Result<()> {
+    fn a_clocked_submission_stores_the_caller_clock_mark() -> eyre::Result<()> {
         let chain = Core::new(
             crate::Config::in_memory(Network::Regtest)
                 .with_final_confirmations(0)
@@ -2036,7 +2039,7 @@ mod tests {
         let genesis = canonical(&chain, 0);
         chain.submit_bitcoin_headers_clockless(&easy_chain(&genesis, 10, 1))?;
         assert_eq!(
-            chain.state()?.now_hwm,
+            chain.state()?.caller_clock_mark,
             None,
             "a clockless submission writes no clock"
         );
@@ -2044,15 +2047,38 @@ mod tests {
         let tip = canonical(&chain, 10);
         let high = tip.time as u64 + 60;
         chain.submit_bitcoin_headers(&easy_chain(&tip, 1, 1), high)?;
-        assert_eq!(chain.state()?.now_hwm, Some(high));
+        assert_eq!(chain.state()?.caller_clock_mark, Some(high));
 
         let tip = canonical(&chain, 11);
         chain.submit_bitcoin_headers_clockless(&easy_chain(&tip, 1, 1))?;
         assert_eq!(
-            chain.state()?.now_hwm,
+            chain.state()?.caller_clock_mark,
             Some(high),
             "a clockless submission writes no clock"
         );
+        Ok(())
+    }
+
+    /// A caller clock behind the chain time still becomes the caller-clock mark.
+    /// The chain time floors the bar for that call only; it is not persisted.
+    #[test]
+    fn a_clocked_submission_below_the_chain_time_stores_the_caller_clock_mark() -> eyre::Result<()>
+    {
+        let chain = Core::new(
+            crate::Config::in_memory(Network::Regtest)
+                .with_final_confirmations(0)
+                .with_checkpoints(&[(0, mine_genesis(0))]),
+        )?;
+        let genesis = canonical(&chain, 0);
+        chain.submit_bitcoin_headers_clockless(&easy_chain(&genesis, 10, 1))?;
+
+        // The new tip is at genesis + 11. The caller's clock is the genesis
+        // time, so it is behind the chain time.
+        let clock = u64::from(genesis.time);
+        let tip = canonical(&chain, 10);
+        chain.submit_bitcoin_headers(&easy_chain(&tip, 1, 1), clock)?;
+
+        assert_eq!(chain.state()?.caller_clock_mark, Some(clock));
         Ok(())
     }
 

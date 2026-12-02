@@ -77,7 +77,7 @@ change adds no byte parser. The skip reasons are in `design.md`.
 ## 4. The state machine
 
 - [x] 4.1 Rework the machine to the transitions `submit(headers, now)` and
-  `trust()`. Predict the final block, the high-water mark, the fork rows, the
+  `trust()`. Predict the final block, the caller-clock mark, the fork rows, the
   canonical chain, `CoreState` and the exact `Error`.
   Verify: `cargo test -p rsk-core --lib specs::bitcoin_finality` with
   `PROPTEST_VERBOSE=1` shows the three transitions.

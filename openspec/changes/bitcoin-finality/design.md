@@ -134,7 +134,7 @@ test redundant. A stale tip advances the window, the weight falls, and the bar
 reverts to the bottom law. The comparison then bounds the chain with the
 conservative level.
 
-The high-water mark stays. It is the only defence against a backward clock,
+The caller-clock mark stays. It is the only defence against a backward clock,
 which would lower the bar.
 
 Alternative considered: keep the test and report "not ready". That report is
@@ -198,13 +198,13 @@ helpers. `btc/readiness.rs` goes.
 ### D9. The advance writes, then trims
 
 The order inside the transaction is: compare, write the block, trim the forks,
-commit. A failure at the comparison returns before any write. The high-water
+commit. A failure at the comparison returns before any write. The caller-clock
 mark may still rise, because it is the clock's evidence and not the block's.
 
 ### D10. The reference model
 
 The machine predicts the full `CoreState` and `Outcome`, not a hash of them:
-the final block, the high-water mark, the forks and their rows, the canonical
+the final block, the caller-clock mark, the forks and their rows, the canonical
 chain, and the exact `Error`.
 
 The transition is `submit(headers, now)` and `trust()`. `ReadinessPrediction`,
@@ -243,7 +243,7 @@ skip. `SyncReport::final_block` replaces `readiness`.
 - **A stale block gives a weaker bound.** At five years the bar keeps out
   8.7% of the network, not 26.5%. Mitigation: the whole history stays above
   the 5% line, and the node logs the block's age. The rule does not stop.
-- **A forward clock spike raises the high-water mark for good.** Mitigation:
+- **A forward clock spike raises the caller-clock mark for good.** Mitigation:
   the caller fixes the clock, and `trust_best_chain()` is the escape. The mark
   stays monotone, which is the safety property.
 - **A reorg below the block is refused.** Mitigation: the block is local. A
@@ -272,7 +272,7 @@ trimmed prefix and on a fork of a fork; the trim with a prefix fork, a fork of
 a fork and a fork above the block.
 
 **Layer 2, state machine.** The transition becomes `submit(headers, now)` and
-`trust()`. The model predicts the final block, the high-water mark, the fork
+`trust()`. The model predicts the final block, the caller-clock mark, the fork
 rows, the canonical chain, `CoreState` and the exact `Error`. The negative
 control changes the model's target rule and confirms a failure. The model
 reads the bar from `finality::bar` at the configured scale.
@@ -294,7 +294,7 @@ Exclusions, each one confirmed by the run before it went into
 
 | Location | Mutant | Reason |
 |---|---|---|
-| `btc.rs` high-water write guard | `>` to `>=` | a write of an equal value stores the same bytes |
+| `btc.rs` caller-clock write guard | `>` to `>=` | a write of an equal value stores the same bytes |
 | `received_work` underflow guard | `<` to `==` or `<=` | unreachable: the advance runs only above the block |
 | `finality::highest_stored_at_or_below` | `-=` to `+=` or `/=` | the mutated walk does not terminate, and a timeout is not a caught mutant; the unit test pins the step |
 | `core.rs` `with_bar_scale` | the `debug_assert` operators | a `#[cfg(test)]` seam: no production branch exists to mutate |

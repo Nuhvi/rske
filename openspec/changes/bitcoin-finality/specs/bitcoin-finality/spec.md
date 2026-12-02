@@ -310,31 +310,53 @@ time to the effective clock. `omega(T)` SHALL be `exp(-(T / 2.3 y)^2)`.
 
 ### Requirement: [FIN-09] Effective clock
 The advance SHALL use the greatest of the caller's clock, the stored
-high-water mark and the chain time at the tip. The chain time SHALL be the
-median of the last 11 header times, or the tip header's time when fewer rows
-are stored. A submission that carries a clock SHALL store the high-water mark
-when the clock is greater than the mark. `trust_best_chain()` SHALL NOT
-change the high-water mark.
+caller-clock mark and the chain time at the tip. The chain time SHALL be the
+median of the 11 best-chain rows ending at the tip, or the tip header's time
+when a row is missing. A clocked submission that stores a new header SHALL set
+the mark to the caller's clock when greater. The chain time SHALL NOT be
+stored. A no-op, a refusal and `trust_best_chain()` SHALL NOT change the mark.
+
+#### Scenario: Fresh store
+- **WHEN** no clocked submission has stored a header
+- **THEN** the caller-clock mark is absent
 
 #### Scenario: Forward clock
-- **WHEN** the caller's clock is greater than the stored high-water mark
-- **THEN** the submission stores it as the high-water mark
+- **WHEN** the caller's clock is greater than the stored caller-clock mark
+- **THEN** the submission stores it as the caller-clock mark
+
+#### Scenario: Later forward clock
+- **WHEN** a later submission has a caller clock above the stored mark
+- **THEN** the mark rises to that clock
 
 #### Scenario: Backward clock
-- **WHEN** the caller's clock is below the stored high-water mark
-- **THEN** the advance uses the high-water mark
+- **WHEN** the caller's clock is below the stored caller-clock mark
+- **THEN** the advance uses the caller-clock mark
 
 #### Scenario: Chain time floor
 - **WHEN** the caller's clock is below the chain time at the tip
 - **THEN** the advance uses the chain time
+- **AND** the chain time is not stored as the mark
 
-#### Scenario: Short chain
-- **WHEN** fewer than 11 best-chain rows are stored
+#### Scenario: Missing row in the window
+- **WHEN** any of the 11 best-chain rows ending at the tip is not stored
 - **THEN** the chain time is the tip header's time
+
+#### Scenario: Bar failure
+- **WHEN** a clocked submission stores a header but the bar fails
+- **THEN** the caller-clock mark is the caller's clock
+
+#### Scenario: Target at or below the block
+- **WHEN** a clocked submission stores a header and the target is at or below
+  the final block
+- **THEN** the caller-clock mark is the caller's clock
+
+#### Scenario: No-op
+- **WHEN** a clocked submission adds no header
+- **THEN** the caller-clock mark does not change
 
 #### Scenario: Trusted call
 - **WHEN** `trust_best_chain()` runs
-- **THEN** the high-water mark does not change
+- **THEN** the caller-clock mark does not change
 
 ### Requirement: [FIN-10] The automatic advance
 A submission that carries a clock SHALL try the advance after it stores its
