@@ -52,27 +52,29 @@ canonical header row or a coinbase row.
 
 ### Requirement: [FIN-01] Open
 On open, the final block SHALL be the greater of the stored block and the
-highest trusted checkpoint at or below the tip. A checkpoint above the stored
-block SHALL lie on its chain, or the open SHALL fail with
-`CheckpointMismatch`. A checkpoint above the tip SHALL NOT move the block. A
-checkpoint below the stored block SHALL NOT move it.
+highest trusted checkpoint at or below the best-fork tip. A checkpoint above
+the stored block and at or below the best-fork tip SHALL lie on its chain, or
+the open SHALL fail with `CheckpointMismatch`. A checkpoint above the
+best-fork tip SHALL NOT move or be adopted. A checkpoint below the stored
+block SHALL NOT move the block.
 
 #### Scenario: Higher trusted checkpoint
 - **WHEN** the Core reopens with a trusted checkpoint above the stored block,
-  at or below the tip, on the block's fork
+  at or below the best-fork tip, on the block's fork
 - **THEN** the final block is that checkpoint
 
-#### Scenario: Checkpoint above the tip
-- **WHEN** a trusted checkpoint is above the tip
+#### Scenario: Checkpoint above the best-fork tip
+- **WHEN** a trusted checkpoint is above the best-fork tip
 - **THEN** the open ignores it for the final block
+- **AND** it is never adopted
 
 #### Scenario: Lower trusted checkpoint
 - **WHEN** the Core reopens with a trusted checkpoint below the stored block
 - **THEN** the final block is unchanged
 
 #### Scenario: Conflicting checkpoint
-- **WHEN** a trusted checkpoint above the stored block is not on the block's
-  chain
+- **WHEN** a trusted checkpoint above the stored block and at or below the
+  best-fork tip is not on the block's chain
 - **THEN** the open fails with `CheckpointMismatch`
 - **AND** the store is unchanged
 
@@ -129,7 +131,8 @@ with `ForkBelowCheckpoint` first.
 - **AND** not with `ForkBelowFinalized`
 
 ### Requirement: [FIN-03] Confirmation depth
-**Source**: Bitcoin Core v29.0 [`COINBASE_MATURITY`](https://github.com/bitcoin/bitcoin/blob/v29.0/src/consensus/consensus.h); a coinbase is spendable 100 blocks after its block.
+**Source**: Bitcoin Core v29.0 [`COINBASE_MATURITY`](https://github.com/bitcoin/bitcoin/blob/v29.0/src/consensus/consensus.h);
+a coinbase is spendable 100 blocks after its block.
 The target SHALL be the highest stored best-chain block at or below the tip
 height minus the confirmation depth. The depth SHALL default to
 `COINBASE_MATURITY`, which is 100, and SHALL be a config input. A depth of 0
@@ -223,11 +226,12 @@ fork with no row left.
 
 ### Requirement: [FIN-06] Work evidence
 **Source**: [Partition-safe IBD](https://github.com/Nuhvi/partition-safe-ibd)
-The received work SHALL be the cumulative work from the final block to the
-best tip. The bar SHALL be the estimate scaled by the margin. The comparison
-SHALL be in work, not blocks. A received work at or above the bar SHALL pass.
-A bar of zero SHALL pass. The bar SHALL apply to mainnet only; on every other
-network the bar SHALL be zero.
+The received work SHALL be the cumulative work at the best tip minus the
+cumulative work at the final block. The final block's own work is excluded. The
+bar SHALL be the estimate scaled by the margin. The comparison SHALL be in
+work, not blocks. A received work at or above the bar SHALL pass. A bar of zero
+SHALL pass. The bar SHALL apply to mainnet only; on every other network the bar
+SHALL be zero.
 
 #### Scenario: Received equals the bar
 - **WHEN** the received work equals the bar
@@ -309,12 +313,13 @@ time to the effective clock. `omega(T)` SHALL be `exp(-(T / 2.3 y)^2)`.
 - **THEN** the distance still comes from the final block's stored header
 
 ### Requirement: [FIN-09] Effective clock
-The advance SHALL use the greatest of the caller's clock, the stored
-caller-clock mark and the chain time at the tip. The chain time SHALL be the
-median of the 11 best-chain rows ending at the tip, or the tip header's time
-when a row is missing. A clocked submission that stores a new header SHALL set
-the mark to the caller's clock when greater. The chain time SHALL NOT be
-stored. A no-op, a refusal and `trust_best_chain()` SHALL NOT change the mark.
+The advance SHALL use the greatest of the caller's clock, the caller-clock
+mark and the chain time at the tip. The chain time SHALL be the median of the
+11 best-chain rows ending at the tip, or the tip's time when a row is missing. 
+A clocked submission that stores a new header SHALL set the mark to the caller's 
+clock when greater, even on a bar failure or a target at or below the block.
+The chain time SHALL NOT be stored. A no-op, a refusal and `trust_best_chain()`
+SHALL NOT change the mark.
 
 #### Scenario: Fresh store
 - **WHEN** no clocked submission has stored a header
@@ -342,12 +347,12 @@ stored. A no-op, a refusal and `trust_best_chain()` SHALL NOT change the mark.
 - **THEN** the chain time is the tip header's time
 
 #### Scenario: Bar failure
-- **WHEN** a clocked submission stores a header but the bar fails
+- **WHEN** a clocked submission stores a new header but the bar fails
 - **THEN** the caller-clock mark is the caller's clock
 
 #### Scenario: Target at or below the block
-- **WHEN** a clocked submission stores a header and the target is at or below
-  the final block
+- **WHEN** a clocked submission stores a new header and the target is at or
+  below the final block
 - **THEN** the caller-clock mark is the caller's clock
 
 #### Scenario: No-op
@@ -359,11 +364,11 @@ stored. A no-op, a refusal and `trust_best_chain()` SHALL NOT change the mark.
 - **THEN** the caller-clock mark does not change
 
 ### Requirement: [FIN-10] The automatic advance
-A submission that carries a clock SHALL try the advance after it stores its
-headers and picks the best fork. The advance SHALL move the block when the
-target is above it and the received work meets the bar. A submission with no
-clock SHALL NOT move the block. A submission that fails the bar SHALL store
-its headers and leave the block unchanged.
+A submission that carries a clock and stores at least one new header SHALL try
+the advance after it stores its headers and picks the best fork. The advance
+SHALL move the block when the target is above it and the received work meets
+the bar. A submission with no clock SHALL NOT move the block. A submission
+that fails the bar SHALL keep its headers and leave the block unchanged.
 
 #### Scenario: Advance
 - **WHEN** the tip is 200 blocks above the final block, the depth is 100 and

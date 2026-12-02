@@ -156,11 +156,11 @@ differ.
 
 At a period boundary the header SHALL carry the expected bits of the period
 that ends at that height. On mainnet and testnet3 the bits encode the parent
-target times the clamped timespan, integer-divided by the target timespan,
-capped at the network proof-of-work limit. The timespan is the parent time
-minus the period-start header time, clamped to one quarter and four times the
-target timespan. On regtest the bits are the parent `bits`. A mismatch SHALL
-fail with `BadDifficulty`.
+target times the clamped timespan, divided by the target timespan and capped
+at the proof-of-work limit. The timespan is the parent time minus the time of
+the header at `height - DIFFICULTY_PERIOD`, clamped to one quarter and four
+times the target timespan. On regtest the bits are the parent `bits`. A mismatch
+SHALL fail with `BadDifficulty`.
 
 #### Scenario: Mainnet quarter-timespan clamp
 - **WHEN** a period takes less than one quarter of the target timespan and the
@@ -266,9 +266,10 @@ the skip is a declared deviation.
 
 When the caller supplies a clock, a header SHALL carry a timestamp at most two
 hours (7200 s) after the clock time. The submission SHALL fail with
-`TimestampTooNew` when the timestamp is later. The core SHALL skip the check
-when the caller supplies no clock. Bitcoin Core always compares against the
-node clock; the skip is a declared deviation.
+`TimestampTooNew` when the timestamp is later. The check SHALL use the
+caller's clock as supplied. The core SHALL skip the check when the caller
+supplies no clock. Bitcoin Core always compares against the node clock; the
+skip is a declared deviation.
 
 #### Scenario: Exactly two hours ahead
 - **WHEN** the header timestamp equals the clock time plus 7200 seconds

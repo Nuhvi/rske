@@ -64,12 +64,12 @@ trusted: the core SHALL NOT apply the per-header rules to them.
 
 ### Requirement: [BTC-02] Store identity
 Opening a store that already holds a chain SHALL compare the network with the
-configuration and SHALL fail with `NetworkMismatch` on a difference. It SHALL
-compare each configured entry at or below the stored tip with the stored
-header at its height and SHALL fail with `CheckpointMismatch` on a difference.
-It SHALL adopt the matching entries; an entry above the tip SHALL be ignored.
-A refused open SHALL change nothing, and a successful open SHALL add no
-header.
+configuration and fail with `NetworkMismatch` on a difference. It SHALL
+compare each configured entry at or below the best-fork tip with the best-chain
+header there, and fail with `CheckpointMismatch` on a difference. It SHALL
+adopt the matching entries; an entry above the best-fork tip SHALL be ignored
+and never adopted. A refused open SHALL change nothing. Such an open SHALL add
+no header except the adopted entries.
 
 #### Scenario: Reopen
 - **WHEN** the core opens the store again with the same network and the same set
@@ -78,16 +78,21 @@ header.
 #### Scenario: Longer set
 - **WHEN** the core opens the store with a longer set on the same chain
 - **THEN** the open adopts the entries, the floor rises to the highest entry,
-  the tip stays, and it adds no header
+  the tip stays, and it adds no header outside the adopted entries
+
+#### Scenario: Best fork stays
+- **WHEN** the open adopts a matching entry
+- **THEN** the best fork is the same fork it was before the open
 
 #### Scenario: Shorter set
 - **WHEN** the core opens the store with a shorter set on the same chain
 - **THEN** the open succeeds, the store keeps its floor and tip, and it adds
   and removes nothing
 
-#### Scenario: Entry above the tip
-- **WHEN** a configured entry sits above the stored tip
-- **THEN** the open succeeds, the entry is ignored, and the floor stays
+#### Scenario: Entry above the best-fork tip
+- **WHEN** a configured entry sits above the best-fork tip
+- **THEN** the open succeeds, the entry is ignored and never adopted, and the
+  floor stays
 
 #### Scenario: Different network
 - **WHEN** the core opens the store with a different network
@@ -146,9 +151,10 @@ whose chain does not contain the finality mark.
 A submission SHALL run as one transaction. A refused submission SHALL store no
 header, create no fork, change no fork metadata and change no best fork. A
 submission on a store initialized for another network SHALL fail with
-`NetworkMismatch` and change nothing. A submission SHALL apply the per-header
-rules to each new header; a header that fails one SHALL stop it. The caller's
-clock SHALL feed only the per-header future-time rule.
+`NetworkMismatch`. A submission SHALL apply the per-header rules to each new
+header; a header that fails one SHALL stop it. The caller's clock SHALL feed
+the future-time rule, the high-water mark and the automatic advance, and no
+other per-header rule.
 
 #### Scenario: First header fails
 - **WHEN** the first new header fails a per-header rule
@@ -170,7 +176,8 @@ clock SHALL feed only the per-header future-time rule.
 ### Requirement: [BTC-05] Idempotency
 A submission SHALL skip the longest leading run of headers that the store
 holds on any fork. A submission that adds no header SHALL succeed, change
-nothing and report zero accepted headers.
+nothing and report zero accepted headers. It SHALL NOT write the high-water
+mark and SHALL NOT run the automatic advance.
 
 #### Scenario: Repeated prefix
 - **WHEN** a submission repeats a stored run and adds one header
@@ -216,8 +223,8 @@ The first new header SHALL name a stored parent. A parent that no fork holds
 SHALL stop the submission with `UnknownAncestor`. A submission SHALL extend a
 fork when the parent is its tip. Otherwise it SHALL create a fork at the
 parent's height plus one, with the fork that stores the parent as its parent.
-A fork's rows SHALL fill contiguous heights from its forkpoint. Two forks
-SHALL not share a first hash.
+A fork's rows SHALL fill contiguous heights from its forkpoint, except for gaps
+between trusted entries. Two forks SHALL not share a first hash.
 
 #### Scenario: Unknown parent
 - **WHEN** the first new header names a block that no fork holds
@@ -264,8 +271,9 @@ SHALL not share a first hash.
 ### Requirement: [BTC-08] Stored set
 The submission SHALL store each new header at its height on the target fork,
 with its cumulative work. The work SHALL be the parent's work plus the work of
-the new headers. A submission SHALL remove no header. A fork that does not
-become best SHALL keep its rows and its metadata.
+the new headers. Storing the new headers SHALL remove no header. An advance in
+the same submission MAY trim forks under `bitcoin-finality`. A fork that does
+not become best SHALL keep its rows and its metadata, except for that trim.
 
 #### Scenario: Cumulative work
 - **WHEN** a submission stores a run above a parent
@@ -277,7 +285,7 @@ become best SHALL keep its rows and its metadata.
 - **THEN** the store keeps those headers and the fork metadata
 
 #### Scenario: No removal
-- **WHEN** a fork becomes best
+- **WHEN** a fork becomes best and no advance runs
 - **THEN** the headers of the old best fork stay stored
 
 ### Requirement: [BTC-09] Best fork
@@ -314,8 +322,8 @@ The best fork's chain SHALL be the canonical chain.
 - **THEN** the store makes it best and its chain is canonical again
 
 #### Scenario: Deep reorg above the floor
-- **WHEN** a fork starts at the first height above the floor and becomes
-  strictly heavier than the best fork
+- **WHEN** the final block is at the floor, a fork extends the floor block and
+  becomes strictly heavier than the best fork
 - **THEN** the store makes it best and its chain becomes canonical, although
   every canonical height above the floor moved
 
@@ -367,7 +375,8 @@ entry SHALL be removed as well. The adopt and prune SHALL run in one
 transaction.
 
 #### Scenario: Higher checkpoint
-- **WHEN** the open adopts an entry above the tip of the best fork
+- **WHEN** the open adopts an entry above the highest stored entry and at or
+  below the best-fork tip, and a stored fork does not carry it
 - **THEN** the store removes that fork and its rows
 - **AND** the heaviest surviving fork is best
 
