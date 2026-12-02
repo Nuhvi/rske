@@ -27,6 +27,7 @@
 //! - **Transaction / merkle validity** — not visible in a header; out of scope.
 //! - **Version rules** (BIP34/65/66/9) — height-activated and of no SPV value.
 
+use alloy_primitives::U512;
 use bitcoin::block::Header as BitcoinHeader;
 use bitcoin::consensus::Params;
 use bitcoin::pow::{CompactTarget, Target};
@@ -63,6 +64,48 @@ pub fn target_in_range(bits: CompactTarget, params: &Params) -> bool {
 /// Bitcoin Core uses two hours. The header time is not checked against a
 /// network-adjusted clock; the caller supplies `now` on every connect.
 pub const MAX_FUTURE_BLOCK_TIME: u64 = 2 * 60 * 60;
+
+/// The bits a period-boundary retarget produces.
+///
+/// Bitcoin Core multiplies the parent target by the clamped timespan in 256
+/// bits, and also shifts the parent target twice for the clamp bound. A test
+/// that relaxes the proof-of-work limit overflows both, so this runs in 512
+/// bits. Every real network stays below 2^256, so the result matches Core
+/// there.
+fn retarget_bits(last: CompactTarget, timespan: u64, params: &Params) -> CompactTarget {
+    let scaled = retarget_scaled(last, timespan, params);
+    capped_target(scaled, params)
+}
+
+/// The parent target times the clamped timespan: the 512-bit numerator.
+///
+/// A target is below 2^256 and the clamp keeps the timespan below
+/// `4 * pow_target_timespan`, so the product stays below 2^279 and cannot
+/// overflow 512 bits.
+fn retarget_scale(last: CompactTarget, timespan: u64, params: &Params) -> U512 {
+    let min_timespan = params.pow_target_timespan >> 2;
+    let max_timespan = params.pow_target_timespan << 2;
+    let actual = timespan.clamp(min_timespan, max_timespan);
+    let prev = Target::from(last);
+    U512::from_be_slice(&prev.to_be_bytes()) * U512::from(actual)
+}
+
+/// The 512-bit scaled target, after the division by the target timespan.
+fn retarget_scaled(last: CompactTarget, timespan: u64, params: &Params) -> U512 {
+    retarget_scale(last, timespan, params) / U512::from(params.pow_target_timespan)
+}
+
+/// Cap a 512-bit scaled target at the network limit and encode it compactly.
+///
+/// The cap runs before the encode, so every decoded target is at or below
+/// `params.max_attainable_target` whatever the division produced.
+fn capped_target(scaled: U512, params: &Params) -> CompactTarget {
+    let cap = U512::from_be_slice(&params.max_attainable_target.to_be_bytes());
+    let bytes = scaled.min(cap).to_be_bytes::<64>();
+    let mut low = [0u8; 32];
+    low.copy_from_slice(&bytes[32..]);
+    Target::from_be_bytes(low).to_compact_lossy()
+}
 
 /// The `bits` the header at `height` must carry.
 ///
@@ -103,11 +146,7 @@ pub fn expected_bits(
     }
     let first = period_start?;
     let timespan = u64::from(parent.time).saturating_sub(u64::from(first.time));
-    Some(CompactTarget::from_next_work_required(
-        parent.bits,
-        timespan,
-        params,
-    ))
+    Some(retarget_bits(parent.bits, timespan, params))
 }
 
 /// The median-time-past of exactly [`MEDIAN_TIME_PAST`] timestamps: the sixth
@@ -195,6 +234,63 @@ mod proofs {
             expected_bits(height, kani::any(), &parent, None, parent.bits, &params),
             Some(parent.bits)
         );
+    }
+
+    /// HDR-06: the cap holds for every 512-bit scaled target, so no division
+    /// result can escape the network limit.
+    ///
+    /// This proof is deliberately about the cap alone. CBMC cannot unwind the
+    /// generic 512-bit division in a useful time; the next two proofs cover the
+    /// division and the composition separately.
+    #[kani::proof]
+    fn a_boundary_retarget_stays_inside_the_limit() {
+        let scaled = U512::from_be_bytes(kani::any::<[u8; 64]>());
+        let params = Params::new(Network::Bitcoin);
+        assert!(Target::from(capped_target(scaled, &params)) <= params.max_attainable_target);
+    }
+
+    /// HDR-06: the numerator fits in 512 bits and the divisor is nonzero, so
+    /// the division cannot panic. A target is below 2^256, and the clamp keeps
+    /// the timespan below `4 * pow_target_timespan`.
+    #[kani::proof]
+    fn the_retarget_scale_fits_512_bits() {
+        let bits: u32 = kani::any();
+        let timespan: u64 = kani::any();
+        let params = Params::new(Network::Bitcoin);
+        // The multiplication must not overflow in debug builds.
+        let _ = retarget_scale(CompactTarget::from_consensus(bits), timespan, &params);
+        assert!(params.pow_target_timespan != 0);
+    }
+
+    /// HDR-04: at a period boundary, `expected_bits` returns the capped
+    /// retarget. The relaxed quarter-timespan case runs end to end, through
+    /// the real 512-bit division.
+    ///
+    /// The universal boundary claim rests on the two proofs above: the cap
+    /// holds for every 512-bit value, and the scaled computation cannot panic.
+    /// This harness pins the wiring between them on a concrete case that the
+    /// 256-bit library answers differently.
+    #[kani::proof]
+    fn a_relaxed_boundary_expected_bits_is_four_times_harder() {
+        let mut params = Params::new(Network::Bitcoin);
+        params.max_attainable_target =
+            Target::from_compact(CompactTarget::from_consensus(0x207f_ffff));
+        // The parent is exactly one clamped quarter of the target timespan
+        // after the period start, so the retarget makes the target four times
+        // harder.
+        let parent = header(0x207f_ffff, (params.pow_target_timespan / 4) as u32, 1);
+        let period_start = header(0x1d00_ffff, 0, 0);
+        let bits = expected_bits(
+            DIFFICULTY_PERIOD,
+            parent.time + 1,
+            &parent,
+            Some(&period_start),
+            parent.bits,
+            &params,
+        )
+        .expect("a boundary with a period start produces bits");
+        assert_eq!(bits, CompactTarget::from_consensus(0x201f_ffff));
+        assert!(Target::from(bits) <= params.max_attainable_target);
     }
 }
 
@@ -364,5 +460,51 @@ mod tests {
     fn median_of_eleven_is_the_sixth_smallest() {
         assert_eq!(median_time_past([5, 1, 3, 2, 4, 9, 7, 8, 6, 0, 10]), 5);
         assert_eq!(median_time_past([10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]), 5);
+    }
+
+    /// The 512-bit retarget matches the library on real targets, where the
+    /// product cannot overflow.
+    #[test]
+    fn the_retarget_matches_the_library_on_real_targets() {
+        let params = Params::new(Network::Bitcoin);
+        for bits in [0x1d00_f3b3u32, 0x1b04_04cb, 0x1d00_ffff] {
+            let last = CompactTarget::from_consensus(bits);
+            for timespan in [0u64, 302_400, 604_800, 1_209_600, 4_838_400, u64::MAX] {
+                assert_eq!(
+                    retarget_bits(last, timespan, &params),
+                    CompactTarget::from_next_work_required(last, timespan, &params),
+                    "bits {bits:#x}, timespan {timespan}"
+                );
+            }
+        }
+    }
+
+    /// A relaxed limit does not overflow: the product exceeds 256 bits there,
+    /// so the 256-bit library result would wrap to an arbitrary target.
+    #[test]
+    fn a_relaxed_limit_retargets_without_wrapping() {
+        let mut params = Params::new(Network::Bitcoin);
+        params.max_attainable_target =
+            Target::from_compact(CompactTarget::from_consensus(0x207f_ffff));
+        let last = CompactTarget::from_consensus(0x207f_ffff);
+        let pow = params.pow_target_timespan;
+
+        // One quarter of the target timespan makes the target four times
+        // harder: 0x207f_ffff becomes 0x201f_ffff exactly.
+        assert_eq!(
+            retarget_bits(last, pow / 4, &params),
+            CompactTarget::from_consensus(0x201f_ffff)
+        );
+        // The library wraps on the same input, so the fixed helper differs from
+        // it here. This pins the bug, not the fix.
+        assert_ne!(
+            CompactTarget::from_next_work_required(last, pow / 4, &params),
+            CompactTarget::from_consensus(0x201f_ffff)
+        );
+
+        // One and four times the timespan keep the target: four times is
+        // capped at the network limit.
+        assert_eq!(retarget_bits(last, pow, &params), last);
+        assert_eq!(retarget_bits(last, pow * 4, &params), last);
     }
 }

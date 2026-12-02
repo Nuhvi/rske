@@ -34,7 +34,7 @@ use bitcoin::Network;
 use bitcoin::block::{BlockHash, Header as BitcoinHeader};
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::hashes::Hash as _;
-use bitcoin::pow::{CompactTarget, Work};
+use bitcoin::pow::Work;
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
@@ -43,9 +43,8 @@ use super::bitcoin_header_chain::{
     HeaderModel, HeaderPrediction, HeaderSut, assert_outcome, check_chain_invariants,
 };
 use super::support::{
-    BAR_SCALE, CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EASY_BITS, coinbase_fixture, expect_accepted,
-    expect_err, header_universe, mainnet_params, mine, mine_with_bits, proptest_cases,
-    testnet_params, work,
+    BAR_SCALE, CHECKPOINT_HEIGHT, CHECKPOINT_TIME, coinbase_fixture, expect_accepted, expect_err,
+    header_universe, mainnet_params, mine, mine_with_bits, proptest_cases, testnet_params, work,
 };
 use crate::btc::finality::{bar, estimated_work, margin_factor, median_hashrate};
 use crate::{
@@ -795,11 +794,19 @@ fn fin_08_the_distance_comes_from_the_final_block() {
     let now = CHECKPOINT_TIME as u64 + 366 * 86_400;
     let mut run = extend(&checkpoint(), count - 1, 1);
     let last = *run.last().expect("headers");
-    let bits = CompactTarget::from_next_work_required(
-        CompactTarget::from_consensus(EASY_BITS),
-        2015,
-        mainnet_params(),
-    );
+    let params = mainnet_params();
+    let bits = crate::btc::validation::expected_bits(
+        CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD,
+        last.time + 1,
+        &last,
+        Some(&checkpoint()),
+        last.bits,
+        &params,
+    )
+    .expect("the boundary has its period start");
+    // One clamped quarter timespan makes the relaxed target exactly four times
+    // harder. The library would wrap it modulo 2^256.
+    assert_eq!(bits.to_consensus(), 0x201f_ffff);
     let boundary = mine_with_bits(last.block_hash(), last.time + 1, 2, bits.to_consensus());
     run.push(boundary);
     let received = (count as u64 - 1) * block_work_u64()
