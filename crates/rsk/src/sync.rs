@@ -11,12 +11,11 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use bitcoin::Network;
 use bitcoin::block::BlockHash;
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::hashes::Hash as _;
 use bitcoin::pow::Work;
-use rsk_core::{Core, Readiness};
+use rsk_core::{BtcFinalBlock, Core};
 use tracing::{info, warn};
 
 use crate::config::Config;
@@ -102,11 +101,9 @@ pub struct SyncReport {
     pub batches: usize,
     /// Canonical tip height after the sync.
     pub tip: u64,
-    /// Finality mark height after the sync.
-    pub finalized: u64,
-    /// The readiness decision after the header sync. A not-ready decision
-    /// means the RSK scan must not start.
-    pub readiness: Readiness,
+    /// The Bitcoin final block after the sync: the block the RSK scan starts
+    /// from.
+    pub final_block: BtcFinalBlock,
     /// Cumulative chain work at the tip.
     pub chainwork: Work,
     /// The greatest height advertised by the peers that drove the sync.
@@ -318,44 +315,34 @@ fn report(core: &Core, config: &Config, stats: &Stats) -> Result<SyncReport> {
     let chainwork = core.chainwork()?.context("chainwork after sync")?;
     info!("chainwork: {chainwork} (log2 {:.1})", chainwork.log2());
 
-    // 3. Genesis survived and the best chain contains the finality mark.
+    // 3. Genesis survived and the best chain contains the Bitcoin final block.
     let genesis = core.header_at(0)?.context("genesis pruned")?;
     anyhow::ensure!(
         genesis.block_hash() == genesis_block(config.network).header.block_hash(),
         "genesis hash changed"
     );
-    let mark = core
-        .finality_mark()?
-        .context("no finality mark after sync")?;
+    let now = unix_now();
+    let block = core
+        .btc_final_block()?
+        .context("no Bitcoin final block after sync")?;
     anyhow::ensure!(
-        core.header_at(mark.height)?
-            .is_some_and(|header| header.block_hash() == mark.hash),
-        "the best chain does not contain the finality mark"
+        core.header_at(block.height)?
+            .is_some_and(|header| header.block_hash() == block.hash),
+        "the best chain does not contain the Bitcoin final block"
     );
 
-    // 4. Readiness. The mark is the block the RSK scan may start from. The
-    //    automatic call runs on mainnet; every other network has no automatic
-    //    evidence and needs the trusted call.
-    let now = unix_now();
-    let readiness = if config.network == Network::Bitcoin {
-        core.check_rootstock_ibd_readiness(now)?
-    } else {
-        Readiness::Ready(core.check_rootstock_ibd_readiness_trusted()?)
-    };
-    match &readiness {
-        Readiness::Ready(block) => info!(
-            "readiness: ready at mark #{} ({}){}",
-            block.height,
-            block.hash,
-            match now.checked_sub(block.time) {
-                Some(age) => format!(", {} old", fmt_age(age)),
-                None => String::new(),
-            }
-        ),
-        Readiness::NotReady(reason) => {
-            warn!("readiness: not ready ({reason:?}); the RSK scan is skipped");
+    // 4. The final block is the block the RSK scan may start from. The
+    //    submission above advanced it; this run reports it and the scan starts
+    //    from it, with no gate.
+    info!(
+        "finality: block #{} ({}){}",
+        block.height,
+        block.hash,
+        match now.checked_sub(block.time) {
+            Some(age) => format!(", {} old", fmt_age(age)),
+            None => String::new(),
         }
-    }
+    );
 
     // 5. Whether this run looked partitioned. Evidence, not proof: a fork served
     // at the peers' height would pass it, but a stale or lagging tip will not.
@@ -364,13 +351,11 @@ fn report(core: &Core, config: &Config, stats: &Stats) -> Result<SyncReport> {
         Err(e) => warn!("partition: could not judge partitioning: {e}"),
     }
 
-    let finalized = core.finalized_height()?.unwrap_or(0);
     Ok(SyncReport {
         headers: stats.total,
         batches: stats.batches,
         tip,
-        finalized,
-        readiness,
+        final_block: block,
         chainwork,
         peer_height: stats.peer_height,
         coinbase: crate::CoinbaseReport::default(),

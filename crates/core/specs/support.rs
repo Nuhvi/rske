@@ -61,32 +61,34 @@ pub(super) fn testnet_params() -> Params {
     params
 }
 
-/// The expected work a fixture names by default.
+/// The bar scale a fixture names by default.
 ///
-/// A synthetic chain cannot do real mainnet work, so the readiness scenarios
-/// override the estimate with a small positive value. The equal and
-/// one-unit-below boundaries read it back exactly.
-pub(super) const EXPECTED_WORK: U256 = U256::from_limbs([1, 0, 0, 0]);
+/// The fixture's anchor is an easy-target header, so the production scale of
+/// 1.0 crushes the bar to zero and every advance would pass. This scale keeps
+/// the bar far above a synthetic chain instead, so a fixture that does not opt
+/// into a passing bar never advances. A scenario that needs the bar to pass
+/// computes its own scale.
+pub(super) const BAR_SCALE: f64 = 1e9;
 
 /// An in-memory core for the specs.
 ///
-/// It keeps the consensus rules of `params` and overrides only the estimated
-/// work, which a synthetic chain cannot clear. `checkpoints` is the trusted
-/// checkpoint set the machine starts from; production code cannot replace the
-/// embedded set.
+/// It keeps the consensus rules of `params` and the production bar. A
+/// synthetic chain cannot clear that bar, so an advance stays where it is.
+/// `checkpoints` is the trusted checkpoint set the machine starts from;
+/// production code cannot replace the embedded set.
 pub(super) fn synthetic_mainnet_core(params: Params, checkpoints: &[(u64, BitcoinHeader)]) -> Core {
-    synthetic_mainnet_core_with_estimate(params, checkpoints, EXPECTED_WORK)
+    synthetic_mainnet_core_with_scale(params, checkpoints, BAR_SCALE)
 }
 
-/// An in-memory core with an explicit expected work.
-pub(super) fn synthetic_mainnet_core_with_estimate(
+/// An in-memory core with an explicit bar scale.
+pub(super) fn synthetic_mainnet_core_with_scale(
     params: Params,
     checkpoints: &[(u64, BitcoinHeader)],
-    expected: U256,
+    scale: f64,
 ) -> Core {
     let config = Config::in_memory(Network::Bitcoin)
         .with_params(params)
-        .with_estimate_override(expected)
+        .with_bar_scale(scale)
         .with_checkpoints(checkpoints);
     Core::new(config).expect("in-memory store")
 }
@@ -198,7 +200,7 @@ pub(super) fn mine_with_version(
 /// A one-transaction block (the real Bitcoin genesis coinbase) with a matching
 /// header and a Merkle proof for that coinbase.
 ///
-/// The readiness rule names coinbase rows, so a scenario must be able to store
+/// The finality rule names coinbase rows, so a scenario must be able to store
 /// one. The header is mined at [`EASY_BITS`]; its Merkle root commits to the
 /// coinbase, so `store_coinbase` accepts the proof.
 pub(super) fn coinbase_fixture(
@@ -258,7 +260,7 @@ pub(super) struct HeaderUniverse {
     /// and empty batches.
     pub(super) batches: Vec<Vec<usize>>,
     /// A canonical coinbase row for the genesis, so the machine can check that
-    /// a readiness call never drops one.
+    /// an advance never drops one.
     pub(super) coinbase: Transaction,
     pub(super) coinbase_proof: MerkleBlock,
 }
@@ -363,40 +365,6 @@ pub(super) fn header_universe() -> HeaderUniverse {
         coinbase,
         coinbase_proof,
     }
-}
-
-/// The caller's clock a readiness scenario uses: the tip header's own time
-/// plus a small delta, so the freshness window has its production scale.
-pub(super) fn tip_clock(core: &Core) -> u64 {
-    let tip = core.tip_height().expect("read").expect("initialized tip");
-    let header = core
-        .header_at(tip)
-        .expect("read")
-        .expect("the tip header is stored");
-    u64::from(header.time) + 60
-}
-
-/// The cumulative work from the finality mark to the best tip.
-pub(super) fn received_work(core: &Core) -> U256 {
-    let mark = core
-        .finality_mark()
-        .expect("read")
-        .expect("initialized mark");
-    let tip_work = U256::from_be_slice(
-        &core
-            .chainwork()
-            .expect("read")
-            .expect("initialized")
-            .to_be_bytes(),
-    );
-    let mark_work = U256::from_be_slice(
-        &core
-            .chainwork_at(mark.height)
-            .expect("read")
-            .expect("the mark has work")
-            .to_be_bytes(),
-    );
-    tip_work - mark_work
 }
 
 pub(super) fn work(core: &Core) -> U256 {

@@ -109,10 +109,10 @@ the generated sequence varies the order and the batch cut, not the graph.
 Extend the fixture when a rule needs it. Cover:
 
 - forks with different per-block work, so a shorter but heavier fork exists;
-- forks above and below the moving finality mark, so the gate and the
+- forks above and below the moving final block, so the gate and the
   divergence trim run;
-- readiness calls at a tip-relative clock, both automatic and trusted, so the
-  mark and the high-water mark move;
+- submissions with and without a clock, plus the trusted advance, so the block
+  and the high-water mark move;
 - caller clock steps (`now: Some` and `now: None`), so the header future-time
   check and the high-water mark both see them;
 - a child proposed before its parent, for the Rootstock forest;
@@ -273,14 +273,14 @@ a random test samples poorly:
 
 - compact-target decode, encode and range check in `btc/validation.rs`;
 - the retarget timespan clamp and the 256-bit multiply;
-- the estimated-work law and its genesis guard in `btc/finality.rs`;
-- the depth subtraction, the clock-anchored target, the mark comparison and the
-  zero-estimate guard in `btc/readiness.rs`;
+- the bar's genesis guard and the work comparison in `btc/finality.rs`;
+- the depth subtraction, the block comparison, the stored-height lookup and the
+  effective clock in `btc/finality.rs`;
 - the CPV sample reach in `rsk/score.rs`.
 
 A proof lives next to the function it proves, in a `#[cfg(kani)] mod proofs`
-block in the same file: `btc/validation.rs`, `btc/finality.rs`,
-`btc/readiness.rs` and `rsk/score.rs`. A block in the same module reaches the private helpers that a
+block in the same file: `btc/validation.rs`, `btc/finality.rs` and
+`rsk/score.rs`. A block in the same module reaches the private helpers that a
 sibling module cannot. Run one:
 
 ```bash
@@ -354,27 +354,46 @@ filled. The `Two ancestor forks` scenario has its own test:
 checkpoint text parser, RSK header RLP decoding and Bitcoin header decoding.
 It runs under `cargo test`. `fuzz/` holds the coverage-guided equivalents.
 
-### `rootstock-ibd-readiness` (RIB-01 to RIB-12)
+### `bitcoin-finality` (FIN-00 to FIN-10)
 
-`crates/core/specs/rootstock_ibd_readiness.rs` holds one test per requirement,
-`rib_01_finality_mark` to `rib_12_zero_estimate_target`, plus the trimmed-prefix
-gate and the production-estimate test.
+`crates/core/specs/bitcoin_finality.rs` holds one test per requirement,
+`fin_00_the_block_is_a_stored_identity` to `fin_10_a_short_chain_keeps_its_block`,
+plus the boundary cases: the depth at, below and above the block; the work at
+the bar and one unit below; the estimate at a zero window, one second, genesis
+and saturation; the margin above, at and below a distance of one, and at the
+2.3-year and five-year weights; the high-water mark from a forward clock, a
+backward one, 10 rows and 11 rows; the gate on a new fork, a trimmed prefix and
+a fork of a fork; the trim of a dead fork and the retention of a fork above the
+block.
 
-The readiness call tests the conditions and writes the mark in one
-transaction. That is the atomicity rule: a failed call leaves the mark, every
-header row and every coinbase row unchanged, and a target at or below the mark
-writes nothing. The automatic call may still raise the high-water mark. The
-scenarios compare the stored rows before and after a refusal.
+The trigger is a submission that carries a clock, so each scenario builds its
+chain in one clocked batch and the advance runs once, at the batch tip.
+`grow_clockless` is the control: the same batch with no clock moves nothing.
+The advance runs in the submission's transaction. That is the atomicity rule: a
+failed bar keeps the block where it is and the submission keeps every header it
+stored.
 
-The work boundaries use `Config::with_estimate_override`, because the
-production estimate is far above a synthetic chain's work. One test runs
-without the override and expects `WorkShort`; that is the only positive
-production-estimate case the layer can reach. The fixture clock is the tip
-header's time plus a small delta, so the freshness window has its production
-scale.
+The fixture's anchor is an easy-target header, so the production bar truncates
+to zero. `Config::with_bar_scale` moves the bar instead: a test computes the
+scale from the crate-visible estimate and margin, so the law, the anchor and
+the decay stay real. `scale_for(now, wanted)` puts the bar at exactly `wanted`
+work units, which is how the equality and one-unit-below boundaries are
+reachable with the production difficulty checks on.
+
+The same file holds the finality state machine. Its transitions are
+`submit(headers, now)` and `Trust`, and the clock is drawn from a range that
+runs from the checkpoint time past the fixture's tip times, so submissions
+arrive both ahead of the chain and behind it. The model predicts the final
+block, the high-water mark, the fork rows, the canonical chain and the exact
+`Error`, so a divergence names the field that drifted. The machine's scale puts
+the bar at three blocks of fixture work: a batch of three or more clears it at
+the machine's clock, a shorter one does not, and a clock several minutes later
+lifts it out of reach, so both branches of the bar are reachable. The negative
+controls change the model's target rule and remove the high-water mark from the
+effective clock; the machine fails both times.
 
 `rsk_checkpoint_policy_matches_the_spec` runs over a real finalized Bitcoin
-tail; its fixture now advances the mark with the trusted readiness call.
+tail; its fixture advances the block with the trusted call.
 
 ### Shared fixture
 
@@ -384,6 +403,92 @@ parameter builders, `mainnet_core`, `header_universe` and the submit helpers.
 as a test-only module.
 
 ## Audit record
+
+### 2026-12-02 — `bitcoin-finality`
+
+Scope: the decayed margin bar and the rule arithmetic in
+`crates/core/src/btc/finality.rs`, the submission advance and the trusted
+advance in `crates/core/src/btc.rs`, the config and the action in
+`crates/core/src/core.rs`, and the node's report and scan start in
+`crates/rsk/src/sync.rs` and `crates/rsk/src/node.rs`.
+
+Layer 1 covers FIN-00 to FIN-10 in `crates/core/specs/bitcoin_finality.rs`: 44
+scenario tests, one group per requirement plus the boundaries that the file's
+header lists. Every scenario drives the advance through a submission that
+carries a clock, and `grow_clockless` is the control. The scenarios call
+`Core::apply` with the production mainnet parameters.
+
+Layer 2 is the finality machine in the same file. Its transitions are
+`submit(headers, now)` and `Trust`, and the clock is drawn from a range that
+runs from the checkpoint time past the fixture's tip times, so a submission can
+arrive behind the chain time or behind the stored high-water mark. It predicts
+the final block, the high-water mark, the fork rows, the canonical chain,
+`CoreState` and the exact `Error`. The machine's scale puts the bar at three
+blocks of fixture work, so a batch of three or more clears it at the machine's
+clock, a shorter one does not, and a clock several minutes later lifts it out of
+reach. The model calls the crate's `bar`, so the machine tests the rule around
+the law, not the law itself: FIN-07, FIN-08 and the Kani proofs cover the law.
+The negative control moved the model's target one block deeper and the machine
+failed with "the Bitcoin final block diverged"; it passes again after the
+revert. A control that removes the high-water mark from the effective clock
+fails the machine with "fork tree metadata diverged". The chain-time term is
+weak here: a stored high clock masks it, and the fixture's times are seconds
+apart, so a control that removes that term survives. The FIN-09 test
+`fin_09_the_chain_time_floors_the_bar` covers the term, and its control fails.
+
+A review of the scenario file found three tests that could not fail for the
+reason they named. The anchor test computed the same pure function twice over
+an unchanged block; it now crosses a difficulty boundary, so the tip's target
+is four times the block's, and the bar reads the block or the advance does not
+happen. The lower-target test ran on a bar that never passes; it now runs on a
+zero-bar network, so only the target holds the block. The two clock tests
+asserted the stored high-water mark, not its use; they now set the bar between
+the two clocks, so a bar read at the raw clock moves the block. The review also
+added the fork-of-a-fork gate case that the header already claimed and the
+removal of an empty fork. Each new test has a control that breaks the
+production code and fails the test.
+
+Layer 3 is skipped: the reachable space has the same shape as the previous
+change, and Layer 2 explores it with generated sequences. The new term is a
+pure function of the stored header and the clock, and Layer 1 pins its
+boundaries.
+
+Layer 4 mutation is diff-scoped. The first run over `btc/finality.rs` tested
+112 mutants: 108 caught and four survivors. Three triage results:
+
+- the margin's defensive guard had an unreachable arm, so the guard went;
+- `work_to_u256` had no caller left, so the function went;
+- the block comparison `is_above_mark` had no unit test, so it got one.
+
+The second run tested 108 mutants and caught all 108. The third run, after the
+exclusion below was narrowed, tested 109 mutants and caught all 109. The diff
+run over the change tested 95 mutants: 77 caught, 18 unviable and no survivor.
+The narrowed pattern puts one more mutant in scope, the `==` of the
+stored-height walk, and the third run catches it.
+
+```text
+RSK_PROPTEST_CASES=8 cargo mutants -p rsk-core -f crates/core/src/btc/finality.rs -- --lib
+RSK_PROPTEST_CASES=8 cargo mutants --in-diff pr.diff -p rsk-core -- --lib
+```
+
+Five exclusions carry a reason next to the pattern in `.cargo/mutants.toml`. A
+`>` to `>=` on the high-water write stores the same value. The `received_work`
+underflow guard is unreachable because the advance runs only above the block.
+The `highest_stored_at_or_below` scan is reachable: a store that opens from
+checkpoints is sparse below its highest checkpoint, so a target in that gap
+walks down to the checkpoint row below it. A mutated decrement does not
+terminate on that walk, and cargo-mutants counts a timeout as a failure, not as
+a caught mutant, so the two step mutants stay excluded. The `None` return is
+unreachable for the caller, because `first` is a stored checkpoint row; the unit
+test pins it anyway. This narrows the reason that the 2026-11-29 record gave for
+the same pattern. `with_bar_scale` is a `#[cfg(test)]` seam, and the production
+`bar_scale` compiles only in a build without `cfg(test)`, so the mutation run
+never reaches it.
+
+Layer 5 has the Kani proofs in `btc/finality.rs`: the genesis guard, the work
+comparison, the depth subtraction, the zero depth, the block comparison, the
+stored-height lookup and the effective clock. All of them verify. Fuzzing is
+skipped because the change adds no byte parser.
 
 ### 2026-11-29 — `rootstock-ibd-readiness`
 

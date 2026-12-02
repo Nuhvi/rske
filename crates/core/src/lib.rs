@@ -31,15 +31,14 @@ mod store;
 mod specs;
 
 pub use btc::finality::{COINBASE_MATURITY, is_checkpoint};
-pub use btc::readiness::{Readiness, Reason, TrustedBlock};
 pub use btc::validation::MEDIAN_TIME_PAST;
 pub use btc::{
-    Coinbase, CoinbaseTag, CoinbaseTags, FinalizedCheckpoints, FinalizedMark, SubmitBitcoinOutcome,
+    BtcFinalBlock, Coinbase, CoinbaseTag, CoinbaseTags, FinalizedCheckpoints, SubmitBitcoinOutcome,
     bip34_height, header_work,
 };
 pub use core::{
-    Action, CanonicalHeaders, Config, Core, CoreState, Estimate, ForkState, Outcome, RskState,
-    StoreConfig, StoredHeader, StoredHeaders,
+    Action, CanonicalHeaders, Config, Core, CoreState, ForkState, Outcome, RskState, StoreConfig,
+    StoredHeader, StoredHeaders,
 };
 pub use error::Error;
 pub use rsk::{

@@ -40,29 +40,28 @@ See `cargo run -p rsk-cli -- <command> --help` for the flags of each command.
 First, we sync Bitcoin headers like any SPV wallet.
 
 Second, because our Rootstock checkpoints are derived from evidence on Bitcoin,
-the node must first decide which Bitcoin block it can treat as practically
-impossible to reorg. It stores that block as the **finality mark**: a height and
-a hash. A **checkpoint** is the newest difficulty-period start at or below the
-mark.
+the node must decide which Bitcoin block it can treat as practically impossible
+to reorg. It stores that block as the **Bitcoin final block**: a height and a
+hash. A **checkpoint** is the newest difficulty-period start at or below that
+block.
 
-The readiness call answers one question: is the Bitcoin view final enough, and
-from which block may the Rootstock scan start? The automatic call tests three
-conditions:
+A header submission that carries a clock advances the block, in the same
+transaction that stores the headers. The advance moves the block to the
+confirmation depth below the tip, which defaults to `COINBASE_MATURITY`, when
+the chain meets the bar. The bar is the cumulative work the bottom price law
+expects for the elapsed time, times a margin. The margin is the distance from
+the hashrate that the stored block implies to the median price law, and a
+weight decays that distance as the block ages. A hashrate boom raises the bar
+and a bust lowers it, so the rule answers with the network's own level.
 
-1. the tip is recent relative to the caller's clock;
-2. the cumulative work since the mark is at least the work a price-law model
-   expects for the elapsed time;
-3. the target block sits at the confirmation depth below the tip.
-
-The call advances the mark to the target in the same transaction and refuses
-any header whose chain does not contain the mark. A caller with no clock, or a
-caller that has already checked for a partition, uses the trusted call, which
-skips the first two conditions. The estimate is a config switch: a hashrate
-boom can make it too low to be evidence, and a hashrate bust can make it too
-high to pass.
+A submission whose chain does not contain the final block is refused. A caller
+with no clock, such as one that proves the chain inside ZK prover, uses
+`trust_best_chain()`. That call advances the block to the same depth without
+the bar. The bar is a mainnet rule: a test network gets a zero bar, so the
+depth alone decides there.
 
 See [Partition-safe IBD](https://github.com/Nuhvi/partition-safe-ibd) for the
-derivation and backtest of the estimate.
+derivation and the backtest of the bar and the margin.
 
 ## Acknowledgment
 

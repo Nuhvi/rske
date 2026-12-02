@@ -65,9 +65,8 @@ fn btc_with_tail() -> Core {
     }
     core.submit_bitcoin_headers(&run, u64::from(BASE_TIME) + 1 + 1_200_000)
         .expect("submit");
-    // The readiness call is the only writer of the mark after open.
-    core.check_rootstock_ibd_readiness_trusted()
-        .expect("trusted readiness");
+    // The trusted advance confirms the block that the submission advanced.
+    core.trust_best_chain().expect("trusted advance");
     core
 }
 
@@ -170,7 +169,7 @@ fn rsk_fixture() -> &'static RskFixture {
     static FIXTURE: OnceLock<RskFixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
         let core = btc_with_tail();
-        let mark = core.finalized_height().expect("read").expect("initialized");
+        let mark = core.btc_final_height().expect("read").expect("initialized");
         let tail_start = core
             .finalized_checkpoint()
             .expect("read")

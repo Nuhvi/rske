@@ -289,17 +289,21 @@ cargo mutants --in-diff pr.diff -p rsk-core -- --lib
 cargo mutants -p rsk-core -f crates/core/src/btc/finality.rs -- --lib
 ```
 
-Expected exclusions, each confirmed before it goes into `.cargo/mutants.toml`:
+Exclusions, each one confirmed by the run before it went into
+`.cargo/mutants.toml`:
 
 | Location | Mutant | Reason |
 |---|---|---|
-| `finality::bar` genesis guard | `<=` to `<` | the fallthrough computes a zero age, then a NaN, and the conversion still returns `U256::MAX` |
-| `finality::bar` zero window | `<=` to `<` | a zero window computes the same zero by the closed form |
 | `btc.rs` high-water write guard | `>` to `>=` | a write of an equal value stores the same bytes |
-| `received_work` underflow guard | the error arm | unreachable: the call advances only above the block |
+| `received_work` underflow guard | `<` to `==` or `<=` | unreachable: the advance runs only above the block |
+| `finality::highest_stored_at_or_below` | `-=` to `+=` or `/=` | the mutated walk does not terminate, and a timeout is not a caught mutant; the unit test pins the step |
+| `core.rs` `with_bar_scale` | the `debug_assert` operators | a `#[cfg(test)]` seam: no production branch exists to mutate |
 
-The test-only scale is `#[cfg(test)]`. A mutant in its default moves the
-scenario that does not set the scale, so the exclusion list does not need it.
+The run killed the genesis-guard and zero-window mutants of `bar`, so they need
+no exclusion. The stored-height unit test kills the `==` mutant of the walk, so
+that one needs no exclusion either. The first run also found two branches with
+no test: the margin's defensive guard and the dead `work_to_u256`. The guard
+went, and the conversion went, so neither needs an exclusion or a test.
 
 **Layer 5, symbolic.** Kani keeps the genesis proof in `finality.rs` and adds
 one proof for the work comparison: a received work at or above the bar passes,

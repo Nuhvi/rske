@@ -29,7 +29,11 @@ exclude_re = [
   '^crates/rsk/src/sync\.rs:\d+:\d+: .*(unix_now|fmt_age|partition_note)',
   '^crates/rsk/src/node\.rs:\d+:\d+: .*Node::config',
   # A `#[cfg(test)]` seam: no production branch exists to mutate.
-  '^crates/core/src/core\.rs:\d+:\d+: .*with_estimate_override',
+  '^crates/core/src/core\.rs:\d+:\d+: .*with_bar_scale',
+  # The production scale compiles only in a build without `cfg(test)`, so a
+  # `cargo mutants --lib` run never reaches it. The test branch reads the
+  # config field and the FIN scenarios cover it.
+  '^crates/core/src/btc\.rs:\d+:\d+: replace Core::bar_scale -> f64 with .*$',
   '^crates/rsk/src/peers\.rs:\d+:\d+: .*(resolve|candidates)',
   '^crates/rsk/src/rootstock\.rs:\d+:\d+: .*hex8',
   '^crates/btc-p2p/src/seeds\.rs:\d+:\d+: .*resolve',
@@ -38,12 +42,16 @@ exclude_re = [
   # height is the same validated block, so rewriting the same pair is a no-op.
   '^crates/core/src/btc\.rs:\d+:\d+: replace > with >= in Core::initialize_with_checkpoints$',
   # Writing an equal high-water mark stores the same value.
-  '^crates/core/src/btc\.rs:\d+:\d+: replace > with >= in Core::check_rootstock_ibd_readiness_impl$',
+  '^crates/core/src/btc\.rs:\d+:\d+: replace > with >= in Core::advance_mark_in$',
   # The guard protects an underflow that `target > mark` makes unreachable.
   '^crates/core/src/btc\.rs:\d+:\d+: replace < with (==|<=) in received_work$',
-  # The first stored row always satisfies the predicate, so the terminal
-  # branch never runs.
-  '^crates/core/src/btc/readiness\.rs:\d+:\d+: replace (== with !=|-= with \+=|-= with /=) in (clock_anchored_block|highest_stored_at_or_below)$',
+  # A mutated decrement does not terminate on the sparse fixture: `+=` walks
+  # away from the gap and never meets a stored height, and `/=` keeps the same
+  # height. cargo-mutants counts that timeout as a failure, not as a caught
+  # mutant. The unit test `the_stored_height_lookup_skips_gaps` pins the step
+  # direction instead. The `==` mutant is not excluded, because the same test
+  # kills it.
+  '^crates/core/src/btc/finality\.rs:\d+:\d+: replace -= with (\+=|/=) in highest_stored_at_or_below$',
 ]
 
 # Do not mutate allocation-only calls such as `Vec::with_capacity`. A mutant

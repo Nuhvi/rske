@@ -154,7 +154,7 @@ impl Core {
     /// trust tail (see [`checkpoint::in_tail`]). A candidate that fails is
     /// refused, so a tree is only ever rooted at a block tied to Bitcoin.
     pub(crate) fn propose_checkpoint_impl(&self, entry: &RskEntry) -> Result<B256, Error> {
-        let Some(btc_mark) = self.finalized_height()? else {
+        let Some(btc_mark) = self.btc_final_height()? else {
             return Err(Error::NoChain);
         };
         let btc_tail_start = self.finalized_checkpoint()?.unwrap_or(0);
@@ -622,7 +622,7 @@ mod tests {
         core.submit_bitcoin_headers(&run, 1_600_000_001 + 1_200_000)
             .unwrap();
         // The readiness call is the only writer of the mark after open.
-        core.check_rootstock_ibd_readiness_trusted().unwrap();
+        core.trust_best_chain().unwrap();
         core
     }
 

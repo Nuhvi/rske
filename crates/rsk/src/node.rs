@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use anyhow::{Context, Result, bail};
 use bitcoin::Network;
 use bitcoin::consensus::Encodable;
-use rsk_core::{Core, Readiness};
+use rsk_core::Core;
 use tracing::{info, warn};
 
 use crate::config::Config;
@@ -105,12 +105,8 @@ impl Node {
             &mut candidates,
             Some(&self.peer_cache),
         )?;
-        // The header sync decides readiness. The RSK scan starts only from a
-        // final block, so a not-ready answer skips it.
-        if let Readiness::NotReady(reason) = &report.readiness {
-            warn!("ibd: skipped, the readiness call is not ready ({reason:?})");
-            return Ok(report);
-        }
+        // The header sync advanced the Bitcoin final block. The RSK scan starts
+        // from it, and no gate can hold the scan back.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -147,23 +143,23 @@ impl Node {
     }
 
     /// The **checkpoints** — period-boundary headers at or below the finality
-    /// mark — as `checkpoints.txt` text (one hex header per line, line `i` at
-    /// height `i * DIFFICULTY_PERIOD`). It reads the mark, not the tip.
+    /// block — as `checkpoints.txt` text (one hex header per line, line `i` at
+    /// height `i * DIFFICULTY_PERIOD`). It reads the final block, not the tip.
     ///
-    /// Only boundaries the mark has reached are written: a checkpoint is a
-    /// period start *and* finalized, so these are safe to treat as
+    /// Only boundaries the block has reached are written: a checkpoint is a
+    /// period start *and* below the final block, so these are safe to treat as
     /// irreversible. The tip's nearest boundary is deliberately excluded.
     pub fn export_checkpoints(&self) -> Result<String> {
         let finalized = self
             .core
-            .finalized_height()?
+            .btc_final_height()?
             .context("store has no trusted checkpoints")?;
         let checkpoints: Vec<_> = self
             .core
             .finalized_checkpoints()?
             .collect::<Result<Vec<_>, _>>()?;
         if checkpoints.is_empty() {
-            bail!("no checkpoints at or below the finality mark {finalized}");
+            bail!("no checkpoints at or below the Bitcoin final block {finalized}");
         }
 
         let mut text = String::new();
