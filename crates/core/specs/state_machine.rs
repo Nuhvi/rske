@@ -198,6 +198,15 @@ impl HeaderModel {
         self.fork(self.best_fork).tip_height()
     }
 
+    /// The number of rows stored across every live fork.
+    fn stored_rows(&self) -> usize {
+        self.forks
+            .iter()
+            .flatten()
+            .map(|fork| fork.rows.len())
+            .sum()
+    }
+
     fn checkpoint_at(&self, height: u64) -> bool {
         self.checkpoint_heights.binary_search(&height).is_ok()
     }
@@ -446,12 +455,23 @@ enum Prediction {
     Trusted(BtcFinalBlock),
 }
 
+/// What the automatic advance did after a clocked submission.
+///
+/// The bar is computed on the post-submission best chain, so the guard cannot
+/// recompute it from the pre-action state. Recording the expected side lets the
+/// coverage check distinguish a zero-scale pass from a real bar pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AdvanceOutcome {
+    expected: U256,
+    advanced: bool,
+}
+
 /// One generated initial state, its reference model and its configuration.
 ///
 /// The init distribution spans both finality regimes. Depth `u64::MAX` keeps
 /// the final block fixed, so chain state changes are the subject; a live depth
 /// of `0..=100` lets the automatic advance move the block. `Case::chain` pins
-/// the inert regime for the generator-coverage walk.
+/// the inert regime for the single-header property.
 #[derive(Clone, Debug)]
 struct Case {
     history: History,
@@ -462,6 +482,9 @@ struct Case {
     /// The prediction for the most recent submission. A trusted advance leaves
     /// it alone, so a submission after a trust still has an oracle.
     last_submission: HeaderPrediction,
+    /// The bar the last clocked submission evaluated, if its target was above
+    /// the final block. Reset at the start of every action.
+    last_advance: Option<AdvanceOutcome>,
 }
 
 impl Case {
@@ -487,6 +510,7 @@ impl Case {
             model,
             last: Prediction::Chain(last_submission.clone()),
             last_submission,
+            last_advance: None,
         }
     }
 
@@ -566,7 +590,9 @@ impl Case {
         } else {
             U256::ZERO
         };
-        if U256::from_be_bytes(received.to_be_bytes()) < expected {
+        let advanced = U256::from_be_bytes(received.to_be_bytes()) >= expected;
+        self.last_advance = Some(AdvanceOutcome { expected, advanced });
+        if !advanced {
             return;
         }
         self.advance_block(target);
@@ -574,6 +600,7 @@ impl Case {
 
     /// Apply one submission, with the fork gate and the advance.
     fn submit(&mut self, header: BitcoinHeader, now: Option<u64>) {
+        self.last_advance = None;
         self.model.apply(header, now);
         let connected = matches!(self.model.last, HeaderPrediction::Connected { .. });
         self.last_submission = self.model.last.clone();
@@ -585,6 +612,7 @@ impl Case {
 
     /// Apply the trusted advance.
     fn trust(&mut self) {
+        self.last_advance = None;
         let target = self.target();
         if target > self.model.final_height {
             self.advance_block(target);
@@ -1440,6 +1468,10 @@ struct GeneratorCoverage {
     near_tip_switch: bool,
     best_switch_then_extend_old_best: bool,
     gate_after_connected: bool,
+    inert_depth: bool,
+    live_depth: bool,
+    trusted_advance: bool,
+    trusted_moved: bool,
 }
 
 impl GeneratorCoverage {
@@ -1451,6 +1483,8 @@ impl GeneratorCoverage {
 
         self.multiple_checkpoints |= history.checkpoints.len() > 1;
         self.multiple_forks |= history.forks.len() > 1;
+        self.inert_depth |= state.config.final_confirmations == u64::MAX;
+        self.live_depth |= state.config.final_confirmations != u64::MAX;
         self.final_above_floor |= history.final_height > floor;
         self.final_at_floor |= history.final_height == floor;
         self.final_at_best_tip |= history.final_height == tip;
@@ -1600,15 +1634,29 @@ impl GeneratorCoverage {
             self.gate_after_connected,
             "no sequence applied a structural gate after an accepted header"
         );
+        assert!(self.inert_depth, "the machine never pinned the final block");
+        assert!(
+            self.live_depth,
+            "the machine never drew a live confirmation depth"
+        );
+        assert!(self.trusted_advance, "no sequence drew the trusted advance");
+        assert!(
+            self.trusted_moved,
+            "the trusted advance never moved the final block"
+        );
     }
 }
 
-/// The generator must reach every transition kind and initial-state shape, and
-/// the sequence generator must compose them. A passing property test otherwise
-/// hides a generator that stopped drawing forks, multiple checkpoints, recent
-/// or historical floors, final endpoints, a clock, or multi-step sequences.
-#[test]
-fn chain_generator_reaches_every_transition_kind() {
+/// Walk the machine's init and transition distributions and record what the
+/// generated cases reached.
+///
+/// `actions` is a parameter so a negative control can walk a narrowed machine
+/// and prove `assert_complete` rejects it. The real guard passes
+/// `BitcoinMachine::transitions`, so it cannot drift from the property.
+fn walk_generator(
+    actions: impl Fn(&Case) -> BoxedStrategy<BitcoinAction>,
+    samples: usize,
+) -> GeneratorCoverage {
     let config = ProptestConfig {
         cases: 128,
         max_shrink_iters: 0,
@@ -1618,15 +1666,14 @@ fn chain_generator_reaches_every_transition_kind() {
         TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha));
     let mut coverage = GeneratorCoverage::default();
 
-    for sample in 0..SEQUENCE_COVERAGE_SAMPLES {
+    for sample in 0..samples {
         let depth = SEQUENCE_MIN + sample % (SEQUENCE_MAX - SEQUENCE_MIN + 1);
         coverage.max_depth = coverage.max_depth.max(depth);
 
-        let history = history_strategy()
+        let mut state = BitcoinMachine::init_state()
             .new_tree(&mut runner)
-            .expect("history")
+            .expect("state")
             .current();
-        let mut state = Case::chain(history);
         coverage.record_initial(&state);
 
         let mut previous_connected = false;
@@ -1634,10 +1681,21 @@ fn chain_generator_reaches_every_transition_kind() {
         let mut switch_from_best = None;
 
         for step in 0..depth {
-            let transition = transition_strategy(&state.model)
+            let action = actions(&state)
                 .new_tree(&mut runner)
                 .expect("transition")
                 .current();
+
+            let transition = match &action {
+                BitcoinAction::TrustBestChain => {
+                    let final_before = state.model.final_height;
+                    state = <BitcoinMachine as ReferenceStateMachine>::apply(state, &action);
+                    coverage.trusted_advance = true;
+                    coverage.trusted_moved |= state.model.final_height > final_before;
+                    continue;
+                }
+                BitcoinAction::Submit(transition) => transition,
+            };
             let kind = transition.kind;
             coverage.transition_kinds.insert(kind.name());
             if kind == HeaderTransitionKind::ExtendBelowFinalTip {
@@ -1654,7 +1712,7 @@ fn chain_generator_reaches_every_transition_kind() {
             let forks_before = state.model.forks.len();
             let best_before = state.model.best_fork;
             let target = target_fork(&state.model, &transition.header);
-            state.submit(transition.header, transition.now);
+            state = <BitcoinMachine as ReferenceStateMachine>::apply(state, &action);
             coverage.kinds.insert(prediction_name(&state.model.last));
 
             let connected = matches!(state.model.last, HeaderPrediction::Connected { .. });
@@ -1690,6 +1748,45 @@ fn chain_generator_reaches_every_transition_kind() {
         }
     }
 
+    coverage
+}
+
+/// The generator must reach every transition kind and initial-state shape, and
+/// the sequence generator must compose them.
+///
+/// This walks `BitcoinMachine::init_state` and `BitcoinMachine::transitions`,
+/// the same distributions the one-step and sequence properties use. Walking
+/// `history_strategy` and `transition_strategy` directly would let a change to
+/// the machine's action weights silently collapse the property to a subset
+/// while this guard stayed green. A passing property test otherwise hides a
+/// generator that stopped drawing forks, multiple checkpoints, recent or
+/// historical floors, final endpoints, a clock, or multi-step sequences.
+#[test]
+fn chain_generator_reaches_every_transition_kind() {
+    walk_generator(
+        <BitcoinMachine as ReferenceStateMachine>::transitions,
+        SEQUENCE_COVERAGE_SAMPLES,
+    )
+    .assert_complete();
+}
+
+/// The coverage guard must reject a machine that stopped drawing most actions.
+///
+/// Without this control, a guard whose `assert_complete` no longer checks the
+/// transition kinds could stay green over a best-tip-only machine.
+#[test]
+#[should_panic(expected = "the generator never produced")]
+fn chain_coverage_guard_rejects_a_narrowed_machine() {
+    let coverage = walk_generator(
+        |state| {
+            prop_oneof![
+                5 => extend_best_tip(&state.model).prop_map(BitcoinAction::Submit),
+                2 => Just(BitcoinAction::TrustBestChain),
+            ]
+            .boxed()
+        },
+        8,
+    );
     coverage.assert_complete();
 }
 
@@ -2124,14 +2221,26 @@ fn machine_generator_exercises_the_bar() {
         TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha));
     let mut bar_advanced = false;
     let mut bar_refused = false;
+    let mut positive_expected_advance = false;
     let mut trusted = false;
+    let mut trusted_moved = false;
+    let mut trimmed = false;
 
     for _ in 0..128 {
         let history = history_strategy()
             .new_tree(&mut runner)
             .expect("history")
             .current();
-        let depth = (0u64..=100).new_tree(&mut runner).expect("depth").current();
+        let span = history
+            .fork(history.best_fork)
+            .tip_height()
+            .saturating_sub(history.final_height);
+        if span == 0 {
+            continue;
+        }
+        // A depth below the final-block gap keeps the advance target above the
+        // block, so a clocked connected submission evaluates the bar.
+        let depth = (0u64..span).new_tree(&mut runner).expect("depth").current();
         let scale = bar_scale_strategy()
             .new_tree(&mut runner)
             .expect("scale")
@@ -2143,31 +2252,56 @@ fn machine_generator_exercises_the_bar() {
                 .expect("transition")
                 .current();
             let before_final = state.model.final_height;
-            let target = state.target();
+            let rows_before = state.model.stored_rows();
             let clocked_submit = match &transition {
                 BitcoinAction::Submit(transition) => transition.now.is_some(),
                 BitcoinAction::TrustBestChain => false,
             };
-            trusted |= matches!(&transition, BitcoinAction::TrustBestChain);
+            let trusted_action = matches!(&transition, BitcoinAction::TrustBestChain);
             state = <BitcoinMachine as ReferenceStateMachine>::apply(state, &transition);
+            trimmed |= state.model.stored_rows() < rows_before;
 
             let connected = matches!(
                 state.last,
                 Prediction::Chain(HeaderPrediction::Connected { .. })
             );
-            if clocked_submit && connected && target > before_final {
-                if state.model.final_height > before_final {
+            if trusted_action {
+                trusted = true;
+                trusted_moved |= state.model.final_height > before_final;
+            } else if clocked_submit
+                && connected
+                && let Some(outcome) = &state.last_advance
+            {
+                if outcome.advanced {
                     bar_advanced = true;
+                    positive_expected_advance |= outcome.expected > U256::ZERO;
+                    assert!(
+                        state.model.final_height > before_final,
+                        "an advance did not move the final block"
+                    );
                 } else {
                     bar_refused = true;
+                    assert_eq!(
+                        state.model.final_height, before_final,
+                        "a refused bar moved the final block"
+                    );
                 }
             }
         }
     }
 
     assert!(bar_advanced, "the machine never advanced on the bar");
+    assert!(
+        positive_expected_advance,
+        "every bar advance came from a zero expected bar"
+    );
     assert!(bar_refused, "the machine never refused the bar");
     assert!(trusted, "the machine never applied a trusted advance");
+    assert!(
+        trusted_moved,
+        "the trusted advance never moved the final block"
+    );
+    assert!(trimmed, "no advance trimmed rows from a dead fork");
 }
 
 /// A submission after a trusted advance still has a submission oracle.

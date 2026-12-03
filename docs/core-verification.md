@@ -128,6 +128,11 @@ The transitions are:
   misses the final block;
 - the trusted advance.
 
+The coverage guard walks these same `init_state` and `transitions`
+distributions, so a change to the machine's action weights cannot silently
+narrow the property while the guard stays green. Its negative control walks a
+best-tip-only machine and requires the guard to fail.
+
 `check_chain_invariants` checks I1-I12 on the seeded history and after every
 transition: the floor and network, fork metadata, stored rows, the best fork,
 the canonical chain, chainwork, the final block, the caller-clock mark and an
@@ -359,7 +364,8 @@ bar. A sequence can advance and trim forks between steps, which the inert-depth
 chain cases never do. The deterministic scenarios own the exact bar and
 estimate boundaries. `machine_init_covers_both_finality_regimes` guards the
 split between inert and live depths, and `machine_generator_exercises_the_bar`
-guards that a live case sees both sides of the bar and a trusted advance.
+guards that a live case sees both sides of the bar, a positive expected bar, a
+trusted advance that moves the block, and a trim.
 
 ### Rootstock checkpoints
 
