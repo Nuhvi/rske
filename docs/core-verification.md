@@ -43,6 +43,7 @@ sequences. Run one capability alone:
 ```bash
 cargo test -p rsk-core --lib specs::bitcoin_header_validation
 cargo test -p rsk-core --lib specs::bitcoin_header_chain
+cargo test -p rsk-core --lib specs::state_machine
 ```
 
 ## The five layers
@@ -90,8 +91,9 @@ Rules:
 
 ## Layer 2: state machine tests
 
-`crates/core/specs/` holds one file per capability. Each file owns its model,
-its transitions and its invariants. `support.rs` holds the shared fixtures.
+`crates/core/specs/` holds one file per capability for its deterministic
+scenarios. `state_machine.rs` owns the shared reference model, the generated
+transitions and the invariants; `support.rs` holds the shared fixtures.
 
 The model rules:
 
@@ -104,20 +106,26 @@ The model rules:
 - Shrink on failure. `proptest-state-machine` re-runs a minimal sequence from a
   fresh system under test.
 
-Check the transition topology. The current machines use a fixed fixture, so
-the generated sequence varies the order and the batch cut, not the graph.
-Extend the fixture when a rule needs it. Cover:
+Seed the state; do not replay a path to it. A machine opens `Core` from a
+config and a `History` (trusted checkpoints, fork rows, cumulative work, the
+best fork, the final block and the caller-clock mark). It then applies one
+transition: one header, or one trusted advance. This samples rare states
+directly — equal-work forks, a final block above the checkpoint, a dead fork
+above the final block, an existing clock mark — instead of hoping a random walk
+reaches them. The state model is structural: rows, forks, work, best-fork
+choice, the final block and the clock mark. Consensus rules belong to the
+stateless validation file.
 
-- forks with different per-block work, so a shorter but heavier fork exists;
-- forks above and below the moving final block, so the gate and the
-  divergence trim run;
-- submissions with and without a clock, plus the trusted advance, so the block
-  and the high-water mark move;
-- caller clock steps (`now: Some` and `now: None`), so the header future-time
-  check and the high-water mark both see them;
-- a child proposed before its parent, for the Rootstock forest;
-- batch cuts at the first new header, at the fork point and at a stored
-  suffix.
+Cover:
+
+- several checkpoint heights and a base trunk with rows above the floor;
+- forks with different per-block work, including a shorter but heavier branch;
+- final blocks at the floor, above it and at the tip;
+- extensions of the best tip, of a losing tip and of a non-tip ancestor;
+- duplicates, unknown parents, a fork below the checkpoint floor and a fork
+  below the final block;
+- caller clocks ahead of, behind and equal to the chain time;
+- the trusted advance and the trim of a dead fork.
 
 The regression file is
 `crates/core/proptest-regressions/specs/<source>.txt`. The machine config sets
@@ -249,7 +257,7 @@ Every run replaces `mutants.out/`. Move a run you want to keep before you start
 the next one. Both paths are ignored by Git.
 
 Always pass `--lib`, so the unit tests in the same crate run. A narrower
-filter such as `--lib specs::bitcoin_header_chain` is a fast loop, but it can
+filter such as `--lib specs::state_machine` is a fast loop, but it can
 hide a survivor that only a unit test kills. Confirm a survivor with `--lib`
 before you record it.
 
@@ -329,24 +337,61 @@ truncates to zero. `hdr_06` covers both clamps at their exact bounds, and
 ### `bitcoin-header-chain` (BTC-00 to BTC-11)
 
 `crates/core/specs/bitcoin_header_chain.rs` holds the scenarios
-`btc_00_trusted_checkpoints` to `btc_11_prune_to_the_floor`, and the state
-machine `bitcoin_header_chain_matches_the_spec`.
+`btc_00_trusted_checkpoints` to `btc_11_prune_to_the_floor`. The shared
+generated machine lives in `crates/core/specs/state_machine.rs` as
+`bitcoin_machine_matches_the_spec` and `bitcoin_machine_sequences`; it covers
+both the BTC and FIN properties, while `bitcoin_finality.rs` keeps the
+finality scenarios.
 
-The machine delivers a 24-header universe: a trunk, a competing fork, a fork
-of a fork, a bad-PoW header, a stale-timestamp header, an out-of-range target,
-a wrong-bits header, and duplicate and empty batches. It submits at two caller
-clocks. After every step it
-compares the full fork tree, every stored header row, the canonical chain and
-the outcome against the model. The model computes a header's work from the
-header itself, not through the crate helper.
+The machine builds a generated `History`. The init distribution pins the
+confirmation depth at `u64::MAX` for half the cases, so the final block cannot
+move and the chain tree is the subject; the other half draws a live depth of
+`0..=100` and a log-uniform bar scale. The one-step property applies exactly one
+action, maximizing initial-state breadth. The sequence property applies two to
+six actions and checks that extension, forking, best-fork switching, structural
+gates, trims and clock updates compose. The floor is sampled mostly within the
+last year, with a smaller tail back to about ten years ago; checkpoint
+timestamps follow their heights at about 14 days per period.
+The generator varies the checkpoint count, the base-trunk rows, zero to four
+forks, the best fork, the final block and the caller clock. When the best chain
+is long enough, the history also seeds an exact tie rival and a near-best rival
+from the best-chain suffix. The rivals attach to the fork that owns the parent
+block, as a submission would. The valid transition is split into extending the
+best tip, a losing tip, an exact tie, the heaviest near-best tip, a fork from a
+best-chain ancestor and a fork from a losing-fork ancestor. The negative
+transitions are a duplicate, an unknown parent, a fork below the checkpoint
+floor, a fork below the final block and an extension of a losing tip whose chain
+misses the final block. The one-step property also draws the trusted advance.
+After each step they compare the full fork tree, every stored header row, the
+canonical chain, the final block, the caller-clock mark and the exact outcome
+against the model. The model computes a header's work from the target itself,
+not through `crate::header_work`. The invariants are numbered I1–I12 in
+`check_chain_invariants`; they run on the seeded history and after every
+transition.
+
+The machine opens with mainnet parameters and only the proof-of-work limit
+relaxed to `EASY_BITS`. Its inert-depth cases keep the finality advance
+disabled; its one-header transitions stay inside a difficulty period, so the
+parent bits are the expected mainnet bits. HDR-04 owns the boundary retarget.
+
+`chain_generator_reaches_every_transition_kind` walks full sequences from the
+machine's own strategies and fails if the generator stops drawing a prediction
+variant, any transition kind, two checkpoints, two forks, a final block at the
+floor or the tip, a clock, a recent or historical floor, a base-trunk row above
+the floor, a tied rival, a near-best rival, a first-transition best switch, a
+tie-rival first-step switch, a near-rival sequence switch, a multi-step
+sequence, an extension followed by a fork, a best switch followed by an
+extension of the old best fork, a below-final tip extension whose work would
+win, or a structural gate after an accepted header.
 
 The open-time adopt and prune have their own scenarios:
 `btc_02_store_identity` (compare, adopt, ignore an entry above the tip),
 `btc_03_checkpoint_floor` (the gate and the testnet transition) and
 `btc_11_prune_to_the_floor` (fork purge, initial-chain prune, tip retention).
-`btc_11_legacy_ladder_is_pruned` covers a store that the old runtime ladder
-filled. The `Two ancestor forks` scenario has its own test:
-`btc_09_two_ancestor_forks`.
+Those histories seed the synced rows directly; only the reopen transition is
+under test. `btc_11_legacy_ladder_is_pruned` covers a store that the old
+runtime ladder filled. The `Two ancestor forks` scenario seeds the base trunk,
+A and B and checks the canonical walk: `btc_09_two_ancestor_forks`.
 
 ### Untrusted bytes
 
@@ -356,15 +401,19 @@ It runs under `cargo test`. `fuzz/` holds the coverage-guided equivalents.
 
 ### `bitcoin-finality` (FIN-00 to FIN-10)
 
-`crates/core/specs/bitcoin_finality.rs` holds one test per requirement,
-`fin_00_the_block_is_a_stored_identity` to `fin_10_a_short_chain_keeps_its_block`,
-plus the boundary cases: the depth at, below and above the block; the work at
-the bar and one unit below; the estimate at a zero window, one second, genesis
-and saturation; the margin above, at and below a distance of one, and at the
-2.3-year and five-year weights; the high-water mark from a forward clock, a
-backward one, 10 rows and 11 rows; the gate on a new fork, a trimmed prefix and
-a fork of a fork; the trim of a dead fork and the retention of a fork above the
-block.
+`crates/core/specs/bitcoin_finality.rs` holds the deterministic FIN scenarios,
+from `fin_00_the_block_is_a_stored_identity` to
+`fin_10_a_short_chain_keeps_its_block`, plus the boundary cases: the depth at,
+below and above the block; the work at the bar and one unit below; the estimate
+at a zero window, one second, genesis and saturation; the margin above, at and
+below a distance of one, and at the 2.3-year and five-year weights; the
+caller-clock mark on a fresh store, from a forward clock, a backward one, 10
+rows and 11 rows, and on a no-op or refusal; the gate on a new fork, a trimmed
+prefix, a fork of a fork and an equal-work tip extension that misses the block;
+the trim of a dead fork and the retention of a fork above the block; and the
+coinbase row across a move and across a bar failure. Every test carries its FIN
+ID and the spec scenario names it proves; the multi-scenario cases carry
+`// Scenario:` markers.
 
 The trigger is a submission that carries a clock, so each scenario builds its
 chain in one clocked batch and the advance runs once, at the batch tip.
@@ -373,36 +422,183 @@ The advance runs in the submission's transaction. That is the atomicity rule: a
 failed bar keeps the block where it is and the submission keeps every header it
 stored.
 
-The fixture's anchor is an easy-target header, so the production bar truncates
-to zero. `Config::with_bar_scale` moves the bar instead: a test computes the
-scale from the crate-visible estimate and margin, so the law, the anchor and
-the decay stay real. `scale_for(now, wanted)` puts the bar at exactly `wanted`
+The fixture's anchor is an easy-target header, so the bar at the production
+scale of 1.0 truncates to zero. `Config::with_bar_scale` moves the unrounded
+product instead: a test computes the scale from the crate-visible estimate and
+margin, so the law, the anchor and the decay stay real. `scale_for(now, wanted)` puts the bar at exactly `wanted`
 work units, which is how the equality and one-unit-below boundaries are
 reachable with the production difficulty checks on.
 
-The same file holds the finality state machine. Its transitions are
-`submit(headers, now)` and `Trust`, and the clock is drawn from a range that
-runs from the checkpoint time past the fixture's tip times, so submissions
-arrive both ahead of the chain and behind it. The model predicts the final
-block, the high-water mark, the fork rows, the canonical chain and the exact
-`Error`, so a divergence names the field that drifted. The machine's scale puts
-the bar at three blocks of fixture work: a batch of three or more clears it at
-the machine's clock, a shorter one does not, and a clock several minutes later
-lifts it out of reach, so both branches of the bar are reachable. The negative
-controls change the model's target rule and remove the high-water mark from the
-effective clock; the machine fails both times.
+The same machine's live cases seed a history with a chosen final block,
+confirmation depth, clock and fork tree, then apply a header or a trusted
+advance. The machine runs on mainnet parameters with the proof-of-work limit
+relaxed and a log-uniform bar scale, so the bar curve is live while the
+synthetic chain stays cheap. It varies the depth boundary, the final block, the
+clock mark, the fork gate, the dead-fork trim, an advance on the bar and a
+refusal below the bar. A sequence can advance and trim forks between steps,
+which the inert-depth chain cases never do. The deterministic scenarios in
+`bitcoin_finality.rs` own the exact bar and estimate boundaries. The model
+predicts the final block, the caller-clock mark, the fork rows, the canonical
+chain and the exact `Error`; `check_chain_invariants` checks the same fields
+after every step. `machine_init_covers_both_finality_regimes` guards the split
+between inert and live depths, and `machine_generator_exercises_the_bar` guards
+that a live case still sees both sides of the bar and a trusted advance.
 
-`rsk_checkpoint_policy_matches_the_spec` runs over a real finalized Bitcoin
-tail; its fixture advances the block with the trusted call.
+`rsk_checkpoint_policy_matches_the_spec` runs over a synthetic
+mainnet-parameter Bitcoin tail; its fixture advances the block with the trusted
+call.
 
 ### Shared fixture
 
-`crates/core/specs/support.rs` holds `mine`, `mine_with_bits`, `mine_bad`, the
-parameter builders, `mainnet_core`, `header_universe` and the submit helpers.
-`crates/core/specs/mod.rs` is wired into the crate at `crates/core/src/lib.rs`
-as a test-only module.
+`crates/core/specs/support.rs` (test-only, like the rest of `specs/`) holds
+`History`, the description of a prior session's rows, work, best fork, final
+block and caller clock. `core_from_history` owns the database write; the spec
+files themselves never touch `Store`. The same file holds the test-only
+`impl Core` methods `reopen_with` and `reconfigure`; an inherent impl may live
+in any module of the defining crate. It also holds `mainnet_spec_config`,
+`chain_config`, `mine`, `mine_with_bits`, `mine_bad` and the submit helpers.
+There is no shared delivery universe: scenario setup is the history the test
+needs. `crates/core/specs/state_machine.rs` holds the generated histories, the
+reference model and the one machine driver; `crates/core/specs/mod.rs` is wired
+into the crate at `crates/core/src/lib.rs` as a test-only module.
 
 ## Audit record
+
+### 2026-12-03 — mainnet defaults in the specs
+
+Scope: `crates/core/specs/*` and `crates/core/src/core.rs`.
+
+The specs now take consensus parameters from `Params::new(network)` and override
+only what a synthetic fixture needs. `Config::with_max_attainable_target` is the
+narrow test-only seam; `mainnet_spec_config`, `testnet_spec_config` and
+`synthetic_core` use it, so the network's difficulty, retarget and
+minimum-difficulty rules stay real. Only `hdr_06` still supplies a full `Params`
+object, because it varies the retarget timespan and the PoW limit and
+reconfigures the handle between networks. `Config::with_params` is now
+`#[cfg(test)]`, `Config::params` is crate-private, and the unused
+`Core::in_memory_with_params` is gone.
+
+The network-neutral finality scenarios use a mainnet core with the bar scaled to
+zero, matching the production network identity; only the FIN-04 and FIN-06
+Testnet scenarios open testnet. `btc_00` opens default mainnet instead of
+regtest, and the Rootstock tail fixture uses mainnet parameters with 601-second
+header spacing so the height-4032 retarget caps at the relaxed limit.
+
+### 2026-12-03 — shared state-machine model
+
+Scope: `crates/core/specs/state_machine.rs` (new),
+`crates/core/specs/bitcoin_header_chain.rs`,
+`crates/core/specs/bitcoin_finality.rs`, `crates/core/specs/support.rs`,
+`crates/core/specs/mod.rs` and `docs/core-verification.md`.
+
+The reference model, the seeded-history generator, the transitions and the
+machine moved out of the two capability files into one shared
+`state_machine.rs`. The chain and finality properties now use one `Case` type
+and one action space: submissions plus `TrustBestChain`. The init distribution
+spans both finality regimes: half the cases pin the confirmation depth at
+`u64::MAX`, so the advance cannot move the block, and half draw a live depth and
+bar scale. A single one-step property runs 128 cases and the sequence property
+runs 32, keeping the old per-capability sample totals while adding finality
+composition. The capability files keep only their deterministic scenarios.
+
+The seeded-history fixture now resolves a rival's parent to the fork that owns
+the parent block, as a submission would, and `History::assert_valid` rejects a
+child fork whose forkpoint is not above its parent's forkpoint, a child below
+the checkpoint floor, or a mismatched forkpoint hash. The machine also gained
+`ExtendBelowFinalTip`: a losing tip whose chain misses the final block is
+extended and refused, including the case where the extension would be strictly
+heavier than the best fork. The generator-coverage guard asserts that shape and
+that at least one such extension would have won on work;
+`fin_02_a_tied_tip_below_the_block_is_refused` pins the same shape with a
+seeded equal-work fork.
+
+### 2026-12-03 — finality scenario documentation and gaps
+
+Scope: `crates/core/specs/bitcoin_finality.rs` and
+`docs/core-verification.md`.
+
+The finality scenarios now mirror the chain file's documentation style: every
+test carries its FIN ID and the spec scenario names it proves, and the
+multi-scenario tests carry `// Scenario:` markers. The deterministic gaps found
+in the comparison were filled:
+
+- `fin_02_the_canonical_chain_extends` names the ordinary canonical extension
+  that the spec lists separately from the stored-fork cases.
+- `fin_05_a_second_advance_at_the_same_tip_is_a_no_op` covers advance
+  idempotency with a losing child that contains the block.
+- `fin_04_the_trusted_call_keeps_a_block_below_the_depth` covers a 90-block
+  tip with depth 100, the explicit target-below case for the trusted call.
+- `fin_05_a_bar_failure_keeps_the_coinbase_row` covers the coinbase half of a
+  bar failure on mainnet; the existing failure test covered headers only.
+- `fin_09_a_fresh_store_has_no_mark` covers the absent initial mark.
+- `fin_09_a_noop_or_refusal_does_not_move_the_mark` covers both no-op and
+  refusal clock cases.
+- `fin_10_a_long_chain_advances_to_the_depth_target` covers the 200-block
+  advance with the mainnet bar scaled to zero; `fin_06_the_testnet_bar_is_zero`
+  covers the testnet zero bar.
+
+The above-tip checkpoint test now asserts the ignored entry is not adopted and
+the state is unchanged; the conflicting-checkpoint test compares the full rows
+and state, not only a row count. The five-year margin test now asserts the
+factor is below `2^0.01`, which is the direct consequence of the weight being
+below 0.01.
+
+### 2026-12-03 — mainnet fixtures and recent checkpoints
+
+Scope: `crates/core/specs/bitcoin_header_chain.rs`,
+`crates/core/specs/bitcoin_finality.rs`, `crates/core/specs/support.rs`,
+`crates/core/src/core.rs` and `docs/core-verification.md`.
+
+The chain generator now opens with mainnet parameters and only the proof-of-work
+limit relaxed to `EASY_BITS`. The generated checkpoint floor is sampled mostly
+within the last year, with a smaller tail back to about ten years ago, and its
+timestamp is derived from the height at roughly 14 days per period. The dense
+run is named the base trunk: fork 0 is not assumed to be best. The final block
+is a single fraction of the best-chain span instead of a boolean plus an index.
+
+The live finality cases now run on mainnet parameters with a log-uniform bar
+scale, so the real bar curve is live, and a coverage check guards that both an
+advance and a refusal occur. The model uses the anchor's per-block work in the
+bar, matching the production path. `mainnet_spec_config` is the shared mainnet
+fixture for the machine. The seeded-history installer and the test-only
+`Core::reopen_with`/`Core::reconfigure` methods moved back to
+`crates/core/specs/support.rs`; `core.rs` no longer carries `#[cfg(test)]`
+methods on `Core`.
+
+The chain generator now seeds an exact tie rival and a near-best rival from the
+best-chain suffix when there is room. The valid transition is split into
+best-tip, losing-tip, exact-tie, near-best, best-ancestor fork and
+losing-ancestor fork kinds; the negative kinds stay duplicate, unknown parent,
+fork below the floor and fork below the final block. The coverage guard asserts
+each kind, both rivals, a first-step best switch and a near-rival sequence
+switch.
+
+### 2026-12-02 — seeded chain and finality state machines
+
+Scope: `crates/core/specs/bitcoin_header_chain.rs`,
+`crates/core/specs/bitcoin_finality.rs`, `crates/core/specs/support.rs` and
+`crates/core/specs/bitcoin_header_validation.rs`.
+
+The chain and finality machines no longer mine or replay a path to a state.
+`support::History` describes the state a node would have reached — trusted
+checkpoints, base-trunk and child rows with cumulative work, the best fork, the
+final block and the caller-clock mark — and `support::core_from_history` writes
+it directly into an in-memory store. `HeaderModel::from_history` builds the
+reference model from the same history without replaying validation.
+
+The chain machine generates the history and submits exactly one header: a
+valid extension, a duplicate, an unknown parent, a fork below the checkpoint
+floor or a fork below the final block. The finality machine generates the
+history and applies one header or one trusted advance. Both compare the full
+fork tree, every stored row, the canonical chain, the final block, the clock
+mark, the chainwork and the exact outcome after the step. The model is
+structural; consensus rules stay in `bitcoin_header_validation.rs`.
+
+The static delivery universe, the generated small universe, the multi-period
+universes and their cache were removed. `hdr_07_median_time_past` builds its
+own local chain. `chain_generator_reaches_every_transition_kind` checks that
+the chain generator still reaches every prediction variant, every initial shape
+the machine claims to vary, and the sequence compositions.
 
 ### 2026-12-02 — `bitcoin-finality`
 
@@ -418,23 +614,9 @@ header lists. Every scenario drives the advance through a submission that
 carries a clock, and `grow_clockless` is the control. The scenarios call
 `Core::apply` with the production mainnet parameters.
 
-Layer 2 is the finality machine in the same file. Its transitions are
-`submit(headers, now)` and `Trust`, and the clock is drawn from a range that
-runs from the checkpoint time past the fixture's tip times, so a submission can
-arrive behind the chain time or behind the stored high-water mark. It predicts
-the final block, the high-water mark, the fork rows, the canonical chain,
-`CoreState` and the exact `Error`. The machine's scale puts the bar at three
-blocks of fixture work, so a batch of three or more clears it at the machine's
-clock, a shorter one does not, and a clock several minutes later lifts it out of
-reach. The model calls the crate's `bar`, so the machine tests the rule around
-the law, not the law itself: FIN-07, FIN-08 and the Kani proofs cover the law.
-The negative control moved the model's target one block deeper and the machine
-failed with "the Bitcoin final block diverged"; it passes again after the
-revert. A control that removes the high-water mark from the effective clock
-fails the machine with "fork tree metadata diverged". The chain-time term is
-weak here: a stored high clock masks it, and the fixture's times are seconds
-apart, so a control that removes that term survives. The FIN-09 test
-`fin_09_the_chain_time_floors_the_bar` covers the term, and its control fails.
+Layer 2 was the finality machine in the same file. It has since been replaced
+by the seeded machine described in the 2026-12-02 seeded entry above; the old
+fixture-based sequence and its negative controls are historical.
 
 A review of the scenario file found three tests that could not fail for the
 reason they named. The anchor test computed the same pure function twice over
@@ -567,20 +749,14 @@ mutation run confirms every survivor at the full sample.
 A requirement added to a capability specification needs a matching scenario,
 a state machine transition, or an entry in this list.
 
-- The clockless connect path (`now: None`) inside the chain machine. The
-  machine submits at two explicit clocks.
 - The production estimate at a passing boundary. A synthetic chain cannot do
   real mainnet work, so the passing cases use the override and the single
   production case expects `WorkShort`.
-- Variable per-block work inside the chain machine. Every valid header there
-  carries the same `bits`, so fork choice by work equals fork choice by length.
-  The `btc_09` scenario covers a shorter but heavier fork on testnet.
 - Median-time-past at a height where an ancestor header is missing from the
   store.
 - The coinbase actions and the Rootstock actions inside the chain machine. They
   are tested by their own scenarios only. The coinbase prune on a best-fork
   switch has no test.
-- A fork tree deeper than the fixed delivery universe.
 - One machine that interleaves Bitcoin and Rootstock actions. The Rootstock
   fixture opens its own Bitcoin tail, so the cross-capability seam is not
   covered.

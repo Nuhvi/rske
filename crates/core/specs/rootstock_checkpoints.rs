@@ -9,7 +9,6 @@ use std::sync::OnceLock;
 
 use alloy_primitives::{B256, U256};
 use alloy_rlp::Encodable as _;
-use bitcoin::Network;
 use bitcoin::TxMerkleNode;
 use bitcoin::block::{BlockHash, Header as BitcoinHeader, Version};
 use bitcoin::consensus::Encodable as _;
@@ -20,50 +19,33 @@ use proptest::test_runner::FileFailurePersistence;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 use rsk_consensus::types::header::Header as RskHeader;
 
-use crate::{Action, Config, Core, EphemeralChainCheckpoint, Outcome, RskEntry};
+use super::support::{EASY_BITS, mainnet_zero_bar_core, mine};
+use crate::{Action, Core, EphemeralChainCheckpoint, Outcome, RskEntry};
 
-const EASY_BITS: u32 = 0x207f_ffff;
 const BASE_TIME: u32 = 1_600_000_000;
-
-fn mine(prev: BlockHash, time: u32, tag: u32) -> BitcoinHeader {
-    let target = CompactTarget::from_consensus(EASY_BITS);
-    let mut nonce = tag;
-    loop {
-        let header = BitcoinHeader {
-            version: Version::ONE,
-            prev_blockhash: prev,
-            merkle_root: TxMerkleNode::all_zeros(),
-            time,
-            bits: target,
-            nonce,
-        };
-        if header.validate_pow(header.target()).is_ok() {
-            return header;
-        }
-        nonce = nonce.wrapping_add(1);
-    }
-}
 
 // ── 3. Rootstock trust policy over a finalized Bitcoin tail ─────────────────
 
 const TAIL_START: u64 = 2016;
 
-/// A regtest chain with a finalized tail `[2016, 3932]`: trusted checkpoints
-/// at 0 and 2016, then easy headers up to 4032.
+/// A mainnet-parameter chain with a finalized tail `[2016, 3932]`: trusted
+/// checkpoints at 0 and 2016, then easy headers up to 4032.
+///
+/// The headers are 601 seconds apart. That makes the height-4032 retarget aim
+/// easier than `EASY_BITS`, so it caps back at the relaxed mainnet limit. The
+/// bar is scaled to zero, so the clock advance reaches the depth target.
 fn btc_with_tail() -> Core {
     let g0 = mine(BlockHash::all_zeros(), BASE_TIME, 0);
-    let g2016 = mine(g0.block_hash(), BASE_TIME + 1, 1);
-    let core =
-        Core::new(Config::in_memory(Network::Regtest).with_checkpoints(&[(0, g0), (2016, g2016)]))
-            .expect("in-memory store");
+    let g2016 = mine(g0.block_hash(), BASE_TIME + 601, 1);
+    let core = mainnet_zero_bar_core(&[(0, g0), (2016, g2016)], crate::COINBASE_MATURITY);
 
     let mut cur = g2016;
     let mut run = Vec::new();
-    for i in 0..2016u32 {
-        cur = mine(cur.block_hash(), BASE_TIME + 2 + i, 0);
+    for i in 1..=2016u32 {
+        cur = mine(cur.block_hash(), BASE_TIME + 601 * i, 0);
         run.push(cur);
     }
-    core.submit_bitcoin_headers(&run, u64::from(BASE_TIME) + 1 + 1_200_000)
+    core.submit_bitcoin_headers(&run, u64::from(BASE_TIME) + 1_300_000)
         .expect("submit");
     // The trusted advance confirms the block that the submission advanced.
     core.trust_best_chain().expect("trusted advance");
@@ -569,9 +551,9 @@ prop_state_machine! {
         .. ProptestConfig::default()
     })]
 
-    /// Proposals, checkpoint attempts and sync-tip writes over a real finalized
-    /// Bitcoin tail must leave the forest, roots and sync tip exactly as the
-    /// model predicts.
+    /// Proposals, checkpoint attempts and sync-tip writes over a synthetic
+    /// mainnet-parameter Bitcoin tail must leave the forest, roots and sync tip
+    /// exactly as the model predicts.
     #[test]
     fn rsk_checkpoint_policy_matches_the_spec(sequential 1..24 => RskMachine);
 }

@@ -4,6 +4,13 @@ on:
   push:
     branches: [master]
   pull_request:
+    # A docs/spec-only change cannot move a mutant in `crates/*/src`. Skip the
+    # expensive Kani and mutation jobs for those pull requests; the nightly
+    # audit still covers the workspace.
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "openspec/**"
   schedule:
     # The full scoped audit runs at night, in eight shards. A pull request
     # runs only the diff-scoped check, in four shards.
@@ -58,12 +65,7 @@ jobs:
     #
     # A dispatch needs this file on the default branch. Until then, the pull
     # request event is the only way to run the check.
-    #
-    # TEMPORARY: the pull-request check is off so this PR can pass. Restore the
-    # event condition below before merge. A manual dispatch still runs the
-    # check.
-    # if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 120
     runs-on: ubuntu-latest
     strategy:
@@ -75,17 +77,36 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Did source change?
+        id: source
+        run: |
+          base=${{ github.base_ref || inputs.base }}
+          if ! git rev-parse --verify -q "origin/$base" >/dev/null; then
+            echo "::error::missing origin/$base; fetch the base branch"
+            exit 1
+          fi
+          if git diff --quiet "origin/$base...HEAD" -- \
+            crates/core/src crates/rsk/src crates/btc-p2p/src; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: dtolnay/rust-toolchain@master
+        if: steps.source.outputs.changed == 'true'
         with:
           toolchain: ${{ env.RUST_VERSION }}
 
       - uses: Swatinem/rust-cache@v2
+        if: steps.source.outputs.changed == 'true'
 
       - uses: taiki-e/install-action@v2
+        if: steps.source.outputs.changed == 'true'
         with:
           tool: cargo-mutants
 
       - name: Mutation check on the diff
+        if: steps.source.outputs.changed == 'true'
         env:
           RSK_PROPTEST_CASES: "16"
           BASE: ${{ github.base_ref || inputs.base }}

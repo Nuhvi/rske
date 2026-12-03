@@ -1,6 +1,8 @@
 # Rootstock checkpoint trust
 
-Status: draft Executable form:
+Status: draft
+
+Executable form:
 [`crates/core/specs/rootstock_checkpoints.rs`](../crates/core/specs/rootstock_checkpoints.rs)
 
 This document describes the Rootstock trust policy on top of a finalized Bitcoin
@@ -21,7 +23,7 @@ Out of scope:
 
 - `ConnectRskHeaders` with real entries and uncle validation,
 - tag parsing, CPV scoring and `select_final`,
-- re-anchoring, multiple Bitcoin tails, and the production mainnet parameters.
+- re-anchoring, multiple Bitcoin tails, production difficulty and a moving mark.
 
 ## 1. State
 
@@ -76,7 +78,8 @@ state.
 ## 4. How the executable spec is organised
 
 `rsk_checkpoint_policy_matches_the_spec` walks `propose` (7 entries),
-`attempt` and `sync` (7 entries) over a real finalized Bitcoin tail:
+`attempt` and `sync` (7 entries) over a synthetic mainnet-parameter Bitcoin
+tail (relaxed proof-of-work limit and a zero bar):
 
 ```text
 A(0) anchored at 2016, work 2000

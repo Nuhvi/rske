@@ -8,7 +8,7 @@
 //! - `hdr_03_proof_of_work` — HDR-03
 //! - `hdr_04_expected_bits_inside_a_period` — HDR-04
 //! - `hdr_05_minimum_difficulty_networks` — HDR-05
-//! - `hdr_06_mainnet_and_regtest_boundaries` — HDR-06
+//! - `hdr_06_period_boundary_retarget` — HDR-06
 //! - `hdr_07_median_time_past` — HDR-07
 //! - `hdr_08_future_time` — HDR-08
 //! - `hdr_09_version_is_not_checked` — HDR-09
@@ -24,9 +24,9 @@ use bitcoin::hashes::Hash as _;
 use bitcoin::pow::{CompactTarget, Target};
 
 use super::support::{
-    CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EASY_BITS, NOW, expect_accepted, expect_err,
-    header_universe, header_with, mainnet_core, mine, mine_bad, mine_with_bits, mine_with_version,
-    synthetic_mainnet_core, testnet_params,
+    CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EASY_BITS, NOW, expect_accepted, expect_err, header_with,
+    mainnet_core, mine, mine_bad, mine_with_bits, mine_with_version, synthetic_core,
+    synthetic_core_from_params, testnet_params,
 };
 use crate::btc::validation::MAX_FUTURE_BLOCK_TIME;
 use crate::{Config, Core, DIFFICULTY_PERIOD, Error};
@@ -187,7 +187,7 @@ fn hdr_04_expected_bits_inside_a_period() {
 fn hdr_05_minimum_difficulty_networks() {
     let normal = EASY_BITS - 1;
     let genesis = mine_with_bits(BlockHash::all_zeros(), CHECKPOINT_TIME, 0, normal);
-    let core = synthetic_mainnet_core(testnet_params(), &[(0, genesis)]);
+    let core = synthetic_core(Network::Testnet, &[(0, genesis)]);
     let parent = genesis.block_hash();
 
     let t1 = CHECKPOINT_TIME + 600;
@@ -240,7 +240,7 @@ fn hdr_05_minimum_difficulty_networks() {
     // header's walk-back must see it (it is not stored yet) and stop at
     // block1's normal bits. The whole batch is refused, so the
     // minimum-difficulty header is not stored.
-    let fresh = synthetic_mainnet_core(testnet_params(), &[(0, genesis)]);
+    let fresh = synthetic_core(Network::Testnet, &[(0, genesis)]);
     assert_eq!(expect_accepted(&fresh, &[block1], None), 1);
     let batch_min = mine_with_bits(block1.block_hash(), t2, 5, EASY_BITS);
     let batch_bad = mine_with_bits(batch_min.block_hash(), t3, 6, EASY_BITS);
@@ -267,8 +267,8 @@ fn hdr_05_minimum_difficulty_networks() {
         8,
         EASY_BITS,
     );
-    let boundary_core = synthetic_mainnet_core(
-        testnet_params(),
+    let boundary_core = synthetic_core(
+        Network::Testnet,
         &[(0, period_start), (DIFFICULTY_PERIOD, at_boundary)],
     );
     let keep_limit = mine_with_bits(
@@ -317,7 +317,7 @@ fn hdr_05_minimum_difficulty_networks() {
 
 /// HDR-06: mainnet and testnet3 retarget at a boundary; regtest keeps the bits.
 #[test]
-fn hdr_06_mainnet_and_regtest_boundaries() {
+fn hdr_06_period_boundary_retarget() {
     // Use a base target with 4 leading zero bits (0x200f_ffff, ~16 hashes per
     // block) and a target timespan of 4 seconds (quarter clamp = 1 s,
     // four-times clamp = 16 s). That keeps `target * timespan` strictly below
@@ -340,7 +340,7 @@ fn hdr_06_mainnet_and_regtest_boundaries() {
     // The checkpoint starts at a recent period boundary, not at height 0, so
     // the boundary lookup must read `height - 2016` rather than the genesis.
     let genesis = mine_with_bits(BlockHash::all_zeros(), CHECKPOINT_TIME + 2015, 0, BASE_BITS);
-    let core = synthetic_mainnet_core(params.clone(), &[(CHECKPOINT_HEIGHT, genesis)]);
+    let core = synthetic_core_from_params(params.clone(), &[(CHECKPOINT_HEIGHT, genesis)]);
 
     let mut h2014 = genesis;
     let mut run = Vec::with_capacity(2015);
@@ -463,11 +463,7 @@ fn hdr_06_mainnet_and_regtest_boundaries() {
     let mut capped_params = params.clone();
     capped_params.max_attainable_target =
         Target::from_compact(CompactTarget::from_consensus(POW_LIMIT_CLAMP_BITS));
-    let Core { store, config } = core;
-    let core = Core {
-        store,
-        config: config.with_params(capped_params),
-    };
+    let core = core.reconfigure(capped_params).expect("reconfigure");
     let capped_boundary = mine_with_bits(
         parent_slow.block_hash(),
         parent_slow.time + 2,
@@ -482,11 +478,7 @@ fn hdr_06_mainnet_and_regtest_boundaries() {
     let mut equal_params = params.clone();
     equal_params.max_attainable_target =
         Target::from_compact(CompactTarget::from_consensus(FOUR_TIMES_CLAMP_BITS));
-    let Core { store, config } = core;
-    let core = Core {
-        store,
-        config: config.with_params(equal_params),
-    };
+    let core = core.reconfigure(equal_params).expect("reconfigure");
     let equal_boundary = mine_with_bits(
         parent_slow.block_hash(),
         parent_slow.time + 3,
@@ -500,16 +492,7 @@ fn hdr_06_mainnet_and_regtest_boundaries() {
     // bits even when the gap after the parent exceeds twice the target spacing.
     let mut tnet_params = testnet_params();
     tnet_params.pow_target_timespan = 4;
-    let Core { store, config } = core;
-    {
-        let txn = store.write().expect("write txn");
-        txn.set_network(Network::Testnet).expect("set network");
-        txn.commit().expect("commit");
-    }
-    let core = Core {
-        store,
-        config: config.with_params(tnet_params),
-    };
+    let core = core.reconfigure(tnet_params).expect("reconfigure");
     let tnet_boundary = mine_with_bits(
         parent_fast.block_hash(),
         parent_fast.time + 2_000,
@@ -547,7 +530,7 @@ fn hdr_06_mainnet_and_regtest_boundaries() {
         0,
         MIN_DIFF_NORMAL_BITS,
     );
-    let min_core = synthetic_mainnet_core(min_params, &[(CHECKPOINT_HEIGHT, start)]);
+    let min_core = synthetic_core_from_params(min_params, &[(CHECKPOINT_HEIGHT, start)]);
     let mut prev = start;
     let mut period = Vec::with_capacity(2015);
     for i in 1..=2014u32 {
@@ -589,16 +572,9 @@ fn hdr_06_mainnet_and_regtest_boundaries() {
 
     // Scenario: Regtest boundary
     // Regtest keeps the parent's bits at a boundary.
-    let Core { store, config } = core;
-    {
-        let txn = store.write().expect("write txn");
-        txn.set_network(Network::Regtest).expect("set network");
-        txn.commit().expect("commit");
-    }
-    let core = Core {
-        store,
-        config: config.with_params(Params::new(Network::Regtest)),
-    };
+    let core = core
+        .reconfigure(Params::new(Network::Regtest))
+        .expect("reconfigure");
     let regtest_boundary =
         mine_with_bits(parent_fast.block_hash(), parent_fast.time + 3, 3, BASE_BITS);
     assert_eq!(expect_accepted(&core, &[regtest_boundary], None), 1);
@@ -621,14 +597,25 @@ fn hdr_06_mainnet_and_regtest_boundaries() {
 /// HDR-07: the median of the previous 11 headers, and the sparse-window skip.
 #[test]
 fn hdr_07_median_time_past() {
-    let universe = header_universe();
+    // A single contiguous chain with the times the median rule needs. This is
+    // local to the scenario; there is no shared delivery universe.
+    let genesis = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let headers: Vec<_> = {
+        let mut out = Vec::with_capacity(12);
+        let mut prev = genesis;
+        for i in 1..=12u32 {
+            prev = mine(prev.block_hash(), CHECKPOINT_TIME + i, 0);
+            out.push(prev);
+        }
+        out
+    };
 
     // Scenario: Sparse window
     // 10 stored ancestors (`genesis` + 9 headers): one below the 11-block
     // window, so the check is skipped even for an old timestamp.
-    let ten = mainnet_core(&[(CHECKPOINT_HEIGHT, universe.genesis)]);
-    assert_eq!(expect_accepted(&ten, &universe.headers[..9], None), 9);
-    let old_at_ten = mine(universe.headers[8].block_hash(), CHECKPOINT_TIME - 1_000, 3);
+    let ten = mainnet_core(&[(CHECKPOINT_HEIGHT, genesis)]);
+    assert_eq!(expect_accepted(&ten, &headers[..9], None), 9);
+    let old_at_ten = mine(headers[8].block_hash(), CHECKPOINT_TIME - 1_000, 3);
     assert_eq!(expect_accepted(&ten, &[old_at_ten], None), 1);
 
     // A fresh store has 1 stored ancestor; the same skip applies.
@@ -639,8 +626,8 @@ fn hdr_07_median_time_past() {
 
     // Exactly 11 stored ancestors (`genesis` at +0 and `A1..A10` at +1..=10):
     // the median-time-past check activates at 11 ancestors, with median +5.
-    let eleven = mainnet_core(&[(CHECKPOINT_HEIGHT, universe.genesis)]);
-    let first_ten = &universe.headers[..10];
+    let eleven = mainnet_core(&[(CHECKPOINT_HEIGHT, genesis)]);
+    let first_ten = &headers[..10];
     assert_eq!(expect_accepted(&eleven, first_ten, None), 10);
 
     // Scenario: Timestamp equal to the median
@@ -659,8 +646,8 @@ fn hdr_07_median_time_past() {
     // Scenario: Window excludes the new header
     // Above `A1..A11` (+1..=11, median +6), a new header at +7 is accepted
     // even though a window that wrongly included it would have median +7.
-    let core = mainnet_core(&[(CHECKPOINT_HEIGHT, universe.genesis)]);
-    let trunk = &universe.headers[..11];
+    let core = mainnet_core(&[(CHECKPOINT_HEIGHT, genesis)]);
+    let trunk = &headers[..11];
     assert_eq!(expect_accepted(&core, trunk, None), 11);
     let above = mine(trunk[10].block_hash(), CHECKPOINT_TIME + 7, 2);
     assert_eq!(expect_accepted(&core, &[above], None), 1);
@@ -669,8 +656,8 @@ fn hdr_07_median_time_past() {
     // One stored header and ten more in the same call fill the window; the
     // eleventh carries the median, so it is refused. The refused batch is
     // rolled back, so the same core can accept the corrected batch.
-    let batched = mainnet_core(&[(CHECKPOINT_HEIGHT, universe.genesis)]);
-    let ten_in_batch = &universe.headers[..10];
+    let batched = mainnet_core(&[(CHECKPOINT_HEIGHT, genesis)]);
+    let ten_in_batch = &headers[..10];
     let mut bad_batch = ten_in_batch.to_vec();
     bad_batch.push(mine(ten_in_batch[9].block_hash(), CHECKPOINT_TIME + 5, 5));
     let err = expect_err(&batched, &bad_batch, None);

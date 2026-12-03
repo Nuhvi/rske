@@ -1,20 +1,21 @@
 //! Executable specification for the `bitcoin-header-chain` capability.
 //!
-//! The state machine checks BTC-04 to BTC-10 over a delivery universe with a
-//! trunk, a competing fork, a fork of a fork, a bad-PoW header, a
-//! stale-timestamp header, an out-of-range target header, duplicates and empty
-//! batches. BTC-05 skips the stored prefix and BTC-06 links the new run.
+//! This file holds the deterministic `btc_*` scenarios. The generated
+//! state-machine model and the Bitcoin property live in
+//! `state_machine.rs`, so the structural invariants have one home.
 //!
-//! The per-header rules live in `bitcoin_header_validation.rs`: HDR-01, HDR-02,
-//! HDR-03 and HDR-07. The synthetic chain starts at a recent mainnet height
-//! and relaxes the proof-of-work limit, so it mines in no time. Each spec
-//! scenario carries a `// Scenario:` comment at the assertion that proves it.
+//! Each test seeds only the state the scenario needs, applies the named
+//! transition(s), and asserts the exact rows, forks, work, canonical chain or
+//! error. Assertions that prove a spec scenario are marked `// Scenario: ...`.
+//!
+//! The per-header consensus rules live in `bitcoin_header_validation.rs`. This
+//! file owns the store's tree, fork, best-chain and checkpoint rules.
 //!
 //! Run just this capability's spec:
 //!
 //! ```text
 //! cargo test -p rsk-core --lib specs::bitcoin_header_chain
-//! PROPTEST_VERBOSE=1 cargo test -p rsk-core --lib specs::bitcoin_header_chain
+//! cargo test -p rsk-core --lib specs::state_machine
 //! ```
 
 use alloy_primitives::U256;
@@ -22,621 +23,51 @@ use bitcoin::Network;
 use bitcoin::block::{BlockHash, Header as BitcoinHeader};
 use bitcoin::hashes::Hash as _;
 use bitcoin::pow::Work;
-use proptest::prelude::*;
-use proptest::test_runner::FileFailurePersistence;
-use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 
 use super::support::{
-    CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EASY_BITS, HeaderKind, HeaderUniverse, NOW,
-    canonical_chain, expect_accepted, expect_err, header_universe, mainnet_core, mainnet_params,
-    mine, mine_bad, mine_with_bits, proptest_cases, submit, synthetic_mainnet_core, testnet_params,
-    work,
+    CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EASY_BITS, History, NOW, canonical_chain, chain_config,
+    core_from_history, expect_accepted, expect_err, mine, mine_bad, mine_with_bits, submit,
+    synthetic_core,
 };
-use crate::{
-    Action, Config, Core, CoreState, DIFFICULTY_PERIOD, Error, ForkState, Outcome, RskState,
-    StoredHeader, SubmitBitcoinOutcome, header_work,
-};
+use crate::{Config, Core, DIFFICULTY_PERIOD, Error, Outcome, SubmitBitcoinOutcome, header_work};
 
-// ── 1. Bitcoin delivery: forks, duplicates and errors ───────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+// Scenario tests (BTC-00 to BTC-11)
+//
+// Each test seeds only the history it needs and asserts the concrete contract.
+// The `// Scenario:` comments name the spec scenario each block proves. The
+// generated model and its invariants live in `state_machine.rs`.
+// ══════════════════════════════════════════════════════════════════════════════
 
-/// The work of one header, computed here from the target.
-///
-/// The reference model must not call `crate::header_work`: a model that shares
-/// the helper it verifies agrees with a broken helper by construction.
-fn model_work(header: &BitcoinHeader) -> Work {
-    header.target().to_work()
-}
-
-/// What the model expects one action to do.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum HeaderPrediction {
-    Noop {
-        best_fork: u64,
-        tip_height: u64,
-    },
-    Connected {
-        accepted: usize,
-        prev_best_fork: u64,
-        best_fork: u64,
-        tip_height: u64,
-    },
-    UnknownAncestor,
-    LinkBreak,
-    BadPow,
-    BadTimestamp,
-    BadTarget,
-    BadDifficulty,
-}
-
-/// One fork in the abstract reference model.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ModelFork {
-    id: u64,
-    forkpoint: u64,
-    parent: Option<u64>,
-    /// Contiguous `(height, header, cumulative_work)` rows from `forkpoint`.
-    rows: Vec<(u64, BitcoinHeader, Work)>,
-}
-
-impl ModelFork {
-    fn tip_height(&self) -> u64 {
-        self.rows.last().expect("fork has at least one row").0
-    }
-
-    fn tip_hash(&self) -> BlockHash {
-        self.rows
-            .last()
-            .expect("fork has at least one row")
-            .1
-            .block_hash()
-    }
-
-    fn tip_work(&self) -> Work {
-        self.rows.last().expect("fork has at least one row").2
-    }
-
-    fn to_fork_state(&self) -> ForkState {
-        ForkState {
-            id: self.id,
-            forkpoint: self.forkpoint,
-            parent: self.parent,
-            tip_height: self.tip_height(),
-            tip_hash: self.tip_hash().to_byte_array(),
-            tip_work: self.tip_work().to_be_bytes(),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct HeaderModel {
-    pub(super) universe: HeaderUniverse,
-    /// Slots indexed by fork id. A pruned fork becomes `None`, so the surviving
-    /// ids stay stable, as they do in the store.
-    forks: Vec<Option<ModelFork>>,
-    pub(super) best_fork: u64,
-    pub(super) last: HeaderPrediction,
-}
-
-impl HeaderModel {
-    /// A fresh model with the fixture's genesis as the only fork.
-    pub(super) fn new(universe: HeaderUniverse) -> Self {
-        let genesis = universe.genesis;
-        let root = ModelFork {
-            id: 0,
-            forkpoint: CHECKPOINT_HEIGHT,
-            parent: None,
-            rows: vec![(CHECKPOINT_HEIGHT, genesis, model_work(&genesis))],
-        };
-        Self {
-            universe,
-            forks: vec![Some(root)],
-            best_fork: 0,
-            last: HeaderPrediction::Noop {
-                best_fork: 0,
-                tip_height: CHECKPOINT_HEIGHT,
-            },
-        }
-    }
-
-    /// The live fork with `id`.
-    fn fork(&self, id: u64) -> &ModelFork {
-        self.forks[id as usize].as_ref().expect("live fork")
-    }
-
-    /// The best chain's tip height.
-    pub(super) fn tip(&self) -> u64 {
-        self.fork(self.best_fork).tip_height()
-    }
-
-    /// The best tip's own header time.
-    pub(super) fn tip_time(&self) -> u64 {
-        u64::from(self.chain_row(self.best_fork, self.tip()).0.time)
-    }
-
-    /// Locate a stored header by hash across all live forks: `(fork_id, height)`.
-    pub(super) fn locate(&self, hash: BlockHash) -> Option<(u64, u64)> {
-        for fork in self.forks.iter().flatten() {
-            for (height, header, _) in &fork.rows {
-                if header.block_hash() == hash {
-                    return Some((fork.id, *height));
-                }
-            }
-        }
-        None
-    }
-
-    /// The block at `height` on `fork_id`'s chain, walking the ancestors below
-    /// its forkpoint. `None` above the chain's tip or through a pruned ancestor.
-    pub(super) fn chain_block(&self, fork_id: u64, height: u64) -> Option<BlockHash> {
-        let fork = self.forks.get(fork_id as usize)?.as_ref()?;
-        if height > fork.tip_height() {
-            return None;
-        }
-        if height >= fork.forkpoint {
-            return fork
-                .rows
-                .iter()
-                .find(|(h, _, _)| *h == height)
-                .map(|(_, header, _)| header.block_hash());
-        }
-        self.chain_block(fork.parent?, height)
-    }
-
-    /// The `(header, cumulative work)` at `height` on `fork_id`'s chain.
-    pub(super) fn chain_row(&self, fork_id: u64, height: u64) -> (BitcoinHeader, Work) {
-        let fork = self.fork(fork_id);
-        if height >= fork.forkpoint {
-            let (_, header, cum_work) = fork
-                .rows
-                .iter()
-                .find(|(h, _, _)| *h == height)
-                .expect("contiguous heights on fork");
-            return (*header, *cum_work);
-        }
-        self.chain_row(fork.parent.expect("ancestor fork covers height"), height)
-    }
-
-    /// Whether `fork_id`'s chain has `hash` at `height`.
-    pub(super) fn contains(&self, fork_id: u64, height: u64, hash: BlockHash) -> bool {
-        self.chain_block(fork_id, height) == Some(hash)
-    }
-
-    fn expected_forks(&self) -> Vec<ForkState> {
-        self.forks
-            .iter()
-            .flatten()
-            .map(ModelFork::to_fork_state)
-            .collect()
-    }
-
-    fn expected_stored_headers(&self) -> Vec<StoredHeader> {
-        let mut rows = Vec::new();
-        for fork in self.forks.iter().flatten() {
-            for (height, header, _) in &fork.rows {
-                rows.push(StoredHeader {
-                    fork: fork.id,
-                    height: *height,
-                    hash: header.block_hash(),
-                });
-            }
-        }
-        rows
-    }
-
-    fn expected_canonical_chain(&self) -> Vec<BitcoinHeader> {
-        let tip = self.fork(self.best_fork).tip_height();
-        (CHECKPOINT_HEIGHT..=tip)
-            .map(|h| self.chain_row(self.best_fork, h).0)
-            .collect()
-    }
-
-    /// Trim every fork whose chain does not contain `(height, hash)` at its
-    /// first divergence from the canonical chain. A fork with no row left goes.
-    pub(super) fn trim_forks(&mut self, height: u64, hash: BlockHash) {
-        let best = self.best_fork;
-        for id in 0..self.forks.len() as u64 {
-            let Some(fork) = self.forks[id as usize].as_ref() else {
-                continue;
-            };
-            if id == best || self.contains(id, height, hash) {
-                continue;
-            }
-            let tip = fork.tip_height();
-            let forkpoint = fork.forkpoint;
-            let mut divergence = None;
-            for at in CHECKPOINT_HEIGHT..=tip {
-                if self.chain_block(id, at) != self.chain_block(best, at) {
-                    divergence = Some(at);
-                    break;
-                }
-            }
-            let Some(first) = divergence else {
-                continue;
-            };
-            let from = first.max(forkpoint);
-            let fork = self.forks[id as usize].as_mut().expect("live fork");
-            fork.rows.retain(|(row, _, _)| *row < from);
-            if from <= forkpoint || fork.rows.is_empty() {
-                self.forks[id as usize] = None;
-            }
-        }
-    }
-
-    /// Apply one submission to the model. The caller clock does not change the
-    /// model; it only reaches the system under test.
-    pub(super) fn submit(&mut self, batch: &[usize]) {
-        let prev_best_fork = self.best_fork;
-        let current_tip = self.fork(prev_best_fork).tip_height();
-        let headers: Vec<BitcoinHeader> = batch.iter().map(|&i| self.universe.headers[i]).collect();
-
-        // BTC-03: skip the longest leading run of stored headers.
-        let Some(start) = headers
-            .iter()
-            .position(|header| self.locate(header.block_hash()).is_none())
-        else {
-            self.last = HeaderPrediction::Noop {
-                best_fork: prev_best_fork,
-                tip_height: current_tip,
-            };
-            return;
-        };
-
-        // HDR-01 / BTC-04: find the parent of the first new header.
-        let parent_hash = if start == 0 {
-            headers[0].prev_blockhash
-        } else {
-            headers[start - 1].block_hash()
-        };
-        let Some((parent_fork, parent_height)) = self.locate(parent_hash) else {
-            self.last = HeaderPrediction::UnknownAncestor;
-            return;
-        };
-
-        // BTC-03: a new fork at or below the checkpoint floor is refused. The
-        // fixture's forkpoints are all above the floor, so this model keeps no
-        // branch for it; `btc_03_checkpoint_floor` covers it directly.
-        let parent_tip = self.fork(parent_fork).tip_height();
-        let forkpoint = parent_height + 1;
-        let new_fork = parent_height != parent_tip;
-
-        // BTC-04 and HDR-02, HDR-03, HDR-07 validation on the new run.
-        let mut prev = parent_hash;
-        for (offset, header) in headers[start..].iter().enumerate() {
-            if header.prev_blockhash != prev {
-                self.last = HeaderPrediction::LinkBreak;
-                return;
-            }
-            match self.universe.kinds[batch[start + offset]] {
-                HeaderKind::Valid => {}
-                HeaderKind::BadTarget => {
-                    self.last = HeaderPrediction::BadTarget;
-                    return;
-                }
-                HeaderKind::BadTime => {
-                    self.last = HeaderPrediction::BadTimestamp;
-                    return;
-                }
-                HeaderKind::BadPow => {
-                    self.last = HeaderPrediction::BadPow;
-                    return;
-                }
-                HeaderKind::BadDifficulty => {
-                    self.last = HeaderPrediction::BadDifficulty;
-                    return;
-                }
-            }
-            prev = header.block_hash();
-        }
-
-        // BTC-05 / BTC-06: extend the parent fork if `parent` is its tip, else
-        // create a new fork at `parent_height + 1`.
-        let mut cumulative = self.chain_row(parent_fork, parent_height).1;
-        let mut new_rows = Vec::with_capacity(headers.len() - start);
-        for (offset, header) in headers[start..].iter().enumerate() {
-            cumulative = cumulative + model_work(header);
-            new_rows.push((forkpoint + offset as u64, *header, cumulative));
-        }
-
-        let target_fork = if !new_fork {
-            let fork = self.forks[parent_fork as usize]
-                .as_mut()
-                .expect("live fork");
-            fork.rows.extend(new_rows);
-            parent_fork
-        } else {
-            let id = self.forks.len() as u64;
-            self.forks.push(Some(ModelFork {
-                id,
-                forkpoint,
-                parent: Some(parent_fork),
-                rows: new_rows,
-            }));
-            id
-        };
-
-        // BTC-07: switch best_fork only when strictly heavier.
-        let best_work = self.fork(self.best_fork).tip_work();
-        let target_work = self.fork(target_fork).tip_work();
-        if target_fork != self.best_fork && target_work > best_work {
-            self.best_fork = target_fork;
-        }
-
-        let tip_height = self.fork(self.best_fork).tip_height();
-        self.last = HeaderPrediction::Connected {
-            accepted: headers.len() - start,
-            prev_best_fork,
-            best_fork: self.best_fork,
-            tip_height,
-        };
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(super) enum HeaderAction {
-    Submit {
-        batch: Vec<usize>,
-        /// The caller clock for this submission. `None` is the clockless path.
-        now: Option<u64>,
-    },
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct HeaderTransition {
-    pub(super) action: HeaderAction,
-}
-
-struct HeaderMachine;
-
-impl ReferenceStateMachine for HeaderMachine {
-    type State = HeaderModel;
-    type Transition = HeaderTransition;
-
-    fn init_state() -> BoxedStrategy<Self::State> {
-        Just(HeaderModel::new(header_universe())).boxed()
-    }
-
-    fn transitions(state: &Self::State) -> BoxedStrategy<Self::Transition> {
-        let batches = state.universe.batches.clone();
-        let tip_time = state.tip_time();
-        let fresh = tip_time + 60;
-        (0..batches.len(), prop_oneof![Just(NOW), Just(fresh)])
-            .prop_map(move |(i, now)| HeaderTransition {
-                action: HeaderAction::Submit {
-                    batch: batches[i].clone(),
-                    now: Some(now),
-                },
-            })
-            .boxed()
-    }
-
-    /// Apply one transition to the reference model according to BTC-02..BTC-08,
-    /// HDR-01..HDR-03 and HDR-07.
-    fn apply(mut state: Self::State, transition: &Self::Transition) -> Self::State {
-        match &transition.action {
-            HeaderAction::Submit { batch, .. } => state.submit(batch),
-        }
-        state
-    }
-}
-
-/// The SUT plus the chainwork of the previous step, for the monotonicity
-/// invariant.
-pub(super) struct HeaderSut {
-    pub(super) core: Core,
-    pub(super) last_work: U256,
-}
-
-impl StateMachineTest for HeaderMachine {
-    type SystemUnderTest = HeaderSut;
-    type Reference = HeaderMachine;
-
-    fn init_test(model: &HeaderModel) -> HeaderSut {
-        open_sut(model)
-    }
-
-    fn apply(mut sut: HeaderSut, model: &HeaderModel, transition: HeaderTransition) -> HeaderSut {
-        let headers: Vec<BitcoinHeader> = match &transition.action {
-            HeaderAction::Submit { batch, .. } => {
-                batch.iter().map(|&i| model.universe.headers[i]).collect()
-            }
-        };
-        let before = sut.core.state().expect("state");
-        let outcome = apply_action(&mut sut.core, &transition.action, &headers);
-        let after = sut.core.state().expect("state");
-        assert_outcome(&model.last, &outcome, &before, &after);
-        sut.last_work = work(&sut.core);
-        sut
-    }
-
-    fn check_invariants(sut: &HeaderSut, model: &HeaderModel) {
-        check_chain_invariants(sut, model);
-    }
-}
-
-/// Open the system under test for the chain model.
-pub(super) fn open_sut(model: &HeaderModel) -> HeaderSut {
-    let config = Config::in_memory(Network::Bitcoin)
-        .with_params(mainnet_params())
-        .with_checkpoints(&[(CHECKPOINT_HEIGHT, model.universe.genesis)]);
-    let core = Core::new(config).expect("in-memory store");
-    let last_work = work(&core);
-    HeaderSut { core, last_work }
-}
-
-/// Apply one action to the store.
-pub(super) fn apply_action(
-    core: &mut Core,
-    action: &HeaderAction,
-    headers: &[BitcoinHeader],
-) -> Result<Outcome, Error> {
-    match action {
-        HeaderAction::Submit { now, .. } => {
-            core.apply(Action::SubmitBitcoinHeaders { headers, now: *now })
-        }
-    }
-}
-
-/// Compare one outcome against the model prediction and the atomicity
-/// expectation.
-pub(super) fn assert_outcome(
-    prediction: &HeaderPrediction,
-    outcome: &Result<Outcome, Error>,
-    before: &CoreState,
-    after: &CoreState,
-) {
-    match (prediction, outcome) {
-        (
-            HeaderPrediction::Noop {
-                best_fork,
-                tip_height,
-            },
-            Ok(Outcome::BitcoinSubmitted(result)),
-        ) => {
-            assert_eq!(result.accepted, 0, "model expected a no-op");
-            assert_eq!(result.prev_best_fork, Some(*best_fork));
-            assert_eq!(result.best_fork, Some(*best_fork));
-            assert_eq!(result.tip_height, *tip_height);
-            assert_eq!(before, after, "a no-op changed the store");
-        }
-        (
-            HeaderPrediction::Connected {
-                accepted,
-                prev_best_fork,
-                best_fork,
-                tip_height,
-            },
-            Ok(Outcome::BitcoinSubmitted(result)),
-        ) => {
-            assert_eq!(result.accepted, *accepted, "accepted count diverged");
-            assert_eq!(
-                result.prev_best_fork,
-                Some(*prev_best_fork),
-                "prev_best_fork diverged"
-            );
-            assert_eq!(
-                result.best_fork,
-                Some(*best_fork),
-                "outcome best_fork diverged"
-            );
-            assert_eq!(
-                result.tip_height, *tip_height,
-                "outcome tip_height diverged"
-            );
-        }
-        (HeaderPrediction::UnknownAncestor, Err(Error::UnknownAncestor(_)))
-        | (HeaderPrediction::LinkBreak, Err(Error::LinkBreak { .. }))
-        | (HeaderPrediction::BadPow, Err(Error::BadPow { .. }))
-        | (HeaderPrediction::BadTimestamp, Err(Error::BadTimestamp { .. }))
-        | (HeaderPrediction::BadDifficulty, Err(Error::BadDifficulty { .. })) => {
-            assert_eq!(before, after, "a rejected batch changed the store");
-        }
-        (HeaderPrediction::BadTarget, Err(Error::BadPow { detail, .. }))
-            if detail == "target out of range" =>
-        {
-            assert_eq!(before, after, "a rejected target changed the store");
-        }
-        (expected, other) => panic!("model expected {expected:?}, core returned {other:?}"),
-    }
-}
-
-/// The chain-capability invariants, shared by both machines.
-pub(super) fn check_chain_invariants(sut: &HeaderSut, model: &HeaderModel) {
-    let state = sut.core.state().expect("state");
-
-    // BTC-00, BTC-11: the configured floor never moves on a submission.
-    assert_eq!(
-        state.checkpoint_floor,
-        Some(CHECKPOINT_HEIGHT),
-        "the checkpoint floor moved"
-    );
-
-    // BTC-05, BTC-06: every surviving fork's id, parent, forkpoint, tip
-    // height, tip hash and cumulative work must match the model.
-    assert_eq!(
-        state.forks,
-        model.expected_forks(),
-        "fork tree metadata diverged"
-    );
-
-    // BTC-06: every stored (fork, height, hash) row must match the model.
-    let stored_rows: Vec<StoredHeader> = sut
-        .core
-        .stored_headers()
-        .expect("read")
-        .map(|row| row.expect("read"))
-        .collect();
-    assert_eq!(
-        stored_rows,
-        model.expected_stored_headers(),
-        "stored (fork, height, hash) rows diverged"
-    );
-
-    // BTC-07: best_fork and canonical chain must match the model.
-    assert_eq!(state.best_fork, Some(model.best_fork), "best_fork diverged");
-    let chain = canonical_chain(&sut.core);
-    assert_eq!(
-        chain,
-        model.expected_canonical_chain(),
-        "canonical chain diverged"
-    );
-
-    let best_fork = &state.forks[model
-        .expected_forks()
-        .iter()
-        .position(|fork| fork.id == model.best_fork)
-        .expect("the best fork is live")];
-    assert_eq!(
-        sut.core
-            .chainwork()
-            .expect("read")
-            .expect("initialized")
-            .to_be_bytes(),
-        best_fork.tip_work
-    );
-    assert_eq!(
-        sut.core
-            .height_of(&chain.last().expect("an initial checkpoint").block_hash())
-            .expect("read"),
-        Some(best_fork.tip_height)
-    );
-
-    // BTC-07: no fork is strictly heavier than the best fork.
-    let best_work = U256::from_be_slice(&best_fork.tip_work);
-    for fork in &state.forks {
-        let fork_work = U256::from_be_slice(&fork.tip_work);
-        assert!(fork_work <= best_work, "the best fork is not the heaviest");
-    }
-
-    assert!(work(&sut.core) >= sut.last_work, "chainwork regressed");
-    assert_eq!(
-        state.rootstock,
-        RskState::default(),
-        "RSK state was touched"
-    );
-}
-
-// ── 2. Checkpoints and store identity (BTC-00 to BTC-03) ───────────────────
+// ── Checkpoints and store identity (BTC-00 to BTC-03) ──────────────────
 
 /// BTC-00: opening an empty store initializes it with the trusted
 /// checkpoints.
+///
+/// Seeds a two-entry set and asserts the base trunk, the stored rows, the
+/// initial cumulative work and the canonical chain. Malformed sets are refused.
 #[test]
 fn btc_00_trusted_checkpoints() {
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
     let second = mine(first.block_hash(), CHECKPOINT_TIME + 1, 1);
     let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
-    let core = mainnet_core(&[(CHECKPOINT_HEIGHT, first), (high, second)]);
+    let core = Core::new(
+        Config::in_memory(Network::Bitcoin)
+            .with_checkpoints(&[(CHECKPOINT_HEIGHT, first), (high, second)]),
+    )
+    .expect("in-memory store");
 
     let state = core.state().expect("state");
 
     // Scenario: Fresh store
     assert_eq!(state.best_fork, Some(0));
     assert_eq!(state.forks.len(), 1);
-    let root = &state.forks[0];
-    assert_eq!(root.id, 0);
-    assert_eq!(root.parent, None);
-    assert_eq!(root.forkpoint, CHECKPOINT_HEIGHT);
-    assert_eq!(root.tip_height, high);
-    assert_eq!(root.tip_hash, second.block_hash().to_byte_array());
+    let trunk = &state.forks[0];
+    assert_eq!(trunk.id, 0);
+    assert_eq!(trunk.parent, None);
+    assert_eq!(trunk.forkpoint, CHECKPOINT_HEIGHT);
+    assert_eq!(trunk.tip_height, high);
+    assert_eq!(trunk.tip_hash, second.block_hash().to_byte_array());
 
     let stored: Vec<_> = core
         .stored_headers()
@@ -659,7 +90,7 @@ fn btc_00_trusted_checkpoints() {
     let expected_work = U256::from(2016u64)
         * U256::from_be_slice(&header_work(&first).to_be_bytes())
         + U256::from_be_slice(&header_work(&second).to_be_bytes());
-    assert_eq!(root.tip_work, expected_work.to_be_bytes());
+    assert_eq!(trunk.tip_work, expected_work.to_be_bytes());
 
     assert_eq!(canonical_chain(&core), vec![first, second]);
 
@@ -667,9 +98,7 @@ fn btc_00_trusted_checkpoints() {
     // A start that is not a period boundary and a gap that is not one period
     // are both refused before a store is initialized.
     let not_a_boundary = Core::new(
-        Config::in_memory(Network::Bitcoin)
-            .with_params(mainnet_params())
-            .with_checkpoints(&[(CHECKPOINT_HEIGHT + 1, first)]),
+        Config::in_memory(Network::Bitcoin).with_checkpoints(&[(CHECKPOINT_HEIGHT + 1, first)]),
     );
     assert!(
         matches!(not_a_boundary, Err(Error::Internal(_))),
@@ -677,7 +106,6 @@ fn btc_00_trusted_checkpoints() {
     );
     let uneven = Core::new(
         Config::in_memory(Network::Bitcoin)
-            .with_params(mainnet_params())
             .with_checkpoints(&[(CHECKPOINT_HEIGHT, first), (high + 1, second)]),
     );
     assert!(
@@ -687,6 +115,9 @@ fn btc_00_trusted_checkpoints() {
 }
 
 /// BTC-01: the trusted set starts at the network genesis and holds a header.
+///
+/// A genesis-only set opens; a non-genesis first entry and an empty set fail
+/// with `CheckpointFormat`.
 #[test]
 fn btc_01_checkpoint_validity() {
     let genesis = bitcoin::blockdata::constants::genesis_block(Network::Bitcoin).header;
@@ -719,52 +150,54 @@ fn btc_01_checkpoint_validity() {
 
 /// BTC-02: reopening compares the network and every stored checkpoint, and
 /// changes nothing.
+///
+/// Covers the same set, a longer set above the tip, a different network, a
+/// different entry at the first and the highest height, a matching higher entry
+/// that is adopted and prunes, and a conflicting higher entry that is refused.
 #[test]
 fn btc_02_store_identity() {
-    let path = std::env::temp_dir().join(format!(
-        "rsk-core-btc-01-{}-identity.redb",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
-
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
     let second = mine(first.block_hash(), CHECKPOINT_TIME + 1, 1);
     let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
+
+    // A history with two checkpoints, one transient trunk step and a winning
+    // fork that reaches the next period boundary. The 2016 fork rows are state,
+    // not submissions, so they are not mined.
+    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, first), (high, second)]);
+    let trunk_step = mine(second.block_hash(), second.time + 1, 10);
+    history.push_trunk(&[trunk_step]);
+    let boundary_run = seeded_contiguous(second, DIFFICULTY_PERIOD as usize, 100);
+    let boundary = *boundary_run.last().expect("a boundary");
+    let fork_id = history.add_fork(0, high, &boundary_run);
+    history.set_best_heaviest();
+    assert_eq!(history.best_fork, fork_id, "the boundary fork is heavier");
     let checkpoints = [(CHECKPOINT_HEIGHT, first), (high, second)];
 
-    let open = |checkpoints: &[(u64, BitcoinHeader)]| {
-        let mut params = mainnet_params();
-        params.no_pow_retargeting = true;
-        Core::new(
-            Config::open(&path, Network::Bitcoin)
-                .with_params(params)
-                .with_checkpoints(checkpoints),
-        )
-    };
-
-    let before = {
-        let core = open(&checkpoints).expect("first open");
-        core.state().expect("state")
-    };
-
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
+    let before = core.state().expect("state");
+    let before_rows = core.stored_headers().expect("read").count();
+    let (core, result) = reopen_in_place(core, Network::Bitcoin, &checkpoints);
+    assert!(result.is_ok(), "the same checkpoint set reopens");
     // Scenario: Reopen
     // The same set: the open succeeds and adds no header.
-    let core = open(&checkpoints).expect("reopen");
     assert_eq!(core.state().expect("state"), before);
-    assert_eq!(core.stored_headers().expect("read").count(), 2);
+    assert_eq!(core.stored_headers().expect("read").count(), before_rows);
     drop(core);
 
-    // Scenario: Longer checkpoint set
-    // A longer set on the same chain: the open succeeds and keeps the tip.
-    let third = mine(second.block_hash(), CHECKPOINT_TIME + 2, 2);
+    // Scenario: Longer checkpoint set above the tip
+    // A third entry above the tip is ignored and not adopted.
+    let tip_history = History::new(checkpoints.to_vec());
+    let core = core_from_history(chain_config(), &tip_history).expect("seeded core");
+    let tip = core.state().expect("state");
+    let third = mine(second.block_hash(), second.time + 2, 2);
     let longer = [
         (CHECKPOINT_HEIGHT, first),
         (high, second),
         (high + DIFFICULTY_PERIOD, third),
     ];
-    let core = open(&longer).expect("longer checkpoint set");
+    let core = reopen(core, Network::Bitcoin, &longer).expect("longer checkpoint set");
     assert_eq!(core.tip_height().expect("read"), Some(high));
-    assert_eq!(core.state().expect("state"), before);
+    assert_eq!(core.state().expect("state"), tip);
     assert_eq!(
         core.header_at(high + DIFFICULTY_PERIOD).expect("read"),
         None
@@ -772,142 +205,122 @@ fn btc_02_store_identity() {
     drop(core);
 
     // Scenario: Different network
-    // A different network: refused, and the store is unchanged.
-    let err = match Core::new(
-        Config::open(&path, Network::Testnet)
-            .with_params(testnet_params())
-            .with_checkpoints(&checkpoints),
-    ) {
-        Ok(_) => panic!("a different network must be refused"),
-        Err(err) => err,
-    };
-    assert!(matches!(
-        err,
-        Error::NetworkMismatch {
+    // A different network is refused before the checkpoint comparison.
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
+    let (core, result) = reopen_in_place(core, Network::Testnet, &checkpoints);
+    match result {
+        Err(Error::NetworkMismatch {
             stored: Network::Bitcoin,
             opened: Network::Testnet,
-        }
-    ));
-    let core = open(&checkpoints).expect("reopen after the network refusal");
+        }) => {}
+        other => panic!("expected NetworkMismatch, got {other:?}"),
+    }
     assert_eq!(core.state().expect("state"), before);
     drop(core);
 
     // Scenario: Different checkpoint
-    // A different header at a checkpoint height: refused, and unchanged.
+    // A different header at a checkpoint height is refused; the store is
+    // unchanged.
     let other = mine(BlockHash::all_zeros(), CHECKPOINT_TIME + 3, 3);
     let wrong = [(CHECKPOINT_HEIGHT, other), (high, second)];
-    let err = match open(&wrong) {
-        Ok(_) => panic!("a different checkpoint must be refused"),
-        Err(err) => err,
-    };
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
+    let (core, result) = reopen_in_place(core, Network::Bitcoin, &wrong);
     assert!(matches!(
-        err,
-        Error::CheckpointMismatch { height, .. } if height == CHECKPOINT_HEIGHT
+        result,
+        Err(Error::CheckpointMismatch { height, .. }) if height == CHECKPOINT_HEIGHT
     ));
-    let core = open(&checkpoints).expect("reopen after the checkpoint refusal");
     assert_eq!(core.state().expect("state"), before);
     drop(core);
 
     // The comparison visits every configured checkpoint, not only the first.
     let other_high = mine(second.block_hash(), CHECKPOINT_TIME + 4, 4);
     let wrong_high = [(CHECKPOINT_HEIGHT, first), (high, other_high)];
-    let err = match open(&wrong_high) {
-        Ok(_) => panic!("a different highest checkpoint must be refused"),
-        Err(err) => err,
-    };
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
+    let (core, result) = reopen_in_place(core, Network::Bitcoin, &wrong_high);
     assert!(matches!(
-        err,
-        Error::CheckpointMismatch { height, .. } if height == high
+        result,
+        Err(Error::CheckpointMismatch { height, .. }) if height == high
     ));
-    let core = open(&checkpoints).expect("reopen after the highest checkpoint refusal");
     assert_eq!(core.state().expect("state"), before);
     drop(core);
 
-    // Sync the store past the next period boundary on a winning fork and verify
-    // that reopening with a longer checkpoint set checks the canonical header
-    // at `high + DIFFICULTY_PERIOD`.
-    let (root_step, synced_boundary, synced_state) = {
-        let core = open(&checkpoints).expect("open to sync");
-        let root_step = mine(second.block_hash(), second.time + 1, 10);
-        assert_eq!(expect_accepted(&core, &[root_step], None), 1);
-
-        let mut fork_run = Vec::with_capacity(DIFFICULTY_PERIOD as usize);
-        let mut prev = second;
-        for i in 1..=DIFFICULTY_PERIOD as u32 {
-            let next = mine(prev.block_hash(), second.time + i * 600, 100);
-            fork_run.push(next);
-            prev = next;
-        }
-        assert_eq!(
-            expect_accepted(&core, &fork_run, None),
-            DIFFICULTY_PERIOD as usize
-        );
-        let boundary = *fork_run.last().expect("period boundary");
-        let state = core.state().expect("state");
-        assert_ne!(state.best_fork, Some(0), "the winning fork must be best");
-        (root_step, boundary, state)
-    };
-
+    // Scenario: Matching higher checkpoint
+    // The synced boundary matches the fork's tip, so the open adopts it, raises
+    // the floor and prunes the transient trunk row.
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
+    let synced_state = core.state().expect("state");
     let matching_longer = [
         (CHECKPOINT_HEIGHT, first),
         (high, second),
-        (high + DIFFICULTY_PERIOD, synced_boundary),
+        (high + DIFFICULTY_PERIOD, boundary),
     ];
-    let core = open(&matching_longer).expect("reopen synced store with matching longer set");
+    let core =
+        reopen(core, Network::Bitcoin, &matching_longer).expect("reopen with a matching boundary");
     let adopted = core.state().expect("state");
-    // The new entry is adopted and the floor rises with it.
     assert_eq!(adopted.checkpoint_floor, Some(high + DIFFICULTY_PERIOD));
     assert_eq!(adopted.best_fork, synced_state.best_fork);
     assert_eq!(
         core.tip_height().expect("read"),
         Some(high + DIFFICULTY_PERIOD)
     );
-    // The initial chain's transient header below the new entry is pruned, so
-    // its tip falls back to the previous entry.
-    let root = adopted
+    let trunk = adopted
         .forks
         .iter()
         .find(|fork| fork.id == 0)
-        .expect("the initial chain");
-    assert_eq!(root.tip_height, high);
+        .expect("the base trunk");
+    assert_eq!(trunk.tip_height, high);
     let stored: std::collections::HashSet<_> = core
         .stored_headers()
         .expect("read")
         .map(|row| row.expect("row").hash)
         .collect();
     assert!(
-        !stored.contains(&root_step.block_hash()),
-        "the transient header is pruned"
+        !stored.contains(&trunk_step.block_hash()),
+        "the transient trunk row is pruned"
     );
-    drop(core);
 
-    let mismatching_longer = [
-        (CHECKPOINT_HEIGHT, first),
-        (high, second),
-        (high + DIFFICULTY_PERIOD, third),
-    ];
-    let err = match open(&mismatching_longer) {
-        Ok(_) => panic!("a conflicting checkpoint at a synced boundary must be refused"),
-        Err(err) => err,
-    };
-    assert!(matches!(
-        err,
-        Error::CheckpointMismatch { height, .. } if height == high + DIFFICULTY_PERIOD
-    ));
-    let core = open(&matching_longer).expect("reopen after the synced checkpoint refusal");
+    // Scenario: Shorter set
+    // Reopening with the original shorter set adopts nothing, keeps the high
+    // floor and leaves the tip alone.
+    let core = reopen(core, Network::Bitcoin, &checkpoints).expect("shorter checkpoint set");
     assert_eq!(core.state().expect("state"), adopted);
     drop(core);
 
-    let _ = std::fs::remove_file(&path);
+    // Scenario: Conflicting higher checkpoint
+    // A different header at the synced boundary is refused; the store is
+    // unchanged.
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
+    let (core, result) = reopen_in_place(
+        core,
+        Network::Bitcoin,
+        &[
+            (CHECKPOINT_HEIGHT, first),
+            (high, second),
+            (high + DIFFICULTY_PERIOD, third),
+        ],
+    );
+    assert!(matches!(
+        result,
+        Err(Error::CheckpointMismatch { height, .. }) if height == high + DIFFICULTY_PERIOD
+    ));
+    assert_eq!(core.state().expect("state"), synced_state);
 }
 
 /// BTC-03: the checkpoint floor decides which forks a submission may start.
+///
+/// Covers the first header above the floor, a fork below the floor, the first
+/// fork above the floor, extension, a deep reorg, a genesis floor and testnet's
+/// long-gap first header.
 #[test]
 fn btc_03_checkpoint_floor() {
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
     let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
     let second = mine(first.block_hash(), CHECKPOINT_TIME + 1, 0);
-    let core = mainnet_core(&[(CHECKPOINT_HEIGHT, first), (high, second)]);
+    let core = core_from_history(
+        chain_config(),
+        &History::new(vec![(CHECKPOINT_HEIGHT, first), (high, second)]),
+    )
+    .expect("seeded core");
 
     // Extend the highest entry so it stops being the tip: only then can a
     // submission fork from it.
@@ -946,7 +359,13 @@ fn btc_03_checkpoint_floor() {
 
     // Scenario: Floor at genesis
     let genesis = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 200);
-    let core = mainnet_core(&[(CHECKPOINT_HEIGHT, genesis)]);
+    let core =
+        core_from_history(chain_config(), &History::new(vec![(0, genesis)])).expect("seeded core");
+    assert_eq!(
+        core.state().expect("state").checkpoint_floor,
+        Some(0),
+        "the set holds genesis only"
+    );
     let child = mine(genesis.block_hash(), CHECKPOINT_TIME + 1, 201);
     assert_eq!(expect_accepted(&core, &[child], None), 1);
 
@@ -954,12 +373,12 @@ fn btc_03_checkpoint_floor() {
     // A normal parent at the floor; the long gap expects the limit bits.
     let normal = 0x200c_cccc;
     let parent = mine_with_bits(BlockHash::all_zeros(), CHECKPOINT_TIME, 300, normal);
-    let core = synthetic_mainnet_core(testnet_params(), &[(CHECKPOINT_HEIGHT, parent)]);
+    let core = synthetic_core(Network::Testnet, &[(CHECKPOINT_HEIGHT, parent)]);
     let slow = mine_with_bits(parent.block_hash(), parent.time + 1_201, 301, EASY_BITS);
     assert_eq!(expect_accepted(&core, &[slow], None), 1);
 }
 
-// ── 3. Batch contract (BTC-04 to BTC-06) ───────────────────────────────────
+// ── Batch contract (BTC-04 to BTC-06) ──────────────────────────────────
 
 /// The initial checkpoint every chain test starts from.
 fn initial_checkpoint() -> BitcoinHeader {
@@ -978,18 +397,63 @@ fn contiguous(parent: BitcoinHeader, count: usize, tag: u32) -> Vec<BitcoinHeade
     out
 }
 
+/// `count` contiguous headers above `parent`, not mined.
+///
+/// Seeded history rows are never submitted, so they do not need proof of work.
+/// Use this for the setup of a scenario; use [`contiguous`] for headers that
+/// the test actually submits.
+fn seeded_contiguous(parent: BitcoinHeader, count: usize, tag: u32) -> Vec<BitcoinHeader> {
+    let mut out = Vec::with_capacity(count);
+    let mut prev = parent;
+    for offset in 0..count {
+        let mut header =
+            super::support::header_with(prev.block_hash(), prev.time.saturating_add(1), EASY_BITS);
+        header.nonce = tag.wrapping_add(offset as u32);
+        out.push(header);
+        prev = header;
+    }
+    out
+}
+
 /// An initialized core with a stored trunk of `count` headers above the
 /// initial checkpoint.
 fn store_with_trunk(count: usize) -> (Core, BitcoinHeader, Vec<BitcoinHeader>) {
     let checkpoint = initial_checkpoint();
-    let core = mainnet_core(&[(CHECKPOINT_HEIGHT, checkpoint)]);
     let trunk = contiguous(checkpoint, count, 0);
-    assert_eq!(expect_accepted(&core, &trunk, None), count);
+    let core = core_from_history(
+        chain_config(),
+        &History::trunk(CHECKPOINT_HEIGHT, checkpoint, &trunk),
+    )
+    .expect("seeded core");
     (core, checkpoint, trunk)
+}
+
+/// Reopen a seeded store with a checkpoint set, keeping the handle even when
+/// the open is refused.
+fn reopen_in_place(
+    core: Core,
+    network: Network,
+    checkpoints: &[(u64, BitcoinHeader)],
+) -> (Core, Result<(), Error>) {
+    let config = Config::in_memory(network).with_checkpoints(checkpoints);
+    core.reopen_with(config)
+}
+
+/// Reopen a seeded store with a checkpoint set.
+fn reopen(
+    core: Core,
+    network: Network,
+    checkpoints: &[(u64, BitcoinHeader)],
+) -> Result<Core, Error> {
+    let (next, result) = reopen_in_place(core, network, checkpoints);
+    result.map(|()| next)
 }
 
 /// BTC-04: a refused submission changes nothing, and a failed fork leaves no
 /// fork.
+///
+/// Covers a fork followed by a broken link and a batch with bad proof of work;
+/// both compare the full store before and after.
 #[test]
 fn btc_04_atomicity() {
     let (core, _, trunk) = store_with_trunk(5);
@@ -1032,6 +496,9 @@ fn btc_04_atomicity() {
 }
 
 /// BTC-05: the store skips the stored prefix, and a no-op changes nothing.
+///
+/// Covers a repeated prefix plus one new header, an all-stored batch, an empty
+/// batch and a prefix on a losing fork.
 #[test]
 fn btc_05_idempotency() {
     let (core, _, trunk) = store_with_trunk(6);
@@ -1100,6 +567,9 @@ fn btc_05_idempotency() {
 }
 
 /// BTC-06: every new header names the header before it.
+///
+/// Covers a gap inside the new run, a bad prefix link and a stored header after
+/// a new header; each fails with `LinkBreak` at the exact height.
 #[test]
 fn btc_06_contiguity() {
     let (core, _, trunk) = store_with_trunk(8);
@@ -1151,17 +621,20 @@ fn btc_06_contiguity() {
     );
 }
 
-// ── 4. Tree (BTC-07, BTC-08) ───────────────────────────────────────────────
+// ── Tree (BTC-07, BTC-08) ──────────────────────────────────────────────
 
 /// BTC-07: the parent block, not the tip, chooses the fork.
+///
+/// Covers tip extension, a fork from a non-tip, siblings, a contiguous fork, a
+/// fork of a fork, a run below the best tip, and distinct first hashes.
 #[test]
 fn btc_07_forks() {
     let (core, _, trunk) = store_with_trunk(6);
-    let root_tip = *trunk.last().expect("trunk");
+    let trunk_tip = *trunk.last().expect("trunk");
 
     // Scenario: Extend the tip
     // Extend the tip: no fork is created.
-    let next = mine(root_tip.block_hash(), root_tip.time + 1, 60);
+    let next = mine(trunk_tip.block_hash(), trunk_tip.time + 1, 60);
     assert_eq!(expect_accepted(&core, &[next], None), 1);
     assert_eq!(core.state().expect("state").forks.len(), 1);
     assert_eq!(
@@ -1300,7 +773,7 @@ fn btc_07_forks() {
 
     // Scenario: Below the best tip
     // With fork A best, a run from a block below its forkpoint attaches to the
-    // root fork, and a run at the root fork's own tip extends it without
+    // base trunk, and a run at the base trunk's own tip extends it without
     // creating a fork.
     let extend = contiguous(f2, 10, 66);
     assert_eq!(expect_accepted(&core, &extend, None), 10);
@@ -1310,10 +783,10 @@ fn btc_07_forks() {
         Some(fork_a),
         "fork A must be best before the below-tip runs"
     );
-    let below_non_root = mine(trunk[2].block_hash(), trunk[2].time + 3, 67);
-    assert_eq!(expect_accepted(&core, &[below_non_root], None), 1);
+    let below_trunk = mine(trunk[2].block_hash(), trunk[2].time + 3, 67);
+    assert_eq!(expect_accepted(&core, &[below_trunk], None), 1);
     let (fork_e, height_e) = core
-        .locate(&below_non_root.block_hash())
+        .locate(&below_trunk.block_hash())
         .expect("read")
         .expect("the below-tip header is stored");
     assert_eq!(height_e, CHECKPOINT_HEIGHT + 4);
@@ -1326,8 +799,8 @@ fn btc_07_forks() {
     assert_eq!(e.parent, Some(0));
     assert_eq!(e.forkpoint, CHECKPOINT_HEIGHT + 4);
     let forks_before = state.forks.len();
-    let root_next = mine(next.block_hash(), next.time + 1, 68);
-    assert_eq!(expect_accepted(&core, &[root_next], None), 1);
+    let trunk_next = mine(next.block_hash(), next.time + 1, 68);
+    assert_eq!(expect_accepted(&core, &[trunk_next], None), 1);
     let state = core.state().expect("state");
     assert_eq!(
         state.forks.len(),
@@ -1343,6 +816,9 @@ fn btc_07_forks() {
 
 /// BTC-08: the store keeps every header and every fork, and the tip work is
 /// the parent work plus the run's work.
+///
+/// Covers a losing fork, no removal when the best fork changes, and cumulative
+/// work over a run.
 #[test]
 fn btc_08_stored_set() {
     let (core, _, trunk) = store_with_trunk(6);
@@ -1427,17 +903,17 @@ fn btc_08_stored_set() {
         .map(header_work)
         .fold(Work::from_be_bytes([0; 32]), |acc, work| acc + work);
     assert_eq!(tip_work - parent_work, run_work);
-    let root = core
+    let trunk = core
         .state()
         .expect("state")
         .forks
         .into_iter()
         .find(|fork| fork.id == 0)
-        .expect("the root fork is listed");
-    assert_eq!(root.tip_work, tip_work.to_be_bytes());
+        .expect("the base trunk is listed");
+    assert_eq!(trunk.tip_work, tip_work.to_be_bytes());
 }
 
-// ── 5. Best fork and outcome (BTC-09, BTC-10) ──────────────────────────────
+// ── Best fork and outcome (BTC-09, BTC-10) ─────────────────────────────
 
 /// Submit `headers` and return the outcome, or panic.
 fn submitted(core: &Core, headers: &[BitcoinHeader], now: Option<u64>) -> SubmitBitcoinOutcome {
@@ -1447,8 +923,11 @@ fn submitted(core: &Core, headers: &[BitcoinHeader], now: Option<u64>) -> Submit
     }
 }
 
-/// BTC-09: strict work decides, ties keep the incumbent, and the root fork can
+/// BTC-09: strict work decides, ties keep the incumbent, and the base trunk can
 /// win back.
+///
+/// Covers lighter, equal, heavier, equal against the non-trunk incumbent, the
+/// canonical chain, a later win, a trunk win-back and a shorter but heavier fork.
 #[test]
 fn btc_09_best_fork() {
     let (core, initial, trunk) = store_with_trunk(4);
@@ -1484,14 +963,14 @@ fn btc_09_best_fork() {
     assert_eq!(heavy_meta.tip_height, CHECKPOINT_HEIGHT + 6);
 
     // Scenario: Equal keeps
-    // Extend the root fork to exactly the heavy fork's cumulative work: the
-    // tie keeps the non-root incumbent.
+    // Extend the base trunk to exactly the heavy fork's cumulative work: the
+    // tie keeps the non-trunk incumbent.
     let tie = contiguous(trunk[3], 2, 105);
     assert_eq!(expect_accepted(&core, &tie, None), 2);
     assert_eq!(
         core.state().expect("state").best_fork,
         Some(heavy_id),
-        "equal work must keep the incumbent, not the root fork"
+        "equal work must keep the incumbent, not the base trunk"
     );
 
     // Scenario: Canonical
@@ -1542,7 +1021,7 @@ fn btc_09_best_fork() {
     // work 2, total branch work 6) and becomes best despite a lower tip height.
     const NORMAL_BITS: u32 = 0x200f_ffff;
     let tnet_genesis = mine_with_bits(BlockHash::all_zeros(), CHECKPOINT_TIME, 0, NORMAL_BITS);
-    let tnet_core = synthetic_mainnet_core(testnet_params(), &[(0, tnet_genesis)]);
+    let tnet_core = synthetic_core(Network::Testnet, &[(0, tnet_genesis)]);
 
     let min1 = mine_with_bits(
         tnet_genesis.block_hash(),
@@ -1583,40 +1062,33 @@ fn btc_09_best_fork() {
 /// BTC-09: the canonical chain resolves through two ancestor forks.
 ///
 /// The best fork's rows start at its own forkpoint. Below it, the chain comes
-/// from its parent fork, and below that from the root fork. This is the walk
-/// that `header_at` performs through `ForkMeta::parent`.
+/// from its parent fork, and below that from the base trunk. This is the walk
+/// that `header_at` performs through `ForkMeta::parent`. The history is seeded
+/// directly; only the canonical read is under test.
 #[test]
 fn btc_09_two_ancestor_forks() {
     let checkpoint = initial_checkpoint();
-    let core = mainnet_core(&[(CHECKPOINT_HEIGHT, checkpoint)]);
+    let trunk = seeded_contiguous(checkpoint, 5, 0);
+    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, checkpoint)]);
+    history.push_trunk(&trunk);
 
-    let root = contiguous(checkpoint, 5, 0);
-    assert_eq!(expect_accepted(&core, &root, None), 5);
-
-    // Fork A from root[1] (+2): headers at +3..+7, heavier than the root.
-    let a = contiguous(root[1], 5, 300);
-    assert_eq!(expect_accepted(&core, &a, None), 5);
-    let a_id = core
-        .locate(&a[0].block_hash())
-        .expect("read")
-        .expect("stored")
-        .0;
-    assert_eq!(core.state().expect("state").best_fork, Some(a_id));
+    // Fork A from trunk[1] (+2): headers at +3..+7, heavier than the trunk.
+    let a = seeded_contiguous(trunk[1], 5, 300);
+    let a_id = history.add_fork(0, CHECKPOINT_HEIGHT + 2, &a);
 
     // Fork B from A[1] (+4): headers at +5..+10, heavier than A.
-    let b = contiguous(a[1], 6, 400);
-    assert_eq!(expect_accepted(&core, &b, None), 6);
-    let b_id = core
-        .locate(&b[0].block_hash())
-        .expect("read")
-        .expect("stored")
-        .0;
+    let b = seeded_contiguous(a[1], 6, 400);
+    let b_id = history.add_fork(a_id, CHECKPOINT_HEIGHT + 4, &b);
+    history.set_best_heaviest();
+    assert_eq!(history.best_fork, b_id);
+
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
     assert_eq!(core.state().expect("state").best_fork, Some(b_id));
 
     // Scenario: Two ancestor forks
-    // The canonical chain walks B, then A, then the root.
+    // The canonical chain walks B, then A, then the base trunk.
     let expected: Vec<BitcoinHeader> = std::iter::once(checkpoint)
-        .chain(root[..2].iter().copied())
+        .chain(trunk[..2].iter().copied())
         .chain(a[..2].iter().copied())
         .chain(b.iter().copied())
         .collect();
@@ -1634,6 +1106,9 @@ fn btc_09_two_ancestor_forks() {
 }
 
 /// BTC-10: the four chain outcome fields.
+///
+/// Covers an extension, a best-fork switch, a no-op and a losing fork, checking
+/// accepted, prev_best_fork, best_fork and tip_height each time.
 #[test]
 fn btc_10_outcome() {
     let (core, _, trunk) = store_with_trunk(4);
@@ -1679,81 +1154,46 @@ fn btc_10_outcome() {
     assert_eq!(out.tip_height, CHECKPOINT_HEIGHT + 6);
 }
 
-/// The failure seeds for the chain machine.
-///
-/// `proptest` cannot derive the path here. It looks for `lib.rs` next to the
-/// test source, and `specs/` is outside `src/`. The default then writes into
-/// the test folder. This constant keeps the seeds in `proptest-regressions/`.
-const REGRESSION_FILE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/proptest-regressions/specs/bitcoin_header_chain.txt"
-);
-
-prop_state_machine! {
-    #![proptest_config(ProptestConfig {
-        cases: proptest_cases(64),
-        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSION_FILE))),
-        .. ProptestConfig::default()
-    })]
-
-    /// BTC-02–BTC-07, HDR-01–HDR-03, HDR-07: acceptance, storage and fork
-    /// choice on the delivery universe.
-    #[test]
-    fn bitcoin_header_chain_matches_the_spec(sequential 1..32 => HeaderMachine);
-}
+// ── Prune to the floor (BTC-11) ────────────────────────────────────────
 
 /// BTC-11: a higher entry prunes the forks and initial-chain rows below it.
+///
+/// Seeds a dense base-trunk run and a lighter fork, then opens with a matching higher
+/// entry. Asserts the floor, the surviving tip, the pruned fork and rows.
 #[test]
 fn btc_11_prune_to_the_floor() {
-    let path =
-        std::env::temp_dir().join(format!("rsk-core-btc-11-{}-prune.redb", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let open = |entries: &[(u64, BitcoinHeader)]| {
-        let mut params = mainnet_params();
-        params.no_pow_retargeting = true;
-        Core::new(
-            Config::open(&path, Network::Bitcoin)
-                .with_params(params)
-                .with_checkpoints(entries),
-        )
-        .expect("open")
-    };
-
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
     let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
-    let core = open(&[(CHECKPOINT_HEIGHT, first)]);
 
-    // Sync the initial chain past the next period start, plus three headers.
-    let mut run = Vec::new();
-    let mut prev = first;
-    for i in 1..=DIFFICULTY_PERIOD as u32 + 3 {
-        let next = mine(prev.block_hash(), CHECKPOINT_TIME + i, 0);
-        run.push(next);
-        prev = next;
-    }
+    // The synced base-trunk chain reaches the next boundary and three rows above it.
+    // The 2016 rows are seeded, not synced.
+    let run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize + 3, 0);
+    let entry = run[(DIFFICULTY_PERIOD - 1) as usize];
+    let tip = *run.last().expect("the trunk tip");
+
     // A lighter fork from the first entry. Its tip is below the new entry.
-    let mut fork = Vec::new();
-    let mut prev = first;
-    for i in 1..=3u32 {
-        let next = mine(prev.block_hash(), CHECKPOINT_TIME + 10_000 + i, 900);
-        fork.push(next);
-        prev = next;
-    }
-    assert_eq!(expect_accepted(&core, &run, None), run.len());
-    assert_eq!(expect_accepted(&core, &fork, None), fork.len());
-    // A synced boundary never extends the trusted set.
+    let fork = seeded_contiguous(first, 3, 900);
+
+    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, first)]);
+    history.push_trunk(&run);
+    history.add_fork(0, CHECKPOINT_HEIGHT, &fork);
+    history.set_best_heaviest();
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
     assert_eq!(
         core.state().expect("state").checkpoint_floor,
         Some(CHECKPOINT_HEIGHT)
     );
-    let entry = run[(DIFFICULTY_PERIOD - 1) as usize];
-    let tip = *run.last().expect("tip");
-    drop(core);
+    assert_eq!(core.state().expect("state").forks.len(), 2);
 
     // Scenario: Higher checkpoint
     // Scenario: Matching header pruned
     // Scenario: Tip stays
-    let core = open(&[(CHECKPOINT_HEIGHT, first), (high, entry)]);
+    let core = reopen(
+        core,
+        Network::Bitcoin,
+        &[(CHECKPOINT_HEIGHT, first), (high, entry)],
+    )
+    .expect("open with the higher checkpoint");
     let state = core.state().expect("state");
 
     assert_eq!(state.checkpoint_floor, Some(high));
@@ -1787,61 +1227,29 @@ fn btc_11_prune_to_the_floor() {
             .map(|h| h.block_hash()),
         Some(tip.block_hash())
     );
-    drop(core);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// The open prunes a legacy runtime-ladder entry even when the configuration
 /// does not add a higher one.
+///
+/// The stored history carries the boundary as a trusted row; a later open with
+/// only the lower configured set must still trust that stored floor.
 #[test]
 fn btc_11_legacy_ladder_is_pruned() {
-    let path = std::env::temp_dir().join(format!(
-        "rsk-core-btc-11-{}-legacy.redb",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
-    let open = |entries: &[(u64, BitcoinHeader)]| {
-        let mut params = mainnet_params();
-        params.no_pow_retargeting = true;
-        Core::new(
-            Config::open(&path, Network::Bitcoin)
-                .with_params(params)
-                .with_checkpoints(entries),
-        )
-        .expect("open")
-    };
-
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
     let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
-    let core = open(&[(CHECKPOINT_HEIGHT, first)]);
-    let mut run = Vec::new();
-    let mut prev = first;
-    for i in 1..=DIFFICULTY_PERIOD as u32 + 3 {
-        let next = mine(prev.block_hash(), CHECKPOINT_TIME + i, 0);
-        run.push(next);
-        prev = next;
-    }
-    let mut fork = Vec::new();
-    let mut prev = first;
-    for i in 1..=3u32 {
-        let next = mine(prev.block_hash(), CHECKPOINT_TIME + 10_000 + i, 900);
-        fork.push(next);
-        prev = next;
-    }
-    assert_eq!(expect_accepted(&core, &run, None), run.len());
-    assert_eq!(expect_accepted(&core, &fork, None), fork.len());
+    let run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize + 3, 0);
     let entry = run[(DIFFICULTY_PERIOD - 1) as usize];
 
-    // Simulate the old runtime ladder: insert the boundary as a trusted row
-    // without a higher configured entry.
-    {
-        let txn = core.store.write().expect("write");
-        txn.put_checkpoint_rows(&[(high, entry)]).expect("insert");
-        txn.commit().expect("commit");
-    }
-    drop(core);
+    // The stored history already carries the boundary as a trusted row, as the
+    // old runtime ladder left it. The configuration below names only the first
+    // entry; the open must trust the stored floor.
+    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, first), (high, entry)]);
+    history.push_trunk(&run[DIFFICULTY_PERIOD as usize..]);
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
 
-    let core = open(&[(CHECKPOINT_HEIGHT, first)]);
+    let core = reopen(core, Network::Bitcoin, &[(CHECKPOINT_HEIGHT, first)])
+        .expect("reopen with the lower configured set");
     let state = core.state().expect("state");
     assert_eq!(state.checkpoint_floor, Some(high), "the stored floor wins");
     assert_eq!(
@@ -1850,6 +1258,4 @@ fn btc_11_legacy_ladder_is_pruned() {
         "the fork below the stored floor is pruned"
     );
     assert_eq!(core.tip_height().expect("read"), Some(high + 3));
-    drop(core);
-    let _ = std::fs::remove_file(&path);
 }

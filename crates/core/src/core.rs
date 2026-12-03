@@ -22,6 +22,8 @@ use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::consensus::Params;
 use bitcoin::hashes::Hash as _;
 use bitcoin::merkle_tree::MerkleBlock;
+#[cfg(test)]
+use bitcoin::pow::Target;
 use bitcoin::transaction::Transaction;
 use rsk_consensus::config::ChainConfig;
 
@@ -42,19 +44,19 @@ pub enum StoreConfig {
 /// Everything a [`Core`] is built from.
 ///
 /// [`Config::open`] and [`Config::in_memory`] fill the fields from the
-/// network defaults. The public fields let a test change a consensus parameter
-/// or tune the confirmation depth.
+/// network defaults. The tests tune the confirmation depth and the
+/// proof-of-work limit through the builder methods.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Where the store lives.
     pub store: StoreConfig,
     /// Bitcoin consensus parameters used for header validation. The network
     /// they name also selects the readiness policy, so there is no second copy
-    /// of the network on the handle. Change them through
-    /// [`Config::with_params`] so the Rootstock configuration follows.
-    pub params: Params,
-    /// Rootstock consensus parameters the RSK tree validates against.
-    /// [`Config::with_params`] keeps this in step with `params.network`.
+    /// of the network on the handle. The constructors fill them from
+    /// [`Params::new`].
+    pub(crate) params: Params,
+    /// Rootstock consensus parameters the RSK tree validates against. Kept in
+    /// step with `params.network`.
     pub rsk_chain: Arc<ChainConfig>,
     /// The confirmation depth of the advance target, in blocks. The default is
     /// [`crate::COINBASE_MATURITY`], which is 100; zero names the tip.
@@ -172,10 +174,23 @@ impl Config {
         self
     }
 
+    /// Replace the PoW limit, keeping the network's other consensus rules.
+    ///
+    /// Test-only: the synthetic fixtures mine at an easy target, which is above
+    /// the real mainnet limit. Everything else stays the network default.
+    #[cfg(test)]
+    pub(crate) fn with_max_attainable_target(mut self, target: Target) -> Self {
+        self.params.max_attainable_target = target;
+        self
+    }
+
     /// Replace the Bitcoin consensus parameters.
     ///
-    /// The Rootstock configuration follows the network the parameters name.
-    pub fn with_params(mut self, params: Params) -> Self {
+    /// Test-only: the boundary-retarget scenario is the one place that needs
+    /// more than the PoW limit. The Rootstock configuration follows the network
+    /// the parameters name.
+    #[cfg(test)]
+    pub(crate) fn with_params(mut self, params: Params) -> Self {
         self.rsk_chain = rsk::chain_config(params.network);
         self.params = params;
         self
@@ -239,12 +254,6 @@ impl Core {
     /// Open an in-memory store (no disk I/O) for the given network.
     pub fn in_memory(network: Network) -> Result<Self, Error> {
         Self::new(Config::in_memory(network))
-    }
-
-    /// Open an in-memory store with explicit consensus parameters. The network
-    /// they name selects the bar's network and the Rootstock configuration.
-    pub fn in_memory_with_params(params: Params) -> Result<Self, Error> {
-        Self::new(Config::in_memory(params.network).with_params(params))
     }
 
     /// Drop every Bitcoin table and initialize again from the configuration
@@ -379,12 +388,13 @@ impl Core {
 
     /// The canonical chain, oldest first, streamed from one read snapshot.
     ///
-    /// The first row is the first trusted checkpoint of the root fork, which
-    /// may be above height 0. Between the first and highest trusted
-    /// checkpoints the iterator yields each period-boundary checkpoint; above
-    /// the highest trusted checkpoint it yields every contiguous height
-    /// through the tip. Yields an [`Error::Internal`] once if a canonical
-    /// height has no stored row.
+    /// The first row is the root fork's forkpoint. Production networks start
+    /// at genesis; an explicit test checkpoint set may start at a later period
+    /// boundary. Between the first and highest trusted checkpoints the
+    /// iterator yields each period-boundary checkpoint; above the highest
+    /// trusted checkpoint it yields every contiguous height through the tip.
+    /// Yields an [`Error::Internal`] once if a canonical height has no stored
+    /// row.
     pub fn canonical_headers(&self) -> Result<CanonicalHeaders, Error> {
         let txn = self.store.read()?;
         let Some(best) = txn.best_fork()? else {
@@ -393,9 +403,9 @@ impl Core {
         let Some((tip, _)) = txn.fork_tip(best)? else {
             return Ok(CanonicalHeaders::empty());
         };
-        // The root fork may start above height 0 (the embedded checkpoints or
-        // a test checkpoint). The canonical read starts at the first trusted
-        // checkpoint, not at the virtual block below it.
+        // Production root forks start at genesis; an explicit test checkpoint
+        // set may start at a later period boundary. The canonical read starts
+        // at the root forkpoint, not at the virtual block below it.
         let start = txn.fork_meta(0)?.map_or(0, |meta| meta.forkpoint);
         Ok(CanonicalHeaders {
             txn: Some(txn),
