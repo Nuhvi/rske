@@ -34,7 +34,7 @@ use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state
 use super::support::{
     BAR_SCALE, CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EASY_BITS, History, canonical_chain,
     chain_config, core_from_history, genesis_time, mainnet_spec_config, mine_with_bits, model_work,
-    proptest_cases, work,
+    proptest_cases, stored_work, work,
 };
 use crate::btc::finality::bar;
 use crate::{
@@ -1693,11 +1693,14 @@ fn chain_generator_reaches_every_transition_kind() {
     coverage.assert_complete();
 }
 
-/// The SUT plus the chainwork of the previous step, for the monotonicity
-/// invariant.
+/// The SUT plus the best-chain work at the start of the current action.
+///
+/// `StateMachineTest::apply` runs before `check_invariants`, so this must be
+/// captured before the store changes. Refreshing it after the action makes I11
+/// compare the chainwork to itself.
 pub(super) struct HeaderSut {
     pub(super) core: Core,
-    pub(super) last_work: U256,
+    pub(super) work_before_action: U256,
 }
 
 /// Run the store against the model for one generated history and each action in
@@ -1711,11 +1714,17 @@ impl StateMachineTest for BitcoinMachine {
 
     fn init_test(case: &Case) -> HeaderSut {
         let core = core_from_history(case.config.clone(), &case.history).expect("seeded core");
-        let last_work = work(&core);
-        HeaderSut { core, last_work }
+        let work_before_action = work(&core);
+        HeaderSut {
+            core,
+            work_before_action,
+        }
     }
 
     fn apply(mut sut: HeaderSut, case: &Case, transition: BitcoinAction) -> HeaderSut {
+        // Capture before the store changes: I11 compares the post-action work
+        // with this value. Do not refresh it in an epilogue.
+        sut.work_before_action = work(&sut.core);
         match transition {
             BitcoinAction::Submit(transition) => {
                 return apply_submission(sut, case, transition.header, transition.now);
@@ -1735,7 +1744,6 @@ impl StateMachineTest for BitcoinMachine {
                 }
             }
         }
-        sut.last_work = work(&sut.core);
         sut
     }
 
@@ -1765,7 +1773,7 @@ fn snapshot(core: &Core) -> Snapshot {
 /// Apply one generated header, check the exact outcome and require a no-op or
 /// refusal to leave both the state and the stored rows unchanged.
 fn apply_submission(
-    mut sut: HeaderSut,
+    sut: HeaderSut,
     case: &Case,
     header: BitcoinHeader,
     now: Option<u64>,
@@ -1781,7 +1789,6 @@ fn apply_submission(
     if !matches!(prediction, HeaderPrediction::Connected { .. }) {
         assert_eq!(after, before, "a no-op or refusal changed the stored rows");
     }
-    sut.last_work = work(&sut.core);
     sut
 }
 
@@ -1869,7 +1876,7 @@ pub(super) fn assert_outcome(
 /// I5  the canonical chain is exact (BTC-07)
 /// I6  chainwork and `height_of(tip)` expose the best fork's tip
 /// I7  no fork is strictly heavier than the best fork (BTC-09)
-/// I8  cumulative work strictly increases along every fork (BTC-08)
+/// I8  every stored row's cumulative work is exact (BTC-08)
 /// I9  the final block is exact and still on the best chain (FIN-00/FIN-02)
 /// I10 the caller-clock mark is exact (FIN-09)
 /// I11 chainwork never regresses from one step to the next (BTC-08)
@@ -1877,7 +1884,9 @@ pub(super) fn assert_outcome(
 ///
 /// The per-step outcome check (`assert_outcome`) is separate: it pins the exact
 /// `Outcome` fields or error variant, and for a no-op or refusal it compares
-/// full store snapshots before and after.
+/// full store snapshots before and after. I8 and I11 have negative controls
+/// below; add one for every new invariant. An invariant that cannot be made to
+/// fail is a tautology, not evidence.
 pub(super) fn check_chain_invariants(sut: &HeaderSut, model: &HeaderModel) {
     let state = sut.core.state().expect("state");
 
@@ -1953,10 +1962,15 @@ pub(super) fn check_chain_invariants(sut: &HeaderSut, model: &HeaderModel) {
         assert!(fork_work <= best_work, "the best fork is not the heaviest");
     }
 
-    // I8, BTC-08: cumulative work increases along every fork.
+    // I8, BTC-08: every stored row carries its own cumulative work.
     for fork in model.forks.iter().flatten() {
-        for window in fork.rows.windows(2) {
-            assert!(window[1].2 > window[0].2, "fork work is not increasing");
+        for (height, _, expected) in &fork.rows {
+            assert_eq!(
+                stored_work(&sut.core, fork.id, *height),
+                Some(*expected),
+                "row work diverged at fork {} height {height}",
+                fork.id
+            );
         }
     }
 
@@ -1984,7 +1998,11 @@ pub(super) fn check_chain_invariants(sut: &HeaderSut, model: &HeaderModel) {
     );
 
     // I11, BTC-08: chainwork never regresses from one step to the next.
-    assert!(work(&sut.core) >= sut.last_work, "chainwork regressed");
+    // `work_before_action` is captured before `apply` mutates the store.
+    assert!(
+        work(&sut.core) >= sut.work_before_action,
+        "chainwork regressed"
+    );
 
     // I12: this capability does not touch the Rootstock state.
     assert_eq!(
@@ -2188,4 +2206,107 @@ fn a_submission_after_a_trust_is_oracled() {
     case = <BitcoinMachine as ReferenceStateMachine>::apply(case, &action);
     let sut = <BitcoinMachine as StateMachineTest>::apply(sut, &case, action);
     <BitcoinMachine as StateMachineTest>::check_invariants(&sut, &case);
+}
+
+// ── I.8 Invariant negative controls ─────────────────────────────────────────
+//
+// An invariant that cannot be made to fail is not evidence. Each of these
+// tests corrupts one observation and expects the invariant's message.
+
+/// A deterministic chain case for the invariant negative controls.
+fn sample_chain_case() -> Case {
+    let config = ProptestConfig {
+        cases: 1,
+        max_shrink_iters: 0,
+        ..ProptestConfig::default()
+    };
+    let mut runner =
+        TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha));
+    let history = history_strategy()
+        .new_tree(&mut runner)
+        .expect("history")
+        .current();
+    Case::chain(history)
+}
+
+/// I8 must reject a row whose stored work differs from the model.
+#[test]
+#[should_panic(expected = "row work diverged")]
+fn i8_rejects_a_wrong_row_work() {
+    let mut case = sample_chain_case();
+    let fork = case
+        .model
+        .forks
+        .iter_mut()
+        .flatten()
+        .find(|fork| fork.rows.len() > 1)
+        .expect("a fork with an intermediate row");
+    fork.rows[0].2 = fork.rows[1].2;
+    let sut = <BitcoinMachine as StateMachineTest>::init_test(&case);
+    check_chain_invariants(&sut, &case.model);
+}
+
+/// I11 must reject work that falls below the pre-action observation.
+#[test]
+#[should_panic(expected = "chainwork regressed")]
+fn i11_rejects_a_work_regression() {
+    let case = sample_chain_case();
+    let mut sut = <BitcoinMachine as StateMachineTest>::init_test(&case);
+    sut.work_before_action = work(&sut.core) + U256::from(1u8);
+    check_chain_invariants(&sut, &case.model);
+}
+
+/// The pre-action work must be captured before each action, not in the
+/// epilogue. Two extensions distinguish a stale value from the right one.
+#[test]
+fn work_before_action_is_captured_before_the_action() {
+    let config = ProptestConfig {
+        cases: 1,
+        max_shrink_iters: 0,
+        ..ProptestConfig::default()
+    };
+    let mut runner =
+        TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha));
+    let history = history_strategy()
+        .new_tree(&mut runner)
+        .expect("history")
+        .current();
+    let mut case = Case::chain(history);
+    let mut sut = <BitcoinMachine as StateMachineTest>::init_test(&case);
+
+    let before = work(&sut.core);
+    let action = BitcoinAction::Submit(
+        extend_best_tip(&case.model)
+            .new_tree(&mut runner)
+            .expect("transition")
+            .current(),
+    );
+    case = <BitcoinMachine as ReferenceStateMachine>::apply(case, &action);
+    assert!(
+        matches!(case.last_submission, HeaderPrediction::Connected { .. }),
+        "the fixture extension must connect"
+    );
+    sut = <BitcoinMachine as StateMachineTest>::apply(sut, &case, action);
+    assert_eq!(
+        sut.work_before_action, before,
+        "the pre-action work was overwritten"
+    );
+    assert!(
+        work(&sut.core) > sut.work_before_action,
+        "the extension added no work"
+    );
+
+    let after_one = work(&sut.core);
+    let action = BitcoinAction::Submit(
+        extend_best_tip(&case.model)
+            .new_tree(&mut runner)
+            .expect("transition")
+            .current(),
+    );
+    case = <BitcoinMachine as ReferenceStateMachine>::apply(case, &action);
+    sut = <BitcoinMachine as StateMachineTest>::apply(sut, &case, action);
+    assert_eq!(
+        sut.work_before_action, after_one,
+        "the pre-action work went stale across steps"
+    );
 }

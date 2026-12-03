@@ -741,6 +741,13 @@ pub(super) fn work(core: &Core) -> U256 {
     )
 }
 
+/// The cumulative work stored at `(fork, height)`, read from the store.
+///
+/// `StoredHeader` carries no work, so a row-work invariant needs this reader.
+pub(super) fn stored_work(core: &Core, fork: u64, height: u64) -> Option<Work> {
+    core.store.read().ok()?.work_at(fork, height).ok()?
+}
+
 /// The number of proptest cases for a machine.
 ///
 /// The default is the machine's own count. A mutation run replays the whole

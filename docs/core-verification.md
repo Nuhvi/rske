@@ -97,6 +97,13 @@ The model rules:
 - Predict the full `CoreState`, the `StoredHeader` rows and the owned `Outcome`
   or `Error` fields. A hash set of headers is not enough.
 - Compare the store after every step, not only at the end.
+- Give every new invariant a negative control. A test must corrupt the SUT or
+  the expected side and assert the invariant fails with its message. An
+  invariant that cannot be made to fail is a tautology, not evidence. The I8
+  and I11 controls are the pattern.
+- State invariants compare the SUT to the model. Transition invariants compare
+  a value captured before the action with the value after it; capture it before
+  the store changes, never in the action's epilogue.
 - Seed the state; do not replay a path to it. A machine opens `Core` from a
   config and a `History` (trusted checkpoints, fork rows, cumulative work, the
   best fork, the final block and the caller-clock mark), then applies one
