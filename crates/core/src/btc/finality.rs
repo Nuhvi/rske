@@ -152,7 +152,9 @@ fn bar_f(anchor_time: u64, anchor_work: Work, genesis_time: u64, now: u64, scale
 /// Whether the received work meets the bar. The comparison is inclusive: a
 /// chain at the bar passes.
 pub(crate) fn work_meets(received: Work, expected: U256) -> bool {
-    U256::from_be_bytes(received.to_be_bytes()) >= expected
+    // Big-endian bytes compare in numeric order. Using `U256`'s `Ord` instead
+    // would reach ruint's x86_64 `_subborrow_u64` intrinsic under Kani (issue #4770).
+    received.to_be_bytes() >= expected.to_be_bytes()
 }
 
 /// Cumulative work the bottom price law says the network did over

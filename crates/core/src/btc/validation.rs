@@ -101,7 +101,12 @@ fn retarget_scaled(last: CompactTarget, timespan: u64, params: &Params) -> U512 
 /// `params.max_attainable_target` whatever the division produced.
 fn capped_target(scaled: U512, params: &Params) -> CompactTarget {
     let cap = U512::from_be_slice(&params.max_attainable_target.to_be_bytes());
-    let bytes = scaled.min(cap).to_be_bytes::<64>();
+    // Compare big-endian bytes rather than call `U512::min`: ruint's `Ord`
+    // subtracts on x86_64 through `_subborrow_u64`, an LLVM intrinsic Kani
+    // cannot model (issue #4770).
+    let scaled = scaled.to_be_bytes::<64>();
+    let cap = cap.to_be_bytes::<64>();
+    let bytes = if scaled > cap { cap } else { scaled };
     let mut low = [0u8; 32];
     low.copy_from_slice(&bytes[32..]);
     Target::from_be_bytes(low).to_compact_lossy()
