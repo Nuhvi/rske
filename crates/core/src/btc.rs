@@ -316,16 +316,30 @@ impl<M: ClockMode> Core<M> {
                     txn.put_checkpoint_rows(&adopted)?;
                 }
                 txn.prune_to_floor()?;
-                // Raise the mark to the highest adopted checkpoint above the
-                // stored mark. The comparison above proved that entry is on the
-                // canonical chain, so it is on the mark's chain too.
-                if let Some((mark_height, _)) = txn.finalized_mark()?
-                    && let Some((height, header)) = adopted
-                        .iter()
-                        .filter(|(height, _)| *height > mark_height)
-                        .max_by_key(|(height, _)| *height)
+                // Raise the mark to the highest checkpoint the store holds at
+                // or below the best tip. Use the stored floor, not only the
+                // configured entries: a store from the old runtime ladder can
+                // hold a checkpoint above the mark that the configuration no
+                // longer names, and `prune_to_floor` just used it. The prune
+                // keeps that entry on every surviving fork and makes one of
+                // them best, so the floor is on the best chain.
+                if let Some(best) = txn.best_fork()?
+                    && let Some((tip, _)) = txn.fork_tip(best)?
+                    && let Some(floor) = txn.checkpoint_floor()?
+                    && floor <= tip
                 {
-                    txn.set_finalized(*height, header.block_hash())?;
+                    let entry = txn.checkpoint_at(floor)?.ok_or_else(|| {
+                        Error::Internal(format!("no stored checkpoint at the floor {floor}"))
+                    })?;
+                    let on_best = txn.header_at(best, floor)?;
+                    if on_best.map(|header| header.block_hash()) != Some(entry.block_hash()) {
+                        return Err(Error::Internal(format!(
+                            "the checkpoint floor {floor} is not on the best chain"
+                        )));
+                    }
+                    if txn.finalized_height()?.is_none_or(|mark| floor > mark) {
+                        txn.set_finalized(floor, entry.block_hash())?;
+                    }
                 }
                 txn.set_clock_mode(mode)?;
                 txn.commit()?;

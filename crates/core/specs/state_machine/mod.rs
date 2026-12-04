@@ -19,7 +19,7 @@
 //!
 //! `model.rs` is the layer-1 reference model, `history.rs` builds the seeded store,
 //! `actions.rs` generates one submission, `machine.rs` wires the reference
-//! machine, `oracle.rs` runs the SUT and checks I1–I13, and `coverage.rs`
+//! machine, `oracle.rs` runs the SUT and checks I1–I14, and `coverage.rs`
 //! guards the generator distribution.
 //!
 //! Run the generated properties:
@@ -105,7 +105,7 @@ prop_state_machine! {
     /// short sequence instead of one transition. A live depth can advance and
     /// trim forks between steps, so extension, forking, best-fork switching,
     /// structural gates, trims and clock updates must compose without
-    /// violating I1–I13 at any intermediate step.
+    /// violating I1–I14 at any intermediate step.
     #[test]
     fn rske_machine_sequences(sequential SEQUENCE_MIN..=SEQUENCE_MAX => RskeMachine);
 }

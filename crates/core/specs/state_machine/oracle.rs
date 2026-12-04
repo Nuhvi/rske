@@ -1,5 +1,5 @@
 //! The system-under-test harness for the Bitcoin phase, exact outcome checks
-//! and invariants I1-I13.
+//! and invariants I1-I14.
 
 use alloy_primitives::U256;
 use bitcoin::block::{BlockHash, Header as BitcoinHeader};
@@ -33,7 +33,7 @@ pub(super) struct BitcoinSut {
 /// its transition sequence.
 ///
 /// `apply` checks the exact outcome and the no-op/refusal snapshot;
-/// `check_invariants` then checks I1–I13.
+/// `check_invariants` then checks I1–I14.
 impl StateMachineTest for RskeMachine {
     type SystemUnderTest = BitcoinSut;
     type Reference = RskeMachine;
@@ -209,10 +209,11 @@ pub(super) fn assert_outcome(
 /// I12 the Rootstock state is untouched (capability isolation)
 /// I13 `height_of` names a stored block as canonical exactly when it is on the
 ///     best chain (BTC-09); the RSK anchor rule reads this
+/// I14 the final block is at or above the checkpoint floor (FIN-01, RIB-01)
 ///
 /// The per-step outcome check (`assert_outcome`) is separate: it pins the exact
 /// `Outcome` fields or error variant, and for a no-op or refusal it compares
-/// full store snapshots before and after. I8, I11 and I13 have negative
+/// full store snapshots before and after. I8, I11, I13 and I14 have negative
 /// controls below; add one for every new invariant. An invariant that cannot be
 /// made to fail is a tautology, not evidence.
 pub(super) fn check_chain_invariants(sut: &BitcoinSut, model: &BitcoinChainModel) {
@@ -225,6 +226,10 @@ pub(super) fn check_chain_invariants(sut: &BitcoinSut, model: &BitcoinChainModel
         "the checkpoint floor moved"
     );
     assert_eq!(state.network, Some(model.network), "the network changed");
+
+    // I14, FIN-01/RIB-01: the final block is the greater of the stored mark
+    // and the highest trusted checkpoint at or below the tip.
+    check_finality_floor_invariant(&state);
 
     // I2, BTC-05/BTC-06: every surviving fork's id, parent, forkpoint, tip
     // height, tip hash and cumulative work must match the model.
@@ -362,6 +367,23 @@ fn check_height_of_invariant(sut: &BitcoinSut, model: &BitcoinChainModel) {
     }
 }
 
+/// I14: the final block is at or above the stored checkpoint floor.
+///
+/// Split out so the negative control can lower the SUT's mark without tripping
+/// an earlier invariant. FIN-01 makes the mark the greater of the stored block
+/// and the highest trusted checkpoint at or below the tip; a mark below the
+/// floor would also mean the open skipped a trusted entry.
+fn check_finality_floor_invariant(state: &CoreState) {
+    let mark = state.btc_final.expect("an initialized store has a mark");
+    let floor = state
+        .checkpoint_floor
+        .expect("an initialized store has a floor");
+    assert!(
+        mark.height >= floor,
+        "the final block is below the checkpoint floor"
+    );
+}
+
 /// A submission after a trusted advance still has a submission oracle.
 ///
 /// The trusted action replaces `Case::last`; the machine keeps the most recent
@@ -478,6 +500,30 @@ fn i13_rejects_a_stale_row_marked_canonical() {
     let mut corrupted = case.model.clone();
     corrupted.best_fork = 0;
     check_height_of_invariant(&sut, &corrupted);
+}
+
+/// I14 must reject a mark left below the stored checkpoint floor.
+///
+/// The valid history has two checkpoints; the SUT's mark is then moved down to
+/// the first one directly, as a legacy store or a broken open would leave it.
+#[test]
+#[should_panic(expected = "the final block is below the checkpoint floor")]
+fn i14_rejects_a_mark_below_the_checkpoint_floor() {
+    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let high = CHECKPOINT_HEIGHT + crate::DIFFICULTY_PERIOD;
+    let second = mine(first.block_hash(), CHECKPOINT_TIME + 1, 1);
+    let case = Case::chain(History::new(vec![
+        (CHECKPOINT_HEIGHT, first),
+        (high, second),
+    ]));
+    let sut = <RskeMachine as StateMachineTest>::init_test(&case);
+    {
+        let txn = sut.core.store.write().expect("write");
+        txn.set_finalized(CHECKPOINT_HEIGHT, first.block_hash())
+            .expect("lower the mark");
+        txn.commit().expect("commit");
+    }
+    check_finality_floor_invariant(&sut.core.state().expect("state"));
 }
 
 /// The pre-action work must be captured before each action, not in the

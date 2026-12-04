@@ -1302,3 +1302,64 @@ fn btc_11_legacy_ladder_is_pruned() {
     );
     assert_eq!(core.tip_height().expect("read"), Some(high + 3));
 }
+
+/// BTC-11/FIN-01: a stored runtime checkpoint above the finality mark raises
+/// the mark on open, even when the configuration no longer names it.
+///
+/// The old runtime ladder appended a root-chain period boundary to the
+/// checkpoint table and kept the depth-based mark below it. Reopening with the
+/// shorter configured set must trust the stored floor for the finality mark,
+/// not only for the prune.
+#[test]
+fn btc_11_a_stored_floor_above_the_mark_raises_the_mark() {
+    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
+    let run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize + 10, 0);
+    let entry = run[(DIFFICULTY_PERIOD - 1) as usize];
+    let tip = *run.last().expect("the trunk tip");
+
+    // The old mark is the depth target below the runtime boundary, on a row
+    // that the open is about to prune.
+    let old_mark_height = CHECKPOINT_HEIGHT + 50;
+    let old_mark = run[(old_mark_height - CHECKPOINT_HEIGHT - 1) as usize].block_hash();
+    let mut history = History::trunk(CHECKPOINT_HEIGHT, first, &run);
+    history.set_final(old_mark_height, old_mark);
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
+
+    // The old `put_headers` added the boundary to the checkpoint table when
+    // the root chain crossed it. Reproduce that table entry; the row is
+    // already stored by the seeded trunk.
+    {
+        let txn = core.store.write().expect("write");
+        txn.put_checkpoint_rows(&[(high, entry)])
+            .expect("runtime checkpoint");
+        txn.commit().expect("commit");
+    }
+
+    // The configuration names only the first entry; the stored floor wins.
+    // Reopen with the fixture config so the relaxed proof-of-work limit is
+    // kept and the extension below can be mined.
+    let config = chain_config().with_checkpoints(&[(CHECKPOINT_HEIGHT, first)]);
+    let (core, result) = core.reopen_with(config);
+    result.expect("reopen with the lower configured set");
+    let state = core.state().expect("state");
+    assert_eq!(state.checkpoint_floor, Some(high), "the stored floor wins");
+
+    let mark = core.btc_final_block().expect("read").expect("a mark");
+    assert_eq!(
+        mark.height, high,
+        "the stored checkpoint raises the finality mark"
+    );
+    assert_ne!(mark.time, 0, "the finality mark is a stored header");
+    assert_eq!(
+        core.header_at(high).expect("read").map(|h| h.block_hash()),
+        Some(mark.hash)
+    );
+
+    // A normal extension must be accepted again.
+    let next = mine(tip.block_hash(), tip.time + 1, 500);
+    assert_eq!(
+        expect_accepted(&core, &[next], Some(u64::from(next.time) + 1)),
+        1
+    );
+}

@@ -103,7 +103,7 @@ The model rules:
 - Give every new invariant a negative control. A test must corrupt the SUT or
   the expected side and assert the invariant fails with its message. An
   invariant that cannot be made to fail is a tautology, not evidence. The I8,
-  I11 and I13 controls are the pattern.
+  I11, I13 and I14 controls are the pattern.
 - State invariants compare the SUT to the model. Transition invariants compare
   a value captured before the action with the value after it; capture it before
   the store changes, never in the action's epilogue.
@@ -136,7 +136,7 @@ distributions, so a change to the machine's action weights cannot silently
 narrow the property while the guard stays green. Its negative control walks a
 best-tip-only machine and requires the guard to fail.
 
-`check_chain_invariants` checks I1-I13 on the seeded history and after every
+`check_chain_invariants` checks I1-I14 on the seeded history and after every
 transition: the floor and network, fork metadata, stored rows, the best fork,
 the canonical chain, chainwork, the final block, the caller-clock mark, an
 untouched Rootstock state and `height_of`'s canonicality answer for every stored
@@ -343,7 +343,10 @@ Open-time adopt and prune are separate scenarios: `btc_02_store_identity`,
 `btc_03_checkpoint_floor` and `btc_11_prune_to_the_floor`. Those histories seed
 the synced rows directly; only the reopen transition is under test.
 `btc_11_legacy_ladder_is_pruned` covers a store the old runtime ladder filled,
-and `btc_09_two_ancestor_forks` checks the canonical walk.
+and `btc_11_a_stored_floor_above_the_mark_raises_the_mark` covers the same
+store shape when the depth-based mark sits below the stored floor: the open
+must raise the mark to the stored floor, not only to a configured entry.
+`btc_09_two_ancestor_forks` checks the canonical walk.
 
 ### `bitcoin-finality` (FIN-00 to FIN-10; OpenSpec change, not yet archived)
 
