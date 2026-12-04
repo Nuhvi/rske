@@ -133,10 +133,11 @@ distributions, so a change to the machine's action weights cannot silently
 narrow the property while the guard stays green. Its negative control walks a
 best-tip-only machine and requires the guard to fail.
 
-`check_chain_invariants` checks I1-I12 on the seeded history and after every
+`check_chain_invariants` checks I1-I13 on the seeded history and after every
 transition: the floor and network, fork metadata, stored rows, the best fork,
-the canonical chain, chainwork, the final block, the caller-clock mark and an
-untouched Rootstock state.
+the canonical chain, chainwork, the final block, the caller-clock mark, an
+untouched Rootstock state and `height_of`'s canonicality answer for every stored
+row.
 
 The regression files are
 `crates/core/proptest-regressions/specs/rske_machine.txt` and

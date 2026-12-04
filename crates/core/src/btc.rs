@@ -1197,19 +1197,24 @@ fn is_canonical_at(txn: &ReadTxn, fork: u64, height: u64) -> Result<bool, Error>
     if fork == best {
         return Ok(true);
     }
-    // Walk the fork's ancestry: a block is canonical if it is at or below the
-    // best chain's forkpoint and on the best chain's ancestors.
+    // Walk from the best fork down to `fork`. A block on an ancestor fork is
+    // canonical only below the forkpoint of the child on that path: at and
+    // above the child's forkpoint the best chain follows the child, and the
+    // ancestor's rows there are a dead branch. Comparing against the ancestor's
+    // own forkpoint would accept those stale rows as canonical.
     let mut f = best;
+    let mut child_forkpoint = None;
     loop {
         let Some(meta) = txn.fork_meta(f)? else {
             return Ok(false);
         };
         if fork == f {
-            return Ok(height >= meta.forkpoint);
+            return Ok(child_forkpoint.is_none_or(|divergence| height < divergence));
         }
         let Some(parent) = meta.parent else {
             return Ok(false);
         };
+        child_forkpoint = Some(meta.forkpoint);
         f = parent;
     }
 }

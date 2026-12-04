@@ -1105,6 +1105,49 @@ fn btc_09_two_ancestor_forks() {
     );
 }
 
+/// BTC-08/BTC-09: a row on the old branch above the winning child's forkpoint
+/// is not canonical.
+///
+/// A heavier child fork makes the base trunk a dead branch. The trunk keeps its
+/// rows above the child's forkpoint until an advance trims them. `height_of`
+/// must not report those stale rows as canonical: the RSK checkpoint anchor
+/// rule uses it to decide whether a Bitcoin block is canonical.
+#[test]
+fn btc_09_height_of_rejects_a_stale_ancestor_row() {
+    let checkpoint = initial_checkpoint();
+    let trunk = seeded_contiguous(checkpoint, 10, 0);
+    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, checkpoint)]);
+    history.push_trunk(&trunk);
+
+    // Fork from trunk[4] (+5) with six rows. The trunk has five rows above that
+    // point, so the fork is strictly heavier and becomes best.
+    let fork = seeded_contiguous(trunk[4], 6, 20);
+    let fork_id = history.add_fork(0, CHECKPOINT_HEIGHT + 5, &fork);
+    history.set_best_heaviest();
+    assert_eq!(history.best_fork, fork_id);
+
+    let stale_height = CHECKPOINT_HEIGHT + 7;
+    let stale = history
+        .chain_block(0, stale_height)
+        .expect("the stale trunk row");
+    let canonical = history
+        .chain_block(fork_id, stale_height)
+        .expect("the canonical child row");
+    assert_ne!(stale, canonical, "the child must diverge from the trunk");
+
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
+    assert_eq!(
+        core.height_of(&canonical).expect("read"),
+        Some(stale_height),
+        "the winning child's row is canonical"
+    );
+    assert_eq!(
+        core.height_of(&stale).expect("read"),
+        None,
+        "a stale ancestor row above the child's forkpoint is not canonical"
+    );
+}
+
 /// BTC-10: the four chain outcome fields.
 ///
 /// Covers an extension, a best-fork switch, a no-op and a losing fork, checking

@@ -19,8 +19,11 @@ use proptest::test_runner::FileFailurePersistence;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 use rsk_consensus::types::header::Header as RskHeader;
 
-use super::support::{EASY_BITS, mainnet_zero_bar_core, mine};
-use crate::{Action, Core, EphemeralChainCheckpoint, Outcome, RskEntry};
+use super::support::{
+    CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EASY_BITS, History, core_from_history, mainnet_spec_config,
+    mainnet_zero_bar_core, mine,
+};
+use crate::{Action, Core, EphemeralChainCheckpoint, Error, Outcome, RskEntry};
 
 const BASE_TIME: u32 = 1_600_000_000;
 
@@ -532,6 +535,98 @@ impl StateMachineTest for RskMachine {
             "the heaviest root diverged"
         );
     }
+}
+
+/// R1 regression: a proposal anchored on a stale ancestor block is refused.
+///
+/// A heavier child fork makes the base trunk a dead branch. The trunk keeps its
+/// rows above the child's forkpoint until an advance trims them. One of those
+/// stale rows sits inside the finalized Bitcoin tail, but it is not canonical:
+/// the anchor rule must refuse a checkpoint built on it.
+#[test]
+fn r1_a_stale_ancestor_anchor_is_refused() {
+    let checkpoint = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let mut trunk = Vec::new();
+    let mut cur = checkpoint;
+    for i in 0..10u32 {
+        cur = mine(cur.block_hash(), cur.time + 1, 1 + i);
+        trunk.push(cur);
+    }
+    let mut history = History::trunk(CHECKPOINT_HEIGHT, checkpoint, &trunk);
+
+    // Fork from trunk[4] (+5) with six rows; the trunk has five rows above that
+    // point, so the fork is strictly heavier and becomes best.
+    let mut fork = Vec::new();
+    let mut cur = trunk[4];
+    for i in 0..6u32 {
+        cur = mine(cur.block_hash(), cur.time + 1, 20 + i);
+        fork.push(cur);
+    }
+    let fork_id = history.add_fork(0, CHECKPOINT_HEIGHT + 5, &fork);
+    history.set_best_heaviest();
+    assert_eq!(history.best_fork, fork_id);
+
+    // The final block is on the winning child, above the stale trunk rows.
+    let mark_height = CHECKPOINT_HEIGHT + 8;
+    let mark_hash = history
+        .chain_block(fork_id, mark_height)
+        .expect("the canonical mark");
+    history.set_final(mark_height, mark_hash);
+
+    let stale_height = CHECKPOINT_HEIGHT + 7;
+    let stale = history
+        .chain_block(0, stale_height)
+        .expect("the stale trunk block");
+    let core = core_from_history(mainnet_spec_config(), &history).expect("seeded core");
+    assert_eq!(
+        core.height_of(&stale).expect("read"),
+        None,
+        "the stale trunk block is not canonical"
+    );
+
+    let entry = rsk_entry(5_000_000, B256::ZERO, stale, 10, 0);
+    let err = core
+        .propose_checkpoint(&entry.to_entry())
+        .expect_err("a stale-anchor proposal must be refused");
+    assert!(
+        matches!(err, Error::Rootstock(_)),
+        "expected a Rootstock refusal, got {err:?}"
+    );
+    assert!(
+        core.state().expect("state").rootstock.roots.is_empty(),
+        "a refused proposal added a root"
+    );
+}
+
+/// R4 known gap: the root header's work is not validated.
+///
+/// `propose_checkpoint` checks the merge-mining anchor but stores the root's
+/// `difficulty` as its work. The checkpoint attempt then trusts that number.
+/// A root with an arbitrary difficulty and a canonical anchor therefore
+/// establishes a checkpoint without any proof of work. This test pins the
+/// current behaviour so the gap is visible; it is ignored until the root header
+/// is validated (or its work is excluded until it is).
+#[test]
+#[ignore = "known gap: propose_checkpoint trusts the root header's difficulty"]
+fn r4_a_root_with_unvalidated_work_establishes_a_checkpoint() {
+    let core = btc_with_tail();
+    let anchor = core
+        .header_at(2500)
+        .expect("read")
+        .expect("a canonical tail block")
+        .block_hash();
+    let mut entry = rsk_entry(5_000_000, B256::ZERO, anchor, 10, 0);
+    entry.header.difficulty = U256::MAX / U256::from(4u64);
+
+    let root = core
+        .propose_checkpoint(&entry.to_entry())
+        .expect("the canonical anchor is accepted");
+    let out = core.submit_rsk_headers(&[]).expect("checkpoint attempt");
+    assert_eq!(
+        out.checkpoint.map(|checkpoint| checkpoint.hash),
+        Some(root),
+        "a root with unvalidated work becomes a trusted checkpoint"
+    );
 }
 
 /// The failure seeds for the Rootstock checkpoint machine.

@@ -1,14 +1,18 @@
 //! The system-under-test harness for the Bitcoin phase, exact outcome checks
-//! and invariants I1-I12.
+//! and invariants I1-I13.
 
 use alloy_primitives::U256;
-use bitcoin::block::Header as BitcoinHeader;
+use bitcoin::block::{BlockHash, Header as BitcoinHeader};
+use bitcoin::hashes::Hash as _;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest};
 
-use super::super::support::{BAR_SCALE, canonical_chain, core_from_history, stored_work, work};
+use super::super::support::{
+    BAR_SCALE, CHECKPOINT_HEIGHT, CHECKPOINT_TIME, History, canonical_chain, core_from_history,
+    mine, stored_work, work,
+};
 use super::actions::{RskeAction, extend_best_tip, transition_strategy};
 use super::history::history_strategy;
 use super::machine::RskeMachine;
@@ -203,6 +207,8 @@ pub(super) fn assert_outcome(
 /// I10 the caller-clock mark is exact (FIN-09)
 /// I11 chainwork never regresses from one step to the next (BTC-08)
 /// I12 the Rootstock state is untouched (capability isolation)
+/// I13 `height_of` names a stored block as canonical exactly when it is on the
+///     best chain (BTC-09); the RSK anchor rule reads this
 ///
 /// The per-step outcome check (`assert_outcome`) is separate: it pins the exact
 /// `Outcome` fields or error variant, and for a no-op or refusal it compares
@@ -332,6 +338,28 @@ pub(super) fn check_chain_invariants(sut: &BitcoinSut, model: &BitcoinChainModel
         RskState::default(),
         "RSK state was touched"
     );
+
+    // I13, BTC-09: `height_of` is the canonicality read the RSK anchor rule
+    // uses. A stale row on an ancestor fork is stored but not canonical.
+    check_height_of_invariant(sut, model);
+}
+
+/// I13: every stored row's `height_of` result agrees with the model's best
+/// chain. Split out so the negative control can corrupt the expected side
+/// without tripping an earlier invariant.
+fn check_height_of_invariant(sut: &BitcoinSut, model: &BitcoinChainModel) {
+    for fork in model.forks.iter().flatten() {
+        for (height, header, _) in &fork.rows {
+            let hash = header.block_hash();
+            let canonical = model.contains(model.best_fork, *height, hash);
+            assert_eq!(
+                sut.core.height_of(&hash).expect("read"),
+                canonical.then_some(*height),
+                "height_of diverged at fork {} height {height}",
+                fork.id,
+            );
+        }
+    }
 }
 
 /// A submission after a trusted advance still has a submission oracle.
@@ -418,6 +446,38 @@ fn i11_rejects_a_work_regression() {
     let mut sut = <RskeMachine as StateMachineTest>::init_test(&case);
     sut.work_before_action = work(&sut.core) + U256::from(1u8);
     check_chain_invariants(&sut, &case.model);
+}
+
+/// I13 must reject a row the model marks canonical when the store does not.
+///
+/// The winning child is the store's best fork; the corrupted model calls the
+/// base trunk best instead, so it expects a trunk row above the child's
+/// forkpoint to be canonical. `height_of` correctly says it is not.
+#[test]
+#[should_panic(expected = "height_of diverged")]
+fn i13_rejects_a_stale_row_marked_canonical() {
+    let checkpoint = mine(BlockHash::from_byte_array([0u8; 32]), CHECKPOINT_TIME, 0);
+    let mut trunk = Vec::new();
+    let mut cur = checkpoint;
+    for i in 0..10u32 {
+        cur = mine(cur.block_hash(), cur.time + 1, 1 + i);
+        trunk.push(cur);
+    }
+    let mut history = History::trunk(CHECKPOINT_HEIGHT, checkpoint, &trunk);
+    let mut fork = Vec::new();
+    let mut cur = trunk[4];
+    for i in 0..6u32 {
+        cur = mine(cur.block_hash(), cur.time + 1, 20 + i);
+        fork.push(cur);
+    }
+    history.add_fork(0, CHECKPOINT_HEIGHT + 5, &fork);
+    history.set_best_heaviest();
+
+    let case = Case::chain(history);
+    let sut = <RskeMachine as StateMachineTest>::init_test(&case);
+    let mut corrupted = case.model.clone();
+    corrupted.best_fork = 0;
+    check_height_of_invariant(&sut, &corrupted);
 }
 
 /// The pre-action work must be captured before each action, not in the
