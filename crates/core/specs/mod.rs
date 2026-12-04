@@ -6,9 +6,11 @@
 //! `bitcoin_finality.rs` holds the Bitcoin finality scenarios; and
 //! `rootstock_checkpoints.rs` holds the RSK checkpoint scenarios.
 //!
-//! `state_machine.rs` holds the shared reference model and the generated
-//! Bitcoin machine. `support.rs` holds the synthetic-chain fixtures and
-//! the submit helpers.
+//! `state_machine/` holds the layer-1 reference model (`model.rs`), the seeded
+//! histories (`history.rs`), the transition generators (`actions.rs`), the
+//! machine wiring (`machine.rs`), the SUT and invariants (`oracle.rs`) and the
+//! generator-coverage guard (`coverage.rs`). `support.rs` holds the
+//! synthetic-chain fixtures and the submit helpers.
 //!
 //! Requirement IDs in the Rust comments point at the OpenSpec capability or at
 //! the machine clauses in the repository-root `specs/` documents.

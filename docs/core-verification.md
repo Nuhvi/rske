@@ -85,7 +85,7 @@ Rules:
 ## Layer 2: state machine tests
 
 `crates/core/specs/` holds one file per capability for its deterministic
-scenarios. `state_machine.rs` owns the shared reference model, the generated
+scenarios. `state_machine/` owns the layer-1 reference model, the generated
 transitions and the invariants; `support.rs` holds the shared fixtures.
 
 The model rules:
@@ -112,8 +112,8 @@ The model rules:
 - Shrink on failure. `proptest-state-machine` re-runs a minimal sequence from a
   fresh system under test.
 
-The Bitcoin machine opens with mainnet parameters and only the proof-of-work
-limit relaxed to `EASY_BITS`. Its history varies the checkpoint floor, the base
+The Rske machine opens in the Bitcoin phase with mainnet parameters and only
+the proof-of-work limit relaxed to `EASY_BITS`. Its history varies the checkpoint floor, the base
 trunk, zero to four forks, the best fork, the final block and the caller clock.
 Half the cases pin the confirmation depth at `u64::MAX`, so the final block
 cannot move and the chain tree is the subject; half draw a live depth and a
@@ -139,8 +139,8 @@ the canonical chain, chainwork, the final block, the caller-clock mark and an
 untouched Rootstock state.
 
 The regression files are
-`crates/core/proptest-regressions/specs/bitcoin_machine.txt` and
-`bitcoin_machine_sequences.txt`. The machine config sets these paths with
+`crates/core/proptest-regressions/specs/rske_machine.txt` and
+`rske_machine_sequences.txt`. The machine config sets these paths with
 `FileFailurePersistence::Direct`, because the default path does not resolve for
 sources outside `src/`. Keep the files in version control.
 
@@ -326,8 +326,8 @@ retarget clamps at their exact bounds, and the network parameter table.
 
 `crates/core/specs/bitcoin_header_chain.rs` holds the deterministic scenarios,
 from `btc_00_trusted_checkpoints` to `btc_11_prune_to_the_floor`. The shared
-machine lives in `state_machine.rs` as `bitcoin_machine_matches_the_spec` (one
-action, 128 cases) and `bitcoin_machine_sequences` (two to six actions, 32
+machine lives in `state_machine/` as `rske_machine_matches_the_spec` (one
+action, 128 cases) and `rske_machine_sequences` (two to six actions, 32
 cases); it covers the BTC and FIN properties together.
 
 Open-time adopt and prune are separate scenarios: `btc_02_store_identity`,
@@ -384,9 +384,9 @@ files themselves never touch `Store`. The same file holds the test-only
 `impl Core` methods `reopen_with` and `reconfigure`; an inherent impl may live
 in any module of the defining crate. It also holds `mainnet_spec_config`,
 `chain_config`, `mine`, `mine_with_bits`, `mine_bad` and the submit helpers.
-`state_machine.rs` holds the generated histories, the reference model and the
-one machine driver; `crates/core/specs/mod.rs` is wired into the crate at
-`crates/core/src/lib.rs` as a test-only module.
+`state_machine/` holds the generated histories, the reference model, the
+machine driver, the oracle and the coverage guard; `crates/core/specs/mod.rs`
+is wired into the crate at `crates/core/src/lib.rs` as a test-only module.
 
 ## Known gaps
 
