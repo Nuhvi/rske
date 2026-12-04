@@ -25,7 +25,7 @@
 //! across a move.
 //!
 //! The generated history model and the Bitcoin state machine live in
-//! `state_machine.rs`; this file owns the deterministic FIN scenarios.
+//! `state_machine/`; this file owns the deterministic FIN scenarios.
 //!
 //! Run just this capability's spec:
 //!
@@ -55,7 +55,7 @@ use crate::{
 // Each test seeds only the chain it needs and asserts the concrete contract.
 // The `Scenarios:` lines in the docstrings name the spec scenarios each test
 // proves; multi-scenario tests carry `// Scenario:` markers. The shared
-// generated model and the Bitcoin machine live in `state_machine.rs`.
+// generated model and the Bitcoin machine live in `state_machine/`.
 // ══════════════════════════════════════════════════════════════════════════════
 
 // ── fixtures ────────────────────────────────────────────────────────────────
@@ -1470,10 +1470,11 @@ fn fin_10_a_long_chain_advances_to_the_depth_target() {
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 100);
 }
 
-/// FIN-10: a clockless core never advances the block.
+/// FIN-10: a clockless submission does not advance the block.
 ///
 /// Scenario: No clock. The clockless type has no clock to give, so a batch
-/// above the depth target leaves the block alone.
+/// above the depth target leaves the block alone. The explicit trusted call can
+/// still advance it.
 #[test]
 fn fin_10_no_clock_does_not_advance() {
     let core = Core::<Clockless>::new_clockless(

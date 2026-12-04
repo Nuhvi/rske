@@ -4,8 +4,8 @@
 //! `BitcoinChainModel` is the layer-1 structural reference model: rows, forks,
 //! cumulative work, the best fork, the final block and the caller-clock mark.
 //! It is deliberately not a consensus reimplementation; per-header validation
-//! lives in `bitcoin_header_validation.rs`. The top-level `Case` state will
-//! compose it with the Rootstock model when layer 2 lands.
+//! lives in `bitcoin_header_validation.rs`. The top-level `Case` state composes
+//! the model with the generated history and the finality regime.
 //!
 //! One driver uses the model: `RskeMachine` seeds a history with either an
 //! inert or a live confirmation depth, then submits a header or applies the
@@ -19,7 +19,7 @@
 //!
 //! `model.rs` is the layer-1 reference model, `history.rs` builds the seeded store,
 //! `actions.rs` generates one submission, `machine.rs` wires the reference
-//! machine, `oracle.rs` runs the SUT and checks I1–I12, and `coverage.rs`
+//! machine, `oracle.rs` runs the SUT and checks I1–I13, and `coverage.rs`
 //! guards the generator distribution.
 //!
 //! Run the generated properties:
@@ -35,7 +35,7 @@ mod machine;
 mod model;
 mod oracle;
 
-/// The bounded interaction property: two to six actions.
+/// The bounded interaction property: two to sixteen actions.
 pub(super) const SEQUENCE_MIN: usize = 2;
 pub(super) const SEQUENCE_MAX: usize = 16;
 
@@ -98,14 +98,14 @@ prop_state_machine! {
         .. ProptestConfig::default()
     })]
 
-    /// BTC-02–BTC-10 and FIN-00–FIN-10: two to six actions from a seeded
+    /// BTC-02–BTC-10 and FIN-00–FIN-10: two to sixteen actions from a seeded
     /// history.
     ///
     /// This is the composition property: the same model and invariants, but a
     /// short sequence instead of one transition. A live depth can advance and
     /// trim forks between steps, so extension, forking, best-fork switching,
     /// structural gates, trims and clock updates must compose without
-    /// violating I1–I12 at any intermediate step.
+    /// violating I1–I13 at any intermediate step.
     #[test]
     fn rske_machine_sequences(sequential SEQUENCE_MIN..=SEQUENCE_MAX => RskeMachine);
 }

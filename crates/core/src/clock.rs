@@ -1,9 +1,9 @@
 //! The clock mode of a [`Core`](crate::Core).
 //!
 //! A core is either **clocked** or **clockless** for the whole life of its
-//! store. The distinction is in the type system: a [`Core<Clocked>`] takes a
-//! caller clock on every Bitcoin header submission, while a
-//! [`Core<Clockless>`] has no clock to give. A clockless store can therefore
+//! store. The distinction is in the type system: a `Core<Clocked>` takes a
+//! caller clock on every Bitcoin header submission, while a `Core<Clockless>`
+//! has no clock to give. A clockless store can therefore
 //! never be advanced by a clocked core, and a clocked core can never be handed
 //! a chain that skipped the future-time check.
 //!
@@ -14,9 +14,11 @@
 /// The persisted clock mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClockModeKind {
-    /// The caller supplies a clock; HDR-08 and the finality advance run.
+    /// The caller supplies a clock; HDR-08 and the automatic finality advance
+    /// run on a header submission.
     Clocked,
-    /// No clock; HDR-08 and the finality advance are skipped.
+    /// No clock; a header submission skips HDR-08 and the automatic finality
+    /// advance. The explicit trusted call can still advance the mark.
     Clockless,
 }
 
@@ -53,8 +55,8 @@ pub trait ClockMode: sealed::Sealed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Clocked;
 
-/// A core with no clock: header submissions never run HDR-08 or the finality
-/// advance.
+/// A core with no clock: header submissions never run HDR-08 or the automatic
+/// finality advance. The explicit trusted call can still advance the mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Clockless;
 

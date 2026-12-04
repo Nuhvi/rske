@@ -38,9 +38,9 @@ const BTC_META: TableDefinition<&str, Meta> = TableDefinition::new("btc_meta");
 
 /// The finality **mark**: the newest header settled as un-reorgable. Any height,
 /// advanced only forward; it is also the **anchor** the next bar is measured
-/// from, and the period starts at or below it are the **checkpoints**. The
-/// store keeps the height and the hash together. See [`crate::btc::readiness`]
-/// for the rule.
+/// from, and the finalized period starts at or below it are the Bitcoin
+/// checkpoints a Rootstock tail starts from. The store keeps the height and the
+/// hash together. See [`crate::btc`] and [`crate::btc::finality`] for the rule.
 const META_FINALIZED: &str = "finalized_height";
 /// The block hash of the finality mark, written with [`META_FINALIZED`].
 const META_FINALIZED_HASH: &str = "finalized_hash";
@@ -65,7 +65,7 @@ pub(super) fn open_tables(txn: &WriteTransaction) -> Result<(), Error> {
     Ok(())
 }
 
-/// The stored-header reads the readiness helpers need. Implemented for both
+/// The stored-header reads the finality helpers need. Implemented for both
 /// transaction types so the helpers run inside the writer.
 pub(crate) trait BtcReads {
     fn header_at(&self, fork_id: u64, height: u64) -> Result<Option<BitcoinHeader>, Error>;
@@ -452,7 +452,7 @@ macro_rules! btc_read_methods {
         }
 
         /// The finality mark height, if the store is initialized. Monotonic:
-        /// only the readiness calls advance it, and only forward.
+        /// only the finality advance calls move it, and only forward.
         pub(crate) fn finalized_height(&self) -> Result<Option<u64>, Error> {
             Ok(self.finalized_mark()?.map(|(height, _)| height))
         }

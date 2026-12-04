@@ -2,7 +2,7 @@
 //!
 //! This file holds the deterministic `btc_*` scenarios. The generated
 //! state-machine model and the Bitcoin property live in
-//! `state_machine.rs`, so the structural invariants have one home.
+//! `state_machine/`, so the structural invariants have one home.
 //!
 //! Each test seeds only the state the scenario needs, applies the named
 //! transition(s), and asserts the exact rows, forks, work, canonical chain or
@@ -36,7 +36,7 @@ use crate::{Config, Core, DIFFICULTY_PERIOD, Error, Outcome, SubmitBitcoinOutcom
 //
 // Each test seeds only the history it needs and asserts the concrete contract.
 // The `// Scenario:` comments name the spec scenario each block proves. The
-// generated model and its invariants live in `state_machine.rs`.
+// generated model and its invariants live in `state_machine/`.
 // ══════════════════════════════════════════════════════════════════════════════
 
 // ── Checkpoints and store identity (BTC-00 to BTC-03) ──────────────────

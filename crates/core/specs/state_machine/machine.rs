@@ -1,5 +1,6 @@
-//! The top-level Rske reference machine. It currently implements the Bitcoin
-//! phase; Rootstock transitions will be added here, not in a second machine.
+//! The top-level Rske reference machine for the Bitcoin phase.
+//!
+//! A future Rootstock transition belongs here, not in a second machine.
 
 use proptest::prelude::*;
 use proptest_state_machine::ReferenceStateMachine;

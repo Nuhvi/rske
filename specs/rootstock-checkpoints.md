@@ -65,9 +65,9 @@ least one root's GHOST subtree work satisfies
 clearing root with the greatest subtree work. Its number, work, `tail_start` and
 `btc_tail_work` match the store.
 
-**R6 — GHOST work.** A root's subtree work is the sum of the cumulative
-difficulty of the root and every stored descendant. A parent's subtree work is
-strictly greater than each child's.
+**R6 — GHOST work.** A root's subtree work is the sum of each block's own work
+(`difficulty + included uncle difficulty`) over the root and every stored
+descendant. A parent's subtree work is strictly greater than each child's.
 
 **R7 — sync tip.** The recorded sync-tip hash is exactly the last one written.
 It resolves to `(hash, number)` iff that header is stored.

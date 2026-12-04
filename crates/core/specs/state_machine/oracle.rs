@@ -33,7 +33,7 @@ pub(super) struct BitcoinSut {
 /// its transition sequence.
 ///
 /// `apply` checks the exact outcome and the no-op/refusal snapshot;
-/// `check_invariants` then checks I1–I12.
+/// `check_invariants` then checks I1–I13.
 impl StateMachineTest for RskeMachine {
     type SystemUnderTest = BitcoinSut;
     type Reference = RskeMachine;
@@ -193,7 +193,7 @@ pub(super) fn assert_outcome(
 
 // ── I.6 Invariants ──────────────────────────────────────────────────────────
 
-/// The twelve invariants checked after every generated step.
+/// The thirteen invariants checked after every generated step.
 ///
 /// I1  the checkpoint floor and network never move (BTC-00, BTC-11)
 /// I2  fork metadata (id, parent, forkpoint, tip height, hash, work) is exact
@@ -212,9 +212,9 @@ pub(super) fn assert_outcome(
 ///
 /// The per-step outcome check (`assert_outcome`) is separate: it pins the exact
 /// `Outcome` fields or error variant, and for a no-op or refusal it compares
-/// full store snapshots before and after. I8 and I11 have negative controls
-/// below; add one for every new invariant. An invariant that cannot be made to
-/// fail is a tautology, not evidence.
+/// full store snapshots before and after. I8, I11 and I13 have negative
+/// controls below; add one for every new invariant. An invariant that cannot be
+/// made to fail is a tautology, not evidence.
 pub(super) fn check_chain_invariants(sut: &BitcoinSut, model: &BitcoinChainModel) {
     let state = sut.core.state().expect("state");
 

@@ -16,8 +16,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 // The error enum deliberately mirrors redb's error types (`thiserror`), which
 // makes `Result<_, Error>` larger than clippy's default threshold. That shape
-// is intentional (see docs/core-verification.md); every fallible method returns
-// it.
+// is intentional; every fallible method returns it.
 #![allow(clippy::result_large_err)]
 
 pub mod btc;
@@ -38,9 +37,10 @@ pub use btc::{
     bip34_height, header_work,
 };
 pub use clock::{ClockMode, ClockModeKind, Clocked, Clockless};
+pub(crate) use core::{Action, Outcome};
 pub use core::{
-    Action, CanonicalHeaders, Config, Core, CoreState, ForkState, Outcome, RskState, StoreConfig,
-    StoredHeader, StoredHeaders,
+    CanonicalHeaders, Config, Core, CoreState, ForkState, RskState, StoreConfig, StoredHeader,
+    StoredHeaders,
 };
 pub use error::Error;
 pub use rsk::{

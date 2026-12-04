@@ -1,9 +1,11 @@
 # Verification guide
 
 This is the verification playbook for the workspace: what to test, how to test
-it, and how to read the result. The OpenSpec capability specifications are the
-source; their executable form lives in `crates/core/specs/`. The
-repository-root `specs/` holds legacy documents. Do not edit them.
+it, and how to read the result. The OpenSpec capability specifications under
+`openspec/specs/` are the source for the HDR and BTC capabilities;
+`bitcoin-finality` is currently an OpenSpec change, not yet archived. The
+Rootstock trust policy's human source is `specs/rootstock-checkpoints.md`. The
+executable form of each lives in `crates/core/specs/`.
 
 ## The gate
 
@@ -21,13 +23,13 @@ The individual steps:
 | `cargo test -p rsk-core --lib specs::` | every capability scenario and every state machine |
 | `cargo test -p rsk-core` | the `rsk-core` unit tests too |
 | `cargo test -p rsk` | the node driver |
-| `cargo check --workspace` | the whole workspace |
+| `cargo clippy --workspace --all-targets` | the whole workspace |
 | `openspec validate --all --strict` | the specification structure |
 | `cargo mutants -p rsk-core -f FILE -- --lib` | one source file, on demand |
 
 CI runs the workspace suite with `cargo nextest` and the documentation tests
-with `cargo test --doc` in `.github/workflows/ci.yml`. The proofs, mutation and
-fuzz jobs live in `.github/workflows/verify.yml`.
+with `cargo test --workspace --doc` in `.github/workflows/ci.yml`. The proofs,
+mutation and fuzz jobs live in `.github/workflows/verify.yml`.
 
 Add `PROPTEST_VERBOSE=1` to a state machine command to see the generated
 sequences. Run one capability:
@@ -100,8 +102,8 @@ The model rules:
 - Compare the store after every step, not only at the end.
 - Give every new invariant a negative control. A test must corrupt the SUT or
   the expected side and assert the invariant fails with its message. An
-  invariant that cannot be made to fail is a tautology, not evidence. The I8
-  and I11 controls are the pattern.
+  invariant that cannot be made to fail is a tautology, not evidence. The I8,
+  I11 and I13 controls are the pattern.
 - State invariants compare the SUT to the model. Transition invariants compare
   a value captured before the action with the value after it; capture it before
   the store changes, never in the action's epilogue.
@@ -154,7 +156,11 @@ equal-work tie, can need all cases.
 RSK_PROPTEST_CASES=16 cargo mutants -p rsk-core -f FILE -- --lib
 ```
 
-## Layer 3: exhaustive search
+## Layer 3: exhaustive search (currently unused)
+
+No capability currently uses this layer; the changes so far record it as
+skipped in their design. Keep it for a future rule whose state space is small
+enough to search completely.
 
 Random walks sample the state space. When the space is small, search it
 completely, using the `Hash` derive that `CoreState` already has.
@@ -317,19 +323,20 @@ without one keeps the bolero layer and skips this one.
 
 ## Coverage
 
-### `bitcoin-header-validation` (HDR-00, HDR-02 to HDR-10)
+### `bitcoin-header-validation` (HDR-00, HDR-02 to HDR-10, plus BTC-04)
 
 `crates/core/specs/bitcoin_header_validation.rs` holds one test per
-requirement, each with `// Scenario:` markers. It covers the zero target both
-as a zero mantissa and as a nonzero mantissa that truncates to zero, both
-retarget clamps at their exact bounds, and the network parameter table.
+requirement, plus the retained `btc_04_unknown_parent` scenario, each with
+`// Scenario:` markers. It covers the zero target both as a zero mantissa and as
+a nonzero mantissa that truncates to zero, both retarget clamps at their exact
+bounds, and the network parameter table.
 
 ### `bitcoin-header-chain` (BTC-00 to BTC-11)
 
 `crates/core/specs/bitcoin_header_chain.rs` holds the deterministic scenarios,
 from `btc_00_trusted_checkpoints` to `btc_11_prune_to_the_floor`. The shared
 machine lives in `state_machine/` as `rske_machine_matches_the_spec` (one
-action, 128 cases) and `rske_machine_sequences` (two to six actions, 32
+action, 128 cases) and `rske_machine_sequences` (two to sixteen actions, 32
 cases); it covers the BTC and FIN properties together.
 
 Open-time adopt and prune are separate scenarios: `btc_02_store_identity`,
@@ -338,7 +345,7 @@ the synced rows directly; only the reopen transition is under test.
 `btc_11_legacy_ladder_is_pruned` covers a store the old runtime ladder filled,
 and `btc_09_two_ancestor_forks` checks the canonical walk.
 
-### `bitcoin-finality` (FIN-00 to FIN-10)
+### `bitcoin-finality` (FIN-00 to FIN-10; OpenSpec change, not yet archived)
 
 `crates/core/specs/bitcoin_finality.rs` holds the deterministic FIN scenarios,
 one group per requirement from `fin_00` to `fin_10`, plus the bar, depth,
@@ -347,16 +354,17 @@ its FIN ID and the spec scenario names it proves.
 
 The trigger is a submission that carries a clock, so each scenario builds its
 chain in one clocked batch and the advance runs once, at the batch tip.
-`grow_clockless` is the control: the same batch with no clock moves nothing.
-The advance runs in the submission's transaction, so a failed bar keeps the
-block and every stored header.
+`grow_clockless` is the low-level control the clocked scenarios use to build a
+chain without an advance; `fin_10_no_clock_does_not_advance` also covers the
+typed `Core<Clockless>` submission, which skips the automatic advance. The
+advance runs in the submission's transaction, so a failed bar keeps the block
+and every stored header.
 
 The core is generic over its clock mode. A `Core<Clocked>` requires `now` on
-every Bitcoin header submission; a `Core<Clockless>` has no clock and never
-advances the final block. The store records the mode, so a clockless store
-cannot be reopened as clocked. `grow_clockless` is the low-level action used by
-the clocked scenarios to build a chain before an explicit advance; the public
-clockless path is the separate `Core<Clockless>` type.
+every Bitcoin header submission; a `Core<Clockless>` has no clock and skips the
+automatic advance on a submission. The explicit `trust_best_chain` call can
+still advance the block in either mode. The store records the mode, so a
+clockless store cannot be reopened as clocked.
 
 The fixture's anchor is an easy-target header, so the production bar scale of
 1.0 truncates to zero. `Config::with_bar_scale` moves the unrounded product
@@ -410,6 +418,10 @@ state machine transition, or an entry in this list.
 - The coinbase actions and the Rootstock actions inside the chain machine. They
   are covered outside this machine only. The coinbase prune on a best-fork
   switch has no test.
+- The Rootstock root header's work is not validated. `propose_checkpoint`
+  trusts the root's `difficulty`;
+  `r4_a_root_with_unvalidated_work_establishes_a_checkpoint` is ignored so the
+  gap stays visible.
 - One machine that interleaves Bitcoin and Rootstock actions. The Rootstock
   fixture opens its own Bitcoin tail, so the cross-capability seam is not
   covered.

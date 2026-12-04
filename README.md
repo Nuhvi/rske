@@ -10,12 +10,12 @@ edge device.
 
 ```
 crates/
-  rsk-core/      — side-effect-free Bitcoin + Rootstock chain state (redb): trusted checkpoints, fork tree, RSK header forest, checkpoint rules
+  core/          — rsk-core: side-effect-free Bitcoin + Rootstock chain state (redb): trusted checkpoints, fork tree, RSK header forest, checkpoint rules
   rsk/           — the Rske node as a library: Bitcoin header sync, coinbase tag scan, IBD scoring, checkpoint export
   cli/           — rsk-cli: a thin command-line wrapper over the `rsk` library
   btc-p2p/       — Bitcoin P2P protocol client: framed transport, version/verack handshake, headers
-  rsk-consensus/ — vendored rustock consensus: Header, HeaderVerifier, ChainConfig, checkpoint, tag parser (96 tests)
-  rsk-p2p/       — vendored rustock RLPx networking + rsk subprotocol + discovery (80 tests)
+  rsk-consensus/ — vendored rustock consensus: Header, HeaderVerifier, ChainConfig, checkpoint, tag parser
+  rsk-p2p/       — vendored rustock RLPx networking + rsk subprotocol + discovery
 ```
 
 ## Usage
@@ -55,9 +55,11 @@ weight decays that distance as the block ages. A hashrate boom raises the bar
 and a bust lowers it, so the rule answers with the network's own level.
 
 A submission whose chain does not contain the final block is refused. A caller
-with no clock, such as one that proves the chain inside ZK prover, uses
-`trust_best_chain()`. That call advances the block to the same depth without
-the bar. The bar is a mainnet rule: a test network gets a zero bar, so the
+with no clock, such as one that proves the chain inside a ZK prover, opens a
+`Core<Clockless>`: its header submissions skip the future-time check and the
+automatic advance. It can call `trust_best_chain()` to advance the block to the
+same depth explicitly, without the bar. That call is also available to a
+clocked core. The bar is a mainnet rule: a test network gets a zero bar, so the
 depth alone decides there.
 
 See [Partition-safe IBD](https://github.com/Nuhvi/partition-safe-ibd) for the

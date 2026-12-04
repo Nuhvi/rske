@@ -13,7 +13,8 @@
 //! synthetic-chain fixtures and the submit helpers.
 //!
 //! Requirement IDs in the Rust comments point at the OpenSpec capability or at
-//! the machine clauses in the repository-root `specs/` documents.
+//! `specs/rootstock-checkpoints.md`. The `I.x` labels in `state_machine/` are
+//! local to that directory.
 
 mod bitcoin_finality;
 mod bitcoin_header_chain;

@@ -293,8 +293,9 @@ impl<M: ClockMode> Core<M> {
         Ok(Some((tail_start, U256::from_be_slice(&work.to_be_bytes()))))
     }
 
-    /// GHOST weight of the subtree rooted at `root`: `Σ cumulative_difficulty`
-    /// over `root` and every descendant.
+    /// GHOST weight of the subtree rooted at `root`: the sum of each block's own
+    /// work (`difficulty + included uncle difficulty`) over `root` and every
+    /// descendant.
     #[cfg(test)]
     pub fn rsk_subtree_work(&self, root: &B256) -> Result<U256, Error> {
         self.store.read()?.rsk_subtree_work(root.as_slice())
@@ -624,7 +625,7 @@ mod tests {
         // 2000 blocks of work, and the tail above the anchor carries 2016.
         core.submit_bitcoin_headers(&run, 1_600_000_001 + 1_200_000)
             .unwrap();
-        // The readiness call is the only writer of the mark after open.
+        // The trusted call is the only writer of the mark after open.
         core.trust_best_chain().unwrap();
         core
     }

@@ -1,5 +1,6 @@
 //! Layer-1 reference model: rows, forks, work, the final block and the caller
-//! clock. The top-level `Case` state will compose it with the Rootstock model.
+//! clock. The top-level `Case` state composes it with the history and the
+//! finality regime.
 
 use alloy_primitives::U256;
 use bitcoin::Network;

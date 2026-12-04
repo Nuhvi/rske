@@ -54,7 +54,7 @@ pub struct Config {
     /// Where the store lives.
     pub store: StoreConfig,
     /// Bitcoin consensus parameters used for header validation. The network
-    /// they name also selects the readiness policy, so there is no second copy
+    /// they name also selects the finality rule, so there is no second copy
     /// of the network on the handle. The constructors fill them from
     /// [`Params::new`].
     pub(crate) params: Params,
@@ -132,8 +132,10 @@ impl Config {
         Ok(entries)
     }
 
-    /// Check the set shape that the public paths must satisfy: one header per
-    /// difficulty period from the network genesis.
+    /// Check the identity of the first entry: it must be the network genesis.
+    ///
+    /// The period shape (one header per period, contiguous, top-aligned) is
+    /// checked by the store when the set is written.
     fn validate_trusted(entries: &[(u64, BitcoinHeader)], network: Network) -> Result<(), Error> {
         let Some((height, first)) = entries.first() else {
             return Err(Error::CheckpointFormat {
@@ -222,9 +224,10 @@ impl Config {
 ///
 /// No concurrency, no network, no internal clock, no hidden I/O — the caller
 /// supplies data, time and reads back outcomes. The `M` parameter is the clock
-/// mode: [`Clocked`](crate::Clocked) requires a clock on every Bitcoin header
-/// submission, while [`Clockless`](crate::Clockless) has no clock and never
-/// advances the finality mark.
+/// mode: [`Clocked`] requires a clock on every Bitcoin header
+/// submission, while [`Clockless`] has no clock and skips the
+/// automatic advance on a submission. A clockless core can still advance the
+/// mark explicitly through `trust_best_chain`.
 ///
 /// The two modes have different submission signatures:
 ///
@@ -279,7 +282,7 @@ impl<M: ClockMode> Core<M> {
         self.store.reset_rsk()
     }
 
-    /// The single entry point for every state change.
+    /// The single internal entry point for every state change.
     ///
     /// The typed public mutators on [`Core`] construct one [`Action`] and call
     /// this, then unwrap the expected [`Outcome`]. Every action runs in its own

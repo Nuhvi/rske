@@ -6,8 +6,8 @@
 //! sample, and not one of the hardcoded Rootstock checkpoints that mark
 //! hardfork activation.
 //!
-//! Everything here is a function of its inputs — a [`Core`] (the Bitcoin chain)
-//! and a Rootstock header — with no I/O, so it is unit testable. The *state*
+//! Everything here is a read-only decision over a [`Core`] (the Bitcoin chain)
+//! and a Rootstock header: it takes no clock and performs no writes. The *state*
 //! (the Rootstock tree) lives in [`crate::rsk`].
 //!
 //! ## The anchor is the parent
@@ -28,11 +28,6 @@
 //! from — and must not be confused with the hardcoded Rootstock checkpoints
 //! that mark hardfork activation (nor with the Bitcoin period boundaries in
 //! [`crate::btc::finality`]).
-//!
-// TODO(VETIVER-731b9d8): every block we validate is newer than the Vetiver
-// hardfork, because the checkpoint is always newer given >67% participation.
-// The pre-Vetiver validation rules (and the activation-height branches that only
-// apply to older blocks) can therefore be dropped.
 
 use alloy_primitives::U256;
 use bitcoin::block::Header as BitcoinHeader;

@@ -45,7 +45,7 @@ pub(super) fn open_tables(txn: &WriteTransaction) -> Result<(), Error> {
 pub(crate) struct RskBlock {
     pub number: u64,
     pub parent: [u8; 32],
-    pub cumulative_difficulty: U256,
+    pub own_work: U256,
 }
 
 impl Value for RskBlock {
@@ -65,7 +65,7 @@ impl Value for RskBlock {
         RskBlock {
             number: u64::from_be_bytes(data[..8].try_into().expect("8 bytes")),
             parent,
-            cumulative_difficulty: U256::from_be_slice(&data[40..72]),
+            own_work: U256::from_be_slice(&data[40..72]),
         }
     }
 
@@ -76,7 +76,7 @@ impl Value for RskBlock {
         let mut out = [0u8; 72];
         out[..8].copy_from_slice(&value.number.to_be_bytes());
         out[8..40].copy_from_slice(&value.parent);
-        out[40..72].copy_from_slice(&value.cumulative_difficulty.to_be_bytes::<32>());
+        out[40..72].copy_from_slice(&value.own_work.to_be_bytes::<32>());
         out
     }
 
@@ -250,8 +250,9 @@ macro_rules! rsk_read_methods {
             Ok(Some((hash, block.number)))
         }
 
-        /// GHOST weight of the subtree rooted at `root`: `Σ cumulative_difficulty`
-        /// over `root` and every descendant.
+        /// GHOST weight of the subtree rooted at `root`: the sum of each block's
+        /// own work (`difficulty + included uncle difficulty`) over `root` and
+        /// every descendant.
         pub(crate) fn rsk_subtree_work(&self, root: &[u8]) -> Result<U256, Error> {
             let mut total = U256::ZERO;
             let mut stack: Vec<Vec<u8>> = vec![root.to_vec()];
@@ -261,7 +262,7 @@ macro_rules! rsk_read_methods {
                     continue;
                 }
                 if let Some(block) = self.rsk_block(&hash)? {
-                    total = total.saturating_add(block.cumulative_difficulty);
+                    total = total.saturating_add(block.own_work);
                 }
                 for child in self.rsk_children(&hash)? {
                     stack.push(child.to_vec());
@@ -338,7 +339,7 @@ impl WriteTxn {
         let block = RskBlock {
             number: header.number,
             parent: header.parent_hash.0,
-            cumulative_difficulty: cumulative_difficulty(entry),
+            own_work: block_work(entry),
         };
         self.rsk_put_block(hash.as_slice(), &entry.raw, block)?;
         let uncle_raws: Vec<Vec<u8>> = entry.uncles.iter().map(|u| u.raw.clone()).collect();
@@ -397,7 +398,7 @@ impl WriteTxn {
 }
 
 /// rskj's per-block contribution: `difficulty + Σ(included uncle difficulty)`.
-fn cumulative_difficulty(entry: &RskEntry) -> U256 {
+fn block_work(entry: &RskEntry) -> U256 {
     let mut work = entry.header.difficulty;
     for uncle in &entry.uncles {
         work = work.saturating_add(uncle.header.difficulty);

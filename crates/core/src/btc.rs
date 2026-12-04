@@ -30,7 +30,7 @@
 //! canonical chain. The bar that a submission must meet is in
 //! [`crate::btc::finality`].
 //!
-//! Simplifications for this slice, stated explicitly so they are easy to lift:
+//! Deliberate simplifications, stated explicitly so they are easy to revisit:
 //!
 //! - The trusted checkpoints are trusted wholesale. Nothing below the first
 //!   one is ever validated.
@@ -206,9 +206,8 @@ impl Iterator for CoinbaseTags {
 pub struct SubmitBitcoinOutcome {
     /// Headers newly accepted and stored (across whatever fork they landed on).
     pub accepted: usize,
-    /// The best fork before this batch. An initialized store always has one,
-    /// so a successful submission always reports it; the type stays `Option`
-    /// for the case with no trusted checkpoints.
+    /// The best fork before this batch. Always `Some` on a successful
+    /// submission; the `Option` only mirrors a store that has no chain.
     pub prev_best_fork: Option<u64>,
     /// The chain that is best after this batch.
     pub best_fork: Option<u64>,
@@ -233,8 +232,9 @@ impl<M: ClockMode> Core<M> {
     /// disagrees with.
     ///
     /// The checkpoints are a crate decision, so a store always reopens against
-    /// the same chain identity. Initialization never extends an existing store:
-    /// a configured checkpoint that the store does not hold is not written.
+    /// the same chain identity. An open never extends the chain: a configured
+    /// entry above the stored tip is ignored, and an entry whose header the
+    /// store does not hold is an error.
     ///
     /// The store also records this core's clock mode. A store written in the
     /// other mode is refused; a store from before the mode was recorded is
@@ -953,8 +953,9 @@ impl<M: ClockMode> Core<M> {
     }
 
     /// The trusted advance: the caller asserts that it is not partitioned
-    /// and that it trusts the stored view. It is the path for a caller with no
-    /// clock, such as one that proves the chain inside a script.
+    /// and that it trusts the stored view. It is the explicit advance for a
+    /// `Core<Clockless>`, and for any caller with no clock, such as one that
+    /// proves the chain inside a ZK prover.
     ///
     /// The call takes no clock. It skips the bar, advances the Bitcoin final
     /// block to the confirmation-depth target when that target is above the
@@ -1363,8 +1364,7 @@ impl Core<Clockless> {
     /// Submit a run of Bitcoin headers with no caller clock.
     ///
     /// The future-time check is skipped, and the Bitcoin final block does not
-    /// advance. The stored caller-clock mark is unchanged, so a caller that
-    /// resumes later still has the last clock it supplied.
+    /// advance. No caller-clock mark is written.
     pub fn submit_bitcoin_headers(
         &self,
         headers: &[BitcoinHeader],
@@ -1611,10 +1611,11 @@ mod tests {
     /// A fresh in-memory regtest chain initialized with a synthetic checkpoint
     /// at 0.
     ///
-    /// Regtest permits minimum-difficulty blocks, so (like Electrum) the
-    /// difficulty rule is skipped; the tests here exercise the fork/finality
-    /// machinery and the median-time-past rule. The difficulty rule itself is
-    /// tested in [`crate::btc::validation`] and against real mainnet data.
+    /// Regtest permits minimum-difficulty blocks, so the expected-bits rule
+    /// follows the minimum-difficulty schedule rather than a production
+    /// mainnet retarget. The tests here exercise the fork/finality machinery
+    /// and the median-time-past rule; the difficulty rule itself is tested in
+    /// [`crate::btc::validation`] and by `regtest_rejects_a_difficulty_change`.
     fn initialized() -> Core {
         initialized_with(Network::Regtest, &[(0, mine_genesis(0))])
     }
@@ -2157,10 +2158,8 @@ mod tests {
         Ok(())
     }
 
-    /// A clockless submission runs on the chain's own time and skips HDR-08: with no
-    /// clock there is no frame of reference for the future-time check.
-    /// A clockless submission skips HDR-08: with no clock there is no frame of
-    /// reference for the future-time check.
+    /// A clockless submission runs on the chain's own time and skips HDR-08:
+    /// with no clock there is no frame of reference for the future-time check.
     #[test]
     fn a_clockless_connect_skips_the_future_time_check() -> eyre::Result<()> {
         let chain = initialized();
@@ -2180,8 +2179,6 @@ mod tests {
         Ok(())
     }
 
-    /// The chain clock is the median of the last 11 header times, not the tip's
-    /// own time: one miner's timestamp cannot move it.
     /// The chain clock is the median of the last 11 header times, not the tip's
     /// own time: one miner's timestamp cannot move it.
     #[test]
@@ -2344,8 +2341,8 @@ mod tests {
 
     // ── btc tail work tests ─────────────────────────────────────────────────
 
-    /// Regtest no longer skips the expected-bits check: a header that changes
-    /// the target inside a period is refused.
+    /// Regtest enforces the expected-bits check: a header that changes the
+    /// target inside a period is refused.
     #[test]
     fn regtest_rejects_a_difficulty_change() -> eyre::Result<()> {
         let chain = initialized();

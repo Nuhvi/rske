@@ -53,8 +53,9 @@
 //! the price law is undefined at the chain's birth, so a genesis-only
 //! checkpoint set cannot price modern work. The guard runs before the
 //! zero-window rule and before the margin, so a genesis anchor never passes. A
-//! clock at the anchor's time gives zero work; the readiness rule then lets the
-//! confirmation depth decide. A clock **before** the anchor's time fails closed:
+//! clock at the anchor's time gives zero work; the finality advance then lets
+//! the confirmation depth decide. A clock **before** the anchor's time fails
+//! closed:
 //! a clockless submission may carry a far-future timestamp, and the final block
 //! can land on that block, so treating the negative window as zero would let
 //! the next advance skip the work evidence. A very large window saturates at
@@ -72,8 +73,8 @@ use crate::store::DIFFICULTY_PERIOD;
 /// Bitcoin's coinbase maturity: a coinbase output is spendable this many blocks
 /// after the block that creates it.
 ///
-/// The readiness rule uses the same window as its default confirmation depth: a
-/// reorg below the target would also reorg a spendable coinbase.
+/// The finality advance uses the same window as its default confirmation depth:
+/// a reorg below the target would also reorg a spendable coinbase.
 pub const COINBASE_MATURITY: u64 = 100;
 
 /// Bitcoin's target block interval, in seconds.

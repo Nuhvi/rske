@@ -13,9 +13,9 @@
 //! - **Expected difficulty** — `bits` is exactly the target the retarget
 //!   schedule calls for at this height (Core's `GetNextWorkRequired`, Electrum's
 //!   `get_target`). Inside a period that is the parent's bits; at a period
-//!   boundary the target is recomputed. Testnet's minimum-difficulty rule and
-//!   testnet4's BIP94 retarget are included; regtest never retargets. The
-//!   retarget clamps to the network's proof-of-work limit.
+//!   boundary the target is recomputed. Testnet's minimum-difficulty rule is
+//!   included; regtest never retargets. The retarget clamps to the network's
+//!   proof-of-work limit.
 //! - **Median-time-past** — the timestamp is strictly greater than the median
 //!   of the previous [`MEDIAN_TIME_PAST`] blocks (Core's
 //!   `ContextualCheckBlockHeader`).
@@ -40,7 +40,8 @@ pub const MEDIAN_TIME_PAST: usize = 11;
 /// Whether `bits` decodes to a valid target at or below the network limit.
 ///
 /// This mirrors Bitcoin Core's `DeriveTarget`: reject a negative mantissa, a
-/// zero target, an overflowing exponent and a target above `params.pow_limit`.
+/// zero target, an overflowing exponent and a target above
+/// [`Params::max_attainable_target`](bitcoin::consensus::Params::max_attainable_target).
 pub fn target_in_range(bits: CompactTarget, params: &Params) -> bool {
     let raw = bits.to_consensus();
     let size = raw >> 24;
@@ -118,7 +119,7 @@ fn capped_target(scaled: U512, params: &Params) -> CompactTarget {
 /// permits minimum-difficulty blocks: there a header more than twice the target
 /// spacing after its parent must carry the proof-of-work limit, and any other
 /// header expects the bits of the last non-minimum-difficulty block in the
-/// period (see [`last_normal_bits`](crate::btc)). At a period boundary the
+/// period (see `last_normal_bits` in `crate::btc`). At a period boundary the
 /// retarget runs from the parent's bits; regtest keeps the parent's.
 ///
 /// Returns `None` at a boundary without a period-start header. The connect path

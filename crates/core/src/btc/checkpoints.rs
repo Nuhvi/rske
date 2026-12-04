@@ -3,8 +3,9 @@
 //! One trusted header per difficulty period — heights `0, 2016, 4032, …` — one
 //! lowercase-hex 80-byte header per line, line `i` at height
 //! `i * DIFFICULTY_PERIOD`. The period is 2016 on every supported network;
-//! Bitcoin Core uses 144 on regtest, and HDR-10 records that deviation. Writing these to an empty store lets a node skip
-//! the whole-history download (the Electrum model) while still PoW-,
+//! Bitcoin Core uses 144 on regtest, and HDR-10 records that deviation.
+//! Writing these to an empty store lets a node skip the whole-history download
+//! (the Electrum model) while still PoW-,
 //! continuity-, difficulty- and timestamp-validating every header above the
 //! first trusted checkpoint.
 //!
@@ -13,8 +14,8 @@
 //! none of them is subject to reorg. The tip's nearest boundary is deliberately
 //! not included.
 //!
-//! The file lives next to this crate (`data/checkpoints.txt`), is compiled in,
-//! and is regenerated from a synced store with `rsk-cli export-checkpoints`.
+//! The file lives in this crate at `data/checkpoints.txt`, is compiled in, and
+//! is regenerated from a synced store with `rsk-cli export-checkpoints`.
 
 use bitcoin::block::Header as BitcoinHeader;
 use bitcoin::consensus::Decodable;
@@ -72,9 +73,8 @@ mod tests {
     #[test]
     fn embedded_checkpoints_parse_contiguously_from_genesis() {
         let checkpoints = parse().expect("embedded checkpoints parse");
-        // The file may be trimmed for experiments, so only the shape
-        // is asserted: contiguous whole periods from the real genesis. The age
-        // of the tip is visible at runtime (`finality: mark #… (age …)`).
+        // The file may be trimmed for experiments, so only the shape is
+        // asserted: contiguous whole periods from the real genesis.
         assert!(
             checkpoints.len() >= 2,
             "the embedded file needs at least two checkpoints, got {}",
