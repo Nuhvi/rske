@@ -1010,6 +1010,72 @@ fn fin_06_the_testnet_bar_is_zero() {
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 8);
 }
 
+/// FIN-06/FIN-07: a clockless far-future timestamp on the block that becomes
+/// the final block must not zero the next bar.
+///
+/// A clockless submission skips HDR-08, so it can put a far-future timestamp on
+/// the block at the depth target. The first advance is anchored at the real
+/// checkpoint and passes the bar; the next advance must not treat the future
+/// mark as a zero window. A clock before the mark fails closed.
+#[test]
+fn fin_06_a_future_mark_does_not_zero_the_bar() {
+    let anchor = checkpoint();
+    let first_now = u64::from(anchor.time) + 301;
+    let received_first = 301 * block_work_u64();
+    let scale = scale_for_header(&anchor, first_now, received_first);
+    let core = Core::new(
+        mainnet_spec_config()
+            .with_bar_scale(scale)
+            .with_final_confirmations(100)
+            .with_checkpoints(&[(CHECKPOINT_HEIGHT, anchor)]),
+    )
+    .expect("in-memory store");
+
+    // H+202 is the first advance's depth target (tip H+302 - 100).
+    let future = CHECKPOINT_TIME + 10 * 365 * 86_400;
+    let mut chain = Vec::new();
+    let mut prev = anchor;
+    for i in 1..=301u32 {
+        let time = if i == 202 {
+            future
+        } else {
+            CHECKPOINT_TIME + i
+        };
+        prev = mine(prev.block_hash(), time, 1_000 + i);
+        chain.push(prev);
+    }
+    expect_accepted(&core, &chain, None);
+
+    let trigger = mine(prev.block_hash(), CHECKPOINT_TIME + 302, 9_000);
+    expect_accepted(&core, &[trigger], Some(first_now));
+    let mark = final_block(&core);
+    assert_eq!(mark.height, CHECKPOINT_HEIGHT + 202);
+    assert_eq!(mark.time, u64::from(future));
+
+    // The attacker takes 1_700 s to mine 100 more blocks. The real-time bar
+    // (from the mark's intended time to now) is far above the 400 work units
+    // the chain carries. The future mark must not turn that into a zero bar.
+    let second_now = u64::from(anchor.time) + 2_001;
+    let mut second = Vec::new();
+    let mut prev = trigger;
+    for i in 0..100u32 {
+        prev = mine(prev.block_hash(), CHECKPOINT_TIME + 302 + i, 20_000 + i);
+        second.push(prev);
+    }
+    let received = 200 * block_work_u64();
+    let real_anchor = u64::from(anchor.time) + 202;
+    assert!(
+        bar(real_anchor, block_work(), genesis_time(), second_now, scale) > U256::from(received),
+        "the real-time bar must exceed the received work"
+    );
+    expect_accepted(&core, &second, Some(second_now));
+    assert_eq!(
+        final_block(&core).height,
+        CHECKPOINT_HEIGHT + 202,
+        "a future mark must not zero the next bar"
+    );
+}
+
 // ── FIN-07: the estimate ──────────────────────────────────────────────────
 
 /// FIN-07: the estimate's zero, one-second, genesis and saturation edges.

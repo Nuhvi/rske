@@ -53,8 +53,11 @@
 //! the price law is undefined at the chain's birth, so a genesis-only
 //! checkpoint set cannot price modern work. The guard runs before the
 //! zero-window rule and before the margin, so a genesis anchor never passes. A
-//! clock at or before the anchor's time gives zero work; the readiness rule
-//! then lets the confirmation depth decide. A very large window saturates at
+//! clock at the anchor's time gives zero work; the readiness rule then lets the
+//! confirmation depth decide. A clock **before** the anchor's time fails closed:
+//! a clockless submission may carry a far-future timestamp, and the final block
+//! can land on that block, so treating the negative window as zero would let
+//! the next advance skip the work evidence. A very large window saturates at
 //! [`U256::MAX`], which fails closed.
 //!
 //! The bar is mainnet-only. Test networks permit minimum-difficulty blocks, so
@@ -141,7 +144,14 @@ pub(crate) fn bar(
 }
 
 fn bar_f(anchor_time: u64, anchor_work: Work, genesis_time: u64, now: u64, scale: f64) -> f64 {
-    if now <= anchor_time {
+    if now < anchor_time {
+        // A clock before the anchor cannot price the window. A clockless
+        // submission may carry a far-future timestamp, and the final block can
+        // land on that block; a zero bar there would let the next advance skip
+        // the work evidence. Fail closed instead.
+        return f64::INFINITY;
+    }
+    if now == anchor_time {
         return 0.0;
     }
     estimated_work_f(anchor_time, genesis_time, now)
@@ -494,13 +504,16 @@ mod tests {
         assert!((at_five - 1.0).abs() < 0.02, "five-year factor {at_five}");
     }
 
-    /// A clock at the anchor's time is a zero window: no work is expected.
+    /// A clock at the anchor's time is a zero window: no work is expected. A
+    /// clock before the anchor's time is not a zero window; the bar fails
+    /// closed, because a clockless submission can put a far-future timestamp on
+    /// the block that becomes the mark.
     #[test]
     fn a_zero_window_gives_zero_work() {
         let t0 = 1_789_801_745;
         let work = Work::from_be_bytes([0xff; 32]);
         assert_eq!(bar(t0, work, GENESIS, t0, 1.0), U256::ZERO);
-        assert_eq!(bar(t0, work, GENESIS, t0 - 1, 1.0), U256::ZERO);
+        assert_eq!(bar(t0, work, GENESIS, t0 - 1, 1.0), U256::MAX);
     }
 
     /// One second of window is above zero.
