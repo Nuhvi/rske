@@ -50,6 +50,7 @@ use bitcoin::pow::{CompactTarget, Work};
 use bitcoin::transaction::Transaction;
 
 use crate::Core;
+use crate::clock::{ClockMode, ClockModeKind, Clocked, Clockless};
 use crate::error::Error;
 use crate::store::{BtcReads, CoinbaseRow, DIFFICULTY_PERIOD, ReadTxn, WriteTxn};
 use rsk_consensus::validation::merged_mining::Tag;
@@ -226,7 +227,7 @@ pub struct BtcFinalBlock {
     pub time: u64,
 }
 
-impl Core {
+impl<M: ClockMode> Core<M> {
     /// Apply the configured trusted checkpoints to the store: initialize a
     /// fresh store, or refuse a stored checkpoint that the configuration
     /// disagrees with.
@@ -234,7 +235,12 @@ impl Core {
     /// The checkpoints are a crate decision, so a store always reopens against
     /// the same chain identity. Initialization never extends an existing store:
     /// a configured checkpoint that the store does not hold is not written.
+    ///
+    /// The store also records this core's clock mode. A store written in the
+    /// other mode is refused; a store from before the mode was recorded is
+    /// treated as clocked.
     pub(crate) fn initialize_with_checkpoints(&self) -> Result<(), Error> {
+        let mode = M::KIND;
         let entries = self.config.resolve_checkpoints()?;
         {
             let txn = self.store.read()?;
@@ -249,7 +255,26 @@ impl Core {
                     opened: self.config.params.network,
                 });
             }
-            if txn.fork_meta(0)?.is_some() {
+            let has_chain = txn.fork_meta(0)?.is_some();
+            match txn.clock_mode()? {
+                Some(stored) if stored != mode => {
+                    return Err(Error::ClockModeMismatch {
+                        stored,
+                        opened: mode,
+                    });
+                }
+                Some(_) => {}
+                // A store from before the mode was recorded is treated as
+                // clocked; a clockless open cannot claim it.
+                None if has_chain && mode != ClockModeKind::Clocked => {
+                    return Err(Error::ClockModeMismatch {
+                        stored: ClockModeKind::Clocked,
+                        opened: mode,
+                    });
+                }
+                None => {}
+            }
+            if has_chain {
                 let best = txn.best_fork()?.unwrap_or(0);
                 let tip = txn.fork_tip(best)?.map_or(0, |(height, _)| height);
                 for (height, header) in &entries {
@@ -302,17 +327,22 @@ impl Core {
                 {
                     txn.set_finalized(*height, header.block_hash())?;
                 }
+                txn.set_clock_mode(mode)?;
                 txn.commit()?;
                 return Ok(());
             }
         }
 
         if entries.is_empty() {
+            let txn = self.store.write()?;
+            txn.set_clock_mode(mode)?;
+            txn.commit()?;
             return Ok(());
         }
         let txn = self.store.write()?;
         txn.put_checkpoints(&entries)?;
         txn.set_network(self.config.params.network)?;
+        txn.set_clock_mode(mode)?;
         txn.commit()
     }
 
@@ -922,19 +952,6 @@ impl Core {
         })
     }
 
-    /// Submit a single header (Electrum's near-tip `save_header` path) at the
-    /// caller's clock.
-    ///
-    /// Test-only: the sync callers use [`Core::submit_bitcoin_headers`] directly.
-    #[cfg(test)]
-    pub fn submit_bitcoin_header(
-        &self,
-        header: &BitcoinHeader,
-        now: u64,
-    ) -> Result<SubmitBitcoinOutcome, Error> {
-        self.submit_bitcoin_headers(std::slice::from_ref(header), now)
-    }
-
     /// The trusted advance: the caller asserts that it is not partitioned
     /// and that it trusts the stored view. It is the path for a caller with no
     /// clock, such as one that proves the chain inside a script.
@@ -1325,9 +1342,13 @@ pub fn header_work(header: &BitcoinHeader) -> Work {
     header.target().to_work()
 }
 
-/// The public mutators: thin wrappers over [`Core::apply`], so the node and the
+/// The public mutators: thin wrappers over `Core::apply`, so the node and the
 /// tests go through the same state machine.
-impl Core {
+///
+/// The clock mode is part of the type: a [`Core<Clocked>`] requires `now` on
+/// every Bitcoin header submission, and a [`Core<Clockless>`] has no clock to
+/// give.
+impl Core<Clocked> {
     /// Submit a run of Bitcoin headers at the caller's clock.
     pub fn submit_bitcoin_headers(
         &self,
@@ -1336,19 +1357,45 @@ impl Core {
     ) -> Result<SubmitBitcoinOutcome, Error> {
         self.submit_bitcoin_headers_with_clock(headers, Some(now))
     }
+}
 
+impl Core<Clockless> {
     /// Submit a run of Bitcoin headers with no caller clock.
     ///
     /// The future-time check is skipped, and the Bitcoin final block does not
     /// advance. The stored caller-clock mark is unchanged, so a caller that
     /// resumes later still has the last clock it supplied.
-    pub fn submit_bitcoin_headers_clockless(
+    pub fn submit_bitcoin_headers(
         &self,
         headers: &[BitcoinHeader],
     ) -> Result<SubmitBitcoinOutcome, Error> {
         self.submit_bitcoin_headers_with_clock(headers, None)
     }
+}
 
+/// Test-only conveniences for the internal unit tests. The public specs use the
+/// typed clocked or clockless constructors instead.
+#[cfg(test)]
+impl Core<Clocked> {
+    /// Submit a single header (Electrum's near-tip `save_header` path) at the
+    /// caller's clock.
+    pub fn submit_bitcoin_header(
+        &self,
+        header: &BitcoinHeader,
+        now: u64,
+    ) -> Result<SubmitBitcoinOutcome, Error> {
+        self.submit_bitcoin_headers(std::slice::from_ref(header), now)
+    }
+
+    /// Drive the internal clockless action from a clocked core. This is only
+    /// for the unit tests that exercise the action itself; the public clockless
+    /// path is [`Core<Clockless>::submit_bitcoin_headers`].
+    fn submit_clockless(&self, headers: &[BitcoinHeader]) -> Result<SubmitBitcoinOutcome, Error> {
+        self.submit_bitcoin_headers_with_clock(headers, None)
+    }
+}
+
+impl<M: ClockMode> Core<M> {
     fn submit_bitcoin_headers_with_clock(
         &self,
         headers: &[BitcoinHeader],
@@ -1621,10 +1668,15 @@ mod tests {
 
         // The same store opened against a different genesis: `Core::new` runs
         // this exact check, and the store wins.
-        let Core { store, config } = chain;
-        let chain = Core {
+        let Core {
+            store,
+            config,
+            mode: _,
+        } = chain;
+        let chain: Core = Core {
             store,
             config: config.with_checkpoints(&[(0, mine_genesis(42))]),
+            mode: Default::default(),
         };
         let err = chain.initialize_with_checkpoints().unwrap_err();
         assert!(
@@ -1877,7 +1929,7 @@ mod tests {
 
         // A clockless submission at the same tip does not move the block.
         let more = easy_chain(&canonical(&chain, 2 * DIFFICULTY_PERIOD + 100), 1, 1);
-        chain.submit_bitcoin_headers_clockless(&more)?;
+        chain.submit_clockless(&more)?;
         assert_eq!(chain.tip_height()?, Some(2 * DIFFICULTY_PERIOD + 101));
         assert_eq!(chain.btc_final_height()?, Some(2 * DIFFICULTY_PERIOD));
 
@@ -2042,7 +2094,7 @@ mod tests {
                 .with_checkpoints(&[(0, mine_genesis(0))]),
         )?;
         let genesis = canonical(&chain, 0);
-        chain.submit_bitcoin_headers_clockless(&easy_chain(&genesis, 10, 1))?;
+        chain.submit_clockless(&easy_chain(&genesis, 10, 1))?;
         assert_eq!(
             chain.state()?.caller_clock_mark,
             None,
@@ -2055,7 +2107,7 @@ mod tests {
         assert_eq!(chain.state()?.caller_clock_mark, Some(high));
 
         let tip = canonical(&chain, 11);
-        chain.submit_bitcoin_headers_clockless(&easy_chain(&tip, 1, 1))?;
+        chain.submit_clockless(&easy_chain(&tip, 1, 1))?;
         assert_eq!(
             chain.state()?.caller_clock_mark,
             Some(high),
@@ -2075,7 +2127,7 @@ mod tests {
                 .with_checkpoints(&[(0, mine_genesis(0))]),
         )?;
         let genesis = canonical(&chain, 0);
-        chain.submit_bitcoin_headers_clockless(&easy_chain(&genesis, 10, 1))?;
+        chain.submit_clockless(&easy_chain(&genesis, 10, 1))?;
 
         // The new tip is at genesis + 11. The caller's clock is the genesis
         // time, so it is behind the chain time.
@@ -2116,14 +2168,14 @@ mod tests {
         let anchor_time = genesis.time as u64;
 
         let run = easy_chain(&genesis, 3, 1);
-        let out = chain.submit_bitcoin_headers_clockless(&run)?;
+        let out = chain.submit_clockless(&run)?;
         assert_eq!(out.accepted, 3);
 
         // HDR-08 is skipped without an explicit clock, so a future header is not
         // rejected for its timestamp alone.
         let tip = canonical(&chain, 3);
         let ahead = mine_at(tip.block_hash(), (anchor_time + 10_000) as u32, EASY_BITS);
-        let out = chain.submit_bitcoin_headers_clockless(&[ahead])?;
+        let out = chain.submit_clockless(&[ahead])?;
         assert_eq!(out.accepted, 1, "no future-time bound without a clock");
         Ok(())
     }
@@ -2140,7 +2192,7 @@ mod tests {
 
         // Twelve headers fill the 11-header window that ends at the tip.
         let run = easy_chain(&genesis, 12, 1);
-        chain.submit_bitcoin_headers_clockless(&run)?;
+        chain.submit_clockless(&run)?;
         assert_eq!(chain.tip_height()?, Some(12));
 
         // Times are one second apart, so the median of heights 2..=12 is the
@@ -2220,21 +2272,19 @@ mod tests {
             run.push(header);
             parent = header;
         }
-        chain.submit_bitcoin_headers_clockless(&run)?;
+        chain.submit_clockless(&run)?;
         assert_eq!(chain.tip_height()?, Some(2_015));
 
         // The boundary header must carry the fourfold harder target.
         let expected = CompactTarget::from_header_difficulty_adjustment(genesis, parent, &params);
         assert_eq!(expected.to_consensus(), QUARTER_RETARGET_BITS);
         let boundary = mine_at(parent.block_hash(), parent.time + 1, QUARTER_RETARGET_BITS);
-        chain.submit_bitcoin_headers_clockless(&[boundary])?;
+        chain.submit_clockless(&[boundary])?;
         assert_eq!(chain.tip_height()?, Some(2_016));
 
         // A sibling that keeps the old bits is refused at the boundary.
         let wrong = mine_at(parent.block_hash(), parent.time + 2, PERIOD_BITS);
-        let err = chain
-            .submit_bitcoin_headers_clockless(&[wrong])
-            .unwrap_err();
+        let err = chain.submit_clockless(&[wrong]).unwrap_err();
         assert!(
             matches!(err, Error::BadDifficulty { height: 2_016, .. }),
             "got {err:?}"
@@ -2246,11 +2296,9 @@ mod tests {
             boundary.time + 1,
             QUARTER_RETARGET_BITS,
         );
-        chain.submit_bitcoin_headers_clockless(&[after])?;
+        chain.submit_clockless(&[after])?;
         let stale = mine_at(boundary.block_hash(), boundary.time + 2, PERIOD_BITS);
-        let err = chain
-            .submit_bitcoin_headers_clockless(&[stale])
-            .unwrap_err();
+        let err = chain.submit_clockless(&[stale]).unwrap_err();
         assert!(
             matches!(err, Error::BadDifficulty { height: 2_017, .. }),
             "got {err:?}"
@@ -2265,10 +2313,15 @@ mod tests {
 
         // Re-open the same store believing it is mainnet: the recorded network
         // wins over the caller's claim, at open and again at the first submission.
-        let Core { store, config } = chain;
-        let chain = Core {
+        let Core {
+            store,
+            config,
+            mode: _,
+        } = chain;
+        let chain: Core = Core {
             store,
             config: config.with_params(bitcoin::consensus::Params::new(Network::Bitcoin)),
+            mode: Default::default(),
         };
         assert!(matches!(
             chain.initialize_with_checkpoints(),
@@ -2482,14 +2535,14 @@ mod tests {
         // Build the tree with no clock, so no advance runs while the forks are
         // still legal.
         let root = easy_chain(&canonical(&chain, 0), 10, 1);
-        chain.submit_bitcoin_headers_clockless(&root)?;
+        chain.submit_clockless(&root)?;
 
         // Fork A from root[3] (height 4), five rows to height 8.
         let a = easy_chain(&root[3], 5, 20);
-        chain.submit_bitcoin_headers_clockless(&a)?;
+        chain.submit_clockless(&a)?;
         // Fork B of A from a[1] (height 6), two rows to height 7.
         let b = easy_chain(&a[1], 2, 40);
-        chain.submit_bitcoin_headers_clockless(&b)?;
+        chain.submit_clockless(&b)?;
 
         // A submission with a clock advances the block along the canonical root
         // chain, which trims both forks.

@@ -4,14 +4,16 @@
 //! This module owns the handle, how it is built, and the two things that make
 //! the core a state machine rather than a bag of methods:
 //!
-//! * [`Action`] — every state-changing operation the node can ask for. The I/O
-//!   driver turns a network event into one of these and calls [`Core::apply`];
-//!   the public mutators are thin wrappers around the same call.
+//! * [`Action`] — every state-changing operation. The typed public mutators on
+//!   [`Core`] construct these and call the crate-visible `Core::apply`; the
+//!   clock mode is enforced by the typed methods, so an external caller cannot
+//!   bypass it.
 //! * [`CoreState`] — the whole stored state, read in one transaction. Tests use
 //!   it to deduplicate explored states; a reader uses it to see the tree.
 //!
 //! The behaviour lives with the domain: [`crate::btc`] and [`crate::rsk`].
 
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,6 +29,7 @@ use bitcoin::pow::Target;
 use bitcoin::transaction::Transaction;
 use rsk_consensus::config::ChainConfig;
 
+use crate::clock::{ClockMode, Clocked, Clockless};
 use crate::error::Error;
 use crate::rsk;
 use crate::store::{ForkMeta, ReadTxn, Store};
@@ -218,19 +221,36 @@ impl Config {
 /// store.
 ///
 /// No concurrency, no network, no internal clock, no hidden I/O — the caller
-/// supplies data, time and reads back outcomes.
-pub struct Core {
+/// supplies data, time and reads back outcomes. The `M` parameter is the clock
+/// mode: [`Clocked`](crate::Clocked) requires a clock on every Bitcoin header
+/// submission, while [`Clockless`](crate::Clockless) has no clock and never
+/// advances the finality mark.
+///
+/// The two modes have different submission signatures:
+///
+/// ```compile_fail
+/// # use rsk_core::{Clockless, Core};
+/// fn clockless_has_no_clock(core: &Core<Clockless>) {
+///     core.submit_bitcoin_headers(&[], 1);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// # use rsk_core::{Clocked, Core};
+/// fn clocked_needs_a_clock(core: &Core<Clocked>) {
+///     core.submit_bitcoin_headers(&[]);
+/// }
+/// ```
+pub struct Core<M: ClockMode = Clocked> {
     pub(crate) store: Store,
     pub(crate) config: Config,
+    pub(crate) mode: PhantomData<M>,
 }
 
-impl Core {
-    /// Open a core with the given configuration.
-    ///
-    /// The store is initialized before the handle is returned: a fresh store
-    /// gets the configured trusted checkpoints, and an existing store must
-    /// agree with them.
-    pub fn new(config: Config) -> Result<Self, Error> {
+impl<M: ClockMode> Core<M> {
+    /// Build a core in this mode. The public constructors on
+    /// [`Core<Clocked>`] and [`Core<Clockless>`] call this.
+    fn build(config: Config) -> Result<Self, Error> {
         if matches!(config.params.network, Network::Testnet4 | Network::Signet) {
             return Err(Error::UnsupportedNetwork(config.params.network));
         }
@@ -238,22 +258,13 @@ impl Core {
             StoreConfig::File(path) => Store::open(path)?,
             StoreConfig::Memory => Store::in_memory()?,
         };
-        let core = Self { store, config };
+        let core = Self {
+            store,
+            config,
+            mode: PhantomData,
+        };
         core.initialize_with_checkpoints()?;
         Ok(core)
-    }
-
-    /// Open a file-backed store for the given network.
-    ///
-    /// The bar is a mainnet rule: every other network gives a zero bar, so the
-    /// confirmation depth decides.
-    pub fn open(path: &Path, network: Network) -> Result<Self, Error> {
-        Self::new(Config::open(path, network))
-    }
-
-    /// Open an in-memory store (no disk I/O) for the given network.
-    pub fn in_memory(network: Network) -> Result<Self, Error> {
-        Self::new(Config::in_memory(network))
     }
 
     /// Drop every Bitcoin table and initialize again from the configuration
@@ -270,10 +281,13 @@ impl Core {
 
     /// The single entry point for every state change.
     ///
-    /// The node's I/O driver maps a network event to one [`Action`]; the public
-    /// mutators on [`Core`] do the same and unwrap the expected [`Outcome`].
-    /// Every action runs in its own transaction, so it is all-or-nothing.
-    pub fn apply(&self, action: Action<'_>) -> Result<Outcome, Error> {
+    /// The typed public mutators on [`Core`] construct one [`Action`] and call
+    /// this, then unwrap the expected [`Outcome`]. Every action runs in its own
+    /// transaction, so it is all-or-nothing.
+    ///
+    /// This is crate-visible on purpose: the clock mode is enforced by the
+    /// typed `submit_bitcoin_headers` methods, not by an optional field here.
+    pub(crate) fn apply(&self, action: Action<'_>) -> Result<Outcome, Error> {
         Ok(match action {
             Action::SubmitBitcoinHeaders { headers, now } => {
                 Outcome::BitcoinSubmitted(self.submit_bitcoin_headers_impl(headers, now)?)
@@ -421,7 +435,55 @@ impl Core {
     }
 }
 
-/// Every state-changing operation the node can ask the core to perform.
+impl Core<Clocked> {
+    /// Open a clocked core with the given configuration.
+    ///
+    /// The store is initialized before the handle is returned: a fresh store
+    /// gets the configured trusted checkpoints and records this core's clock
+    /// mode, and an existing store must agree with both.
+    pub fn new(config: Config) -> Result<Self, Error> {
+        Self::build(config)
+    }
+
+    /// Open a file-backed store for the given network.
+    ///
+    /// The bar is a mainnet rule: every other network gives a zero bar, so the
+    /// confirmation depth decides.
+    pub fn open(path: &Path, network: Network) -> Result<Self, Error> {
+        Self::build(Config::open(path, network))
+    }
+
+    /// Open an in-memory store (no disk I/O) for the given network.
+    pub fn in_memory(network: Network) -> Result<Self, Error> {
+        Self::build(Config::in_memory(network))
+    }
+}
+
+impl Core<Clockless> {
+    /// Open a clockless core with the given configuration.
+    ///
+    /// The store records the clockless mode; a later clocked open of the same
+    /// store is refused.
+    pub fn new_clockless(config: Config) -> Result<Self, Error> {
+        Self::build(config)
+    }
+
+    /// Open a clockless file-backed store for the given network.
+    pub fn open_clockless(path: &Path, network: Network) -> Result<Self, Error> {
+        Self::build(Config::open(path, network))
+    }
+
+    /// Open a clockless in-memory store (no disk I/O) for the given network.
+    pub fn in_memory_clockless(network: Network) -> Result<Self, Error> {
+        Self::build(Config::in_memory(network))
+    }
+}
+
+/// Every state-changing operation the core can perform.
+///
+/// The typed public mutators on [`Core`] construct these and call the
+/// crate-visible `Core::apply`. External callers use the typed methods, so
+/// the clock mode cannot be bypassed by building an action directly.
 #[derive(Debug)]
 pub enum Action<'a> {
     /// Submit a run of Bitcoin headers at the caller's clock.
@@ -456,7 +518,7 @@ pub enum Action<'a> {
     TrustBestChain,
 }
 
-/// What [`Core::apply`] did.
+/// What `Core::apply` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     BitcoinSubmitted(SubmitBitcoinOutcome),

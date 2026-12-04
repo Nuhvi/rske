@@ -21,6 +21,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod btc;
+mod clock;
 mod core;
 pub mod error;
 pub mod rsk;
@@ -36,6 +37,7 @@ pub use btc::{
     BtcFinalBlock, Coinbase, CoinbaseTag, CoinbaseTags, FinalizedCheckpoints, SubmitBitcoinOutcome,
     bip34_height, header_work,
 };
+pub use clock::{ClockMode, ClockModeKind, Clocked, Clockless};
 pub use core::{
     Action, CanonicalHeaders, Config, Core, CoreState, ForkState, Outcome, RskState, StoreConfig,
     StoredHeader, StoredHeaders,

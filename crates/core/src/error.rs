@@ -2,6 +2,8 @@ use bitcoin::Network;
 use bitcoin::block::BlockHash;
 use thiserror::Error;
 
+use crate::clock::ClockModeKind;
+
 /// Errors from the side-effect-free core.
 ///
 /// Everything here is deterministic given the store contents and the inputs:
@@ -68,6 +70,12 @@ pub enum Error {
 
     #[error("store was initialized for {stored}, not {opened}")]
     NetworkMismatch { stored: Network, opened: Network },
+
+    #[error("store was initialized in {stored:?} clock mode, not {opened:?}")]
+    ClockModeMismatch {
+        stored: ClockModeKind,
+        opened: ClockModeKind,
+    },
 
     #[error("network {0} is not supported; use mainnet, testnet3, or regtest")]
     UnsupportedNetwork(Network),

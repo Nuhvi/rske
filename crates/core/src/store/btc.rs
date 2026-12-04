@@ -18,6 +18,7 @@ use redb::{ReadableTable, TableDefinition, TypeName, Value, WriteTransaction};
 use super::{DIFFICULTY_PERIOD, Meta, ReadTxn, WriteTxn};
 use crate::Tag;
 use crate::btc::CoinbaseTag;
+use crate::clock::ClockModeKind;
 use crate::error::Error;
 
 /// Headers + cumulative work keyed by `(fork_id, height)`.
@@ -49,6 +50,9 @@ const META_CALLER_CLOCK_MARK: &str = "caller_clock_mark";
 const META_BEST_FORK: &str = "best_fork";
 const META_NEXT_FORK: &str = "next_fork";
 const META_NETWORK: &str = "network";
+/// The clock mode the store was initialized with. Missing on stores written
+/// before the mode was recorded; those are treated as clocked.
+const META_CLOCK_MODE: &str = "clock_mode";
 
 /// Open every Bitcoin table (once, when the store is created).
 pub(super) fn open_tables(txn: &WriteTransaction) -> Result<(), Error> {
@@ -487,6 +491,15 @@ macro_rules! btc_read_methods {
         pub(crate) fn coinbase_at(&self, height: u64) -> Result<Option<CoinbaseRow>, Error> {
             let table = self.txn.open_table(BTC_COINBASES)?;
             Ok(table.get(height)?.map(|v| v.value()))
+        }
+
+        /// The clock mode the store was initialized with, if recorded.
+        #[allow(dead_code)]
+        pub(crate) fn clock_mode(&self) -> Result<Option<ClockModeKind>, Error> {
+            let table = self.txn.open_table(BTC_META)?;
+            Ok(table
+                .get(META_CLOCK_MODE)?
+                .and_then(|value| value.value().as_text().and_then(ClockModeKind::parse)))
         }
 
         fn meta_u64(&self, key: &str) -> Result<Option<u64>, Error> {
@@ -1040,6 +1053,13 @@ impl WriteTxn {
     pub(crate) fn set_network(&self, network: Network) -> Result<(), Error> {
         let mut meta = self.txn.open_table(BTC_META)?;
         meta.insert(META_NETWORK, Meta::Text(network.to_string()))?;
+        Ok(())
+    }
+
+    /// Record the clock mode the store was initialized with.
+    pub(crate) fn set_clock_mode(&self, mode: ClockModeKind) -> Result<(), Error> {
+        let mut meta = self.txn.open_table(BTC_META)?;
+        meta.insert(META_CLOCK_MODE, Meta::Text(mode.as_str().to_owned()))?;
         Ok(())
     }
 

@@ -20,6 +20,7 @@ use rsk_consensus::validation::uncles::{
 };
 
 use crate::Core;
+use crate::clock::ClockMode;
 use crate::error::Error;
 use crate::store::{ReadTxn, WriteTxn};
 
@@ -146,7 +147,7 @@ pub struct EphemeralChainCheckpoint {
 
 // ── the tree on `Core` ──────────────────────────────────────────────────────
 
-impl Core {
+impl<M: ClockMode> Core<M> {
     /// Propose an RSK checkpoint block and mark it a root of the forest.
     ///
     /// The p2p layer only *finds* the candidate; the core checks it here: the
@@ -464,8 +465,8 @@ pub use window::{
     required_endorsements,
 };
 
-/// The public Rootstock mutators: thin wrappers over [`Core::apply`].
-impl Core {
+/// The public Rootstock mutators: thin wrappers over `Core::apply`.
+impl<M: ClockMode> Core<M> {
     /// Propose an RSK checkpoint block and mark it a root of the forest.
     pub fn propose_checkpoint(&self, entry: &RskEntry) -> Result<B256, Error> {
         match self.apply(crate::Action::ProposeCheckpoint { entry })? {
@@ -520,6 +521,8 @@ mod tests {
     use rsk_consensus::types::header::Header as RskHeader;
     use std::sync::Arc;
 
+    use crate::Clocked;
+
     /// A synthetic RSK header. No PoW — these tests exercise the tree/work
     /// layer, not consensus validation. `tag` makes otherwise-identical
     /// siblings distinct (a different timestamp).
@@ -563,12 +566,12 @@ mod tests {
         }
     }
 
-    fn core() -> Core {
+    fn core() -> Core<Clocked> {
         Core::in_memory(Network::Regtest).unwrap()
     }
 
     /// Store an unvalidated entry straight into the tree (bypassing consensus).
-    fn put(core: &Core, entry: &RskEntry) -> B256 {
+    fn put(core: &Core<Clocked>, entry: &RskEntry) -> B256 {
         let txn = core.store.write().unwrap();
         let hash = txn.rsk_put_entry(entry).unwrap();
         txn.commit().unwrap();
@@ -603,7 +606,7 @@ mod tests {
     /// A regtest chain with a usable Bitcoin tail: the trusted checkpoints at
     /// 0 and 2016, then
     /// easy headers up to 4032, so `btc_tail_work(2016) = work[2016..4032)`.
-    fn btc_with_tail() -> Core {
+    fn btc_with_tail() -> Core<Clocked> {
         let g0 = mine(BlockHash::all_zeros(), 1_600_000_000);
         let g2016 = mine(g0.block_hash(), 1_600_000_001);
         let core = Core::new(

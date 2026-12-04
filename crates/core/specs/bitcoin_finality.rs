@@ -45,7 +45,9 @@ use super::support::{
     mainnet_zero_bar_core, mine, mine_with_bits, testnet_spec_config,
 };
 use crate::btc::finality::{bar, estimated_work, margin_factor, median_hashrate};
-use crate::{Action, BtcFinalBlock, COINBASE_MATURITY, Core, DIFFICULTY_PERIOD, Error, Outcome};
+use crate::{
+    Action, BtcFinalBlock, COINBASE_MATURITY, Clockless, Core, DIFFICULTY_PERIOD, Error, Outcome,
+};
 
 // ══════════════════════════════════════════════════════════════════════════════
 // Scenario tests (FIN-00 to FIN-10)
@@ -175,6 +177,11 @@ fn grow_at(core: &Core, count: usize, now: u64, tag: u32) -> Vec<BitcoinHeader> 
 }
 
 /// Submit `count` headers above the tip with no clock: the block never moves.
+///
+/// This drives the low-level action from a clocked core so a scenario can build
+/// a chain before an explicit advance. The public clockless path is the
+/// separate [`Core<Clockless>`](crate::Core) type; a clocked core cannot be
+/// handed a clockless submission through the public API.
 fn grow_clockless(core: &Core, count: usize, tag: u32) -> Vec<BitcoinHeader> {
     let tip = canonical(core, core.tip_height().expect("read").expect("tip"));
     let run = extend(&tip, count, tag);
@@ -1463,20 +1470,35 @@ fn fin_10_a_long_chain_advances_to_the_depth_target() {
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 100);
 }
 
-/// FIN-10: a clockless submission never advances.
+/// FIN-10: a clockless core never advances the block.
 ///
-/// Scenario: No clock. The clockless batch and a later clockless batch after a
-/// clocked one both leave the block alone.
+/// Scenario: No clock. The clockless type has no clock to give, so a batch
+/// above the depth target leaves the block alone.
 #[test]
 fn fin_10_no_clock_does_not_advance() {
-    let core = zero_bar_core(2);
-    grow_clockless(&core, 10, 1);
-    assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT);
-    // A clockless submission after a clocked one does not move it either.
-    grow_at(&core, 10, clock_after(10), 1);
-    let moved = final_block(&core).height;
-    grow_clockless(&core, 5, 2);
-    assert_eq!(final_block(&core).height, moved);
+    let core = Core::<Clockless>::new_clockless(
+        mainnet_spec_config()
+            .with_bar_scale(0.0)
+            .with_final_confirmations(2)
+            .with_checkpoints(&[(CHECKPOINT_HEIGHT, checkpoint())]),
+    )
+    .expect("in-memory clockless store");
+
+    let run = extend(&checkpoint(), 10, 1);
+    let outcome = core
+        .submit_bitcoin_headers(&run)
+        .expect("clockless submission");
+    assert_eq!(outcome.accepted, 10);
+    assert_eq!(
+        core.btc_final_height().expect("read"),
+        Some(CHECKPOINT_HEIGHT),
+        "a clockless core must not advance the final block"
+    );
+
+    // The trusted advance is available in both modes: a clockless caller can
+    // still mark a stored block final explicitly.
+    let advanced = core.trust_best_chain().expect("trusted advance");
+    assert_eq!(advanced.height, CHECKPOINT_HEIGHT + 8);
 }
 
 /// FIN-10: a bar failure keeps the block and the submitted rows.

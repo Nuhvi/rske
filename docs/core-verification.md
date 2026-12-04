@@ -47,7 +47,7 @@ rule they touch, not above it.
 
 | Layer | Tool | Proves |
 |---|---|---|
-| 1. Scenario | `#[test]` and `Core::apply` | one requirement, at its boundaries |
+| 1. Scenario | `#[test]` and the typed `Core` methods | one requirement, at its boundaries |
 | 2. State machine | `proptest-state-machine` | sequences, against a reference model |
 | 3. Exhaustive search | a breadth-first driver | every reachable state in a small space |
 | 4. Mutation | `cargo-mutants` | that the tests constrain the code |
@@ -56,7 +56,8 @@ rule they touch, not above it.
 ## Layer 1: capability scenarios
 
 At least one `#[test]` per requirement. The test name carries the requirement
-ID, so a rename is a visible break. Every scenario calls `Core::apply(Action)`.
+ID, so a rename is a visible break. Every scenario calls the typed `Core`
+mutators, which build one `Action` and use the crate-visible `Core::apply`.
 Do not call a private helper, and do not disable a production validation flag.
 
 The permitted configuration seams are `Config::with_checkpoints`,
@@ -190,10 +191,10 @@ fn explore() {
 }
 ```
 
-`apply` maps one step to one `Action` and calls `Core::apply`. Replay from a
-fresh store costs one open and `path.len()` steps per node. Use this layer for a
-universe below about 10,000 states: fork choice, the 2/3 threshold, the sync
-tip.
+The typed mutators map one step to one `Action` and call `Core::apply`. Replay
+from a fresh store costs one open and `path.len()` steps per node. Use this
+layer for a universe below about 10,000 states: fork choice, the 2/3 threshold,
+the sync tip.
 
 Why not TLA+? The Rust reference model already is the transition relation, and
 it runs against the real store. A separate `.tla` file would model the model,
@@ -349,6 +350,13 @@ chain in one clocked batch and the advance runs once, at the batch tip.
 `grow_clockless` is the control: the same batch with no clock moves nothing.
 The advance runs in the submission's transaction, so a failed bar keeps the
 block and every stored header.
+
+The core is generic over its clock mode. A `Core<Clocked>` requires `now` on
+every Bitcoin header submission; a `Core<Clockless>` has no clock and never
+advances the final block. The store records the mode, so a clockless store
+cannot be reopened as clocked. `grow_clockless` is the low-level action used by
+the clocked scenarios to build a chain before an explicit advance; the public
+clockless path is the separate `Core<Clockless>` type.
 
 The fixture's anchor is an easy-target header, so the production bar scale of
 1.0 truncates to zero. `Config::with_bar_scale` moves the unrounded product

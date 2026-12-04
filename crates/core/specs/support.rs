@@ -26,7 +26,7 @@ use bitcoin::pow::{CompactTarget, Target, Work};
 use bitcoin::transaction::Transaction;
 
 use crate::store::Store;
-use crate::{Action, Config, Core, DIFFICULTY_PERIOD, Error, Outcome};
+use crate::{Action, Clocked, Config, Core, DIFFICULTY_PERIOD, Error, Outcome};
 
 /// The work of one header, computed from its target.
 ///
@@ -430,7 +430,11 @@ pub(super) fn core_from_history(config: Config, history: &History) -> Result<Cor
         txn.set_network(config.params.network)?;
         txn.commit()?;
     }
-    Ok(Core { store, config })
+    Ok(Core {
+        store,
+        config,
+        mode: Default::default(),
+    })
 }
 
 /// Test-only operations that reopen or reconfigure a seeded core.
@@ -438,12 +442,13 @@ pub(super) fn core_from_history(config: Config, history: &History) -> Result<Cor
 /// An inherent impl may live in any module of the crate that defines the type,
 /// so these methods stay with the specs instead of putting `#[cfg(test)]`
 /// methods on the production `Core`.
-impl Core {
+impl Core<Clocked> {
     /// Replace the open configuration and run the open path again.
     pub(super) fn reopen_with(self, config: Config) -> (Self, Result<(), Error>) {
         let next = Self {
             store: self.store,
             config,
+            mode: Default::default(),
         };
         let result = next.initialize_with_checkpoints();
         (next, result)

@@ -61,7 +61,10 @@ pub fn merge_mining_header(header: &RskHeader) -> Option<BitcoinHeader> {
 /// The canonical Bitcoin height a Rootstock header was built on — the anchor.
 /// `None` if the header carries no usable merge-mining header, or its anchor is
 /// not on the Bitcoin chain we hold.
-pub fn anchor_height(btc: &Core, header: &RskHeader) -> Result<Option<u64>, Error> {
+pub fn anchor_height<M: crate::ClockMode>(
+    btc: &Core<M>,
+    header: &RskHeader,
+) -> Result<Option<u64>, Error> {
     let Some(solution) = merge_mining_header(header) else {
         return Ok(None);
     };
