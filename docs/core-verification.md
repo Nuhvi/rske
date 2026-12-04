@@ -199,8 +199,7 @@ fn explore() {
 
 The typed mutators map one step to one `Action` and call `Core::apply`. Replay
 from a fresh store costs one open and `path.len()` steps per node. Use this
-layer for a universe below about 10,000 states: fork choice, the 2/3 threshold,
-the sync tip.
+layer for a universe below about 10,000 states: fork choice and the sync tip.
 
 Why not TLA+? The Rust reference model already is the transition relation, and
 it runs against the real store. A separate `.tla` file would model the model,
@@ -391,9 +390,9 @@ trusted advance that moves the block, and a trim.
 
 `crates/core/specs/rootstock_checkpoints.rs` runs
 `rsk_checkpoint_policy_matches_the_spec` over a synthetic mainnet-parameter
-Bitcoin tail. The machine proposes Rootstock roots, attempts a checkpoint and
-sets the sync tip; the invariants check the exact forest, root set, sync-tip
-resolution and GHOST work.
+Bitcoin tail. The machine proposes Rootstock roots and sets the sync tip; the
+invariants check the exact forest, root set, sync-tip resolution and GHOST
+work.
 
 ### Shared fixture
 
@@ -421,10 +420,6 @@ state machine transition, or an entry in this list.
 - The coinbase actions and the Rootstock actions inside the chain machine. They
   are covered outside this machine only. The coinbase prune on a best-fork
   switch has no test.
-- The Rootstock root header's work is not validated. `propose_checkpoint`
-  trusts the root's `difficulty`;
-  `r4_a_root_with_unvalidated_work_establishes_a_checkpoint` is ignored so the
-  gap stays visible.
 - One machine that interleaves Bitcoin and Rootstock actions. The Rootstock
   fixture opens its own Bitcoin tail, so the cross-capability seam is not
   covered.

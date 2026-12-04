@@ -6,8 +6,7 @@ Executable form:
 [`crates/core/specs/rootstock_checkpoints.rs`](../crates/core/specs/rootstock_checkpoints.rs)
 
 This document describes the Rootstock trust policy on top of a finalized Bitcoin
-tail. It covers `ProposeCheckpoint`, the checkpoint attempt triggered by an
-empty `ConnectRskHeaders`, and `SetRskSyncTip`.
+tail. It covers `ProposeCheckpoint` and `SetRskSyncTip`.
 
 ## Scope
 
@@ -15,7 +14,6 @@ In scope:
 
 - accepting a proposed RSK root only when its merge-mining anchor is canonical
   Bitcoin inside the finalized tail,
-- the strict 2/3 work threshold and heaviest-root selection,
 - GHOST subtree work over the staged forest,
 - recording and resolving the sync tip.
 
@@ -40,9 +38,7 @@ Out of scope:
 
 - **A1 — propose(i).** Validate entry `i`'s anchor and, if accepted, store it
   and mark it a root.
-- **A2 — attempt.** Connect an empty batch; this runs the checkpoint attempt
-  without changing the tree.
-- **A3 — sync(i).** Record entry `i`'s hash as the sync tip.
+- **A2 — sync(i).** Record entry `i`'s hash as the sync tip.
 
 ## 3. Requirements
 
@@ -57,29 +53,18 @@ tip unchanged.
 entries; the root set is exactly the set of accepted proposals; a root is also a
 stored header.
 
-**R4 — strict threshold.** The checkpoint attempt reports a checkpoint iff at
-least one root's GHOST subtree work satisfies
-`work * 3 > tail_work * 2`. Equality does not clear the bar.
-
-**R5 — heaviest clearing root.** When a checkpoint is reported, it is the
-clearing root with the greatest subtree work. Its number, work, `tail_start` and
-`btc_tail_work` match the store.
-
-**R6 — GHOST work.** A root's subtree work is the sum of each block's own work
+**R4 — GHOST work.** A root's subtree work is the sum of each block's own work
 (`difficulty + included uncle difficulty`) over the root and every stored
 descendant. A parent's subtree work is strictly greater than each child's.
 
-**R7 — sync tip.** The recorded sync-tip hash is exactly the last one written.
+**R5 — sync tip.** The recorded sync-tip hash is exactly the last one written.
 It resolves to `(hash, number)` iff that header is stored.
-
-**R8 — attempt is read-only.** An attempt changes no forest, root or sync-tip
-state.
 
 ## 4. How the executable spec is organised
 
-`rsk_checkpoint_policy_matches_the_spec` walks `propose` (7 entries),
-`attempt` and `sync` (7 entries) over a synthetic mainnet-parameter Bitcoin
-tail (relaxed proof-of-work limit and a zero bar):
+`rsk_checkpoint_policy_matches_the_spec` walks `propose` (7 entries) and
+`sync` (7 entries) over a synthetic mainnet-parameter Bitcoin tail (relaxed
+proof-of-work limit and a zero bar):
 
 ```text
 A(0) anchored at 2016, work 2000

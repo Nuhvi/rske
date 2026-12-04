@@ -44,9 +44,9 @@ pub use core::{
 };
 pub use error::Error;
 pub use rsk::{
-    EphemeralChainCheckpoint, FIVE_SIGMA_ALPHA, HeaderRef, RootScore, RskEntry, RskHeadersBack,
-    RskSubmitOutcome, Scoreboard, Share, WORK_EQUIVALENT_BLOCKS, min_tags_for_fraud_proof,
-    oldest_checkpoint, required_endorsements, score,
+    FIVE_SIGMA_ALPHA, HeaderRef, RootScore, RskEntry, RskHeadersBack, RskSubmitOutcome, Scoreboard,
+    Share, WORK_EQUIVALENT_BLOCKS, min_tags_for_fraud_proof, oldest_checkpoint,
+    required_endorsements, score,
 };
 pub use rsk_consensus::validation::merged_mining::Tag;
 pub use store::DIFFICULTY_PERIOD;

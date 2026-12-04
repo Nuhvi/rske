@@ -427,26 +427,6 @@ impl<M: ClockMode> Core<M> {
             .map(|mark| (mark / DIFFICULTY_PERIOD) * DIFFICULTY_PERIOD))
     }
 
-    /// The work of the first difficulty period after `tail_start`:
-    /// `work[tail_start .. tail_start + DIFFICULTY_PERIOD)`, or `None` if that
-    /// period is not stored. Rootstock's tail work is measured against 2/3 of
-    /// this. `tail_start` is a checkpoint ([`Core::finalized_checkpoint`]), then
-    /// one period at a time back from it.
-    pub fn btc_tail_work(&self, tail_start: u64) -> Result<Option<Work>, Error> {
-        let txn = self.store.read()?;
-        let Some(best) = txn.best_fork()? else {
-            return Ok(None);
-        };
-        let end_height = tail_start.saturating_add(DIFFICULTY_PERIOD);
-        let (Some(begin), Some(end)) = (
-            txn.work_at(best, tail_start)?,
-            txn.work_at(best, end_height)?,
-        ) else {
-            return Ok(None);
-        };
-        Ok(Some(end - begin))
-    }
-
     /// The **Bitcoin period boundaries** at or below the finality mark, in
     /// height order (height `0` first).
     ///
@@ -1496,16 +1476,6 @@ mod tests {
     /// synthetic tests use.
     const EASY_BITS: u32 = 0x207f_ffff;
 
-    /// Targets with per-block work exactly 20 and 22 (a 1.1x difficulty step).
-    ///
-    /// `Target::to_work` is an integer division (`2^256 / (target + 1)`), so
-    /// near the top of the target range only whole multiples of `EASY_BITS`'s
-    /// work of 2 are reachable (`0x207effff` also floors to 2). Starting from a
-    /// larger base gives finer steps while still passing about one hash in 20,
-    /// so mining stays instant.
-    const WORK20_BITS: u32 = 0x200c_cccc;
-    const WORK22_BITS: u32 = 0x200b_a2e8;
-
     /// Mine a header on top of `prev` with an explicit timestamp and target.
     fn mine_at(prev: BlockHash, time: u32, bits: u32) -> BitcoinHeader {
         let target = CompactTarget::from_consensus(bits);
@@ -1932,12 +1902,6 @@ mod tests {
             "the depth names the block at tip - 100"
         );
 
-        // The tail work is the first period after the checkpoint.
-        let expected = chain.chainwork_at(2 * DIFFICULTY_PERIOD)?.unwrap()
-            - chain.chainwork_at(DIFFICULTY_PERIOD)?.unwrap();
-        assert_eq!(chain.btc_tail_work(DIFFICULTY_PERIOD)?, Some(expected));
-        assert!(expected > Work::from_be_bytes([0; 32]));
-
         // The block move keeps the canonical headers.
         assert!(chain.header_at(1)?.is_some());
         assert!(chain.header_at(DIFFICULTY_PERIOD)?.is_some());
@@ -2353,8 +2317,6 @@ mod tests {
         Ok(())
     }
 
-    // ── btc tail work tests ─────────────────────────────────────────────────
-
     /// Regtest enforces the expected-bits check: a header that changes the
     /// target inside a period is refused.
     #[test]
@@ -2395,77 +2357,6 @@ mod tests {
         // Without a gap, the next header carries the last normal bits.
         let normal = mine_at(min.block_hash(), min.time + 1, 0x207f_fffe);
         assert_eq!(chain.submit_bitcoin_headers(&[normal], NOW)?.accepted, 1);
-        Ok(())
-    }
-
-    /// The work is computed on the fly for the given tail start; without
-    /// checkpoints, there is nothing to compute.
-    #[test]
-    fn btc_tail_work_none_without_checkpoints() -> eyre::Result<()> {
-        let chain = Core::new(crate::Config::in_memory(Network::Regtest).with_checkpoints(&[]))?;
-        assert_eq!(chain.btc_final_height()?, None);
-        assert_eq!(chain.btc_tail_work(0)?, None);
-        Ok(())
-    }
-
-    /// With less than a full period above the start there is no first period to
-    /// measure.
-    #[test]
-    fn btc_tail_work_none_before_a_full_period() -> eyre::Result<()> {
-        let chain = initialized();
-        assert_eq!(chain.btc_final_height()?.unwrap(), 0);
-
-        // 100 blocks is less than a period: work[0 .. 2016) is not stored.
-        let run = easy_chain(&canonical(&chain, 0), 100, 1);
-        chain.submit_bitcoin_headers(&run, NOW)?;
-        assert_eq!(chain.btc_final_height()?.unwrap(), 0, "no finalize yet");
-        assert_eq!(chain.btc_tail_work(0)?, None);
-        Ok(())
-    }
-
-    /// After two full periods + 100 blocks the tail work at 2016 is the work of
-    /// the first period after it, [2016 .. 4032).
-    #[test]
-    fn btc_tail_work_is_the_first_tail_period() -> eyre::Result<()> {
-        let chain = initialized();
-        let parent = canonical(&chain, 0);
-        let n = 2 * DIFFICULTY_PERIOD as usize + 100;
-        let run = mine_chain_from(&parent, n, EASY_BITS, 1);
-        chain.submit_bitcoin_headers(&run, NOW)?;
-
-        assert_eq!(chain.btc_final_height()?.unwrap(), 2 * DIFFICULTY_PERIOD);
-        let window = chain.chainwork_at(2 * DIFFICULTY_PERIOD)?.unwrap()
-            - chain.chainwork_at(DIFFICULTY_PERIOD)?.unwrap();
-        assert_eq!(chain.btc_tail_work(DIFFICULTY_PERIOD)?, Some(window));
-        assert!(window > chain.chainwork_at(0)?.unwrap());
-        Ok(())
-    }
-
-    /// The work is the first period *after* the tail start, at that period's own
-    /// difficulty — not the (heavier) period before it. With a drop to work 20
-    /// after the boundary, it is 2016 * 20, below the preceding ~2015 * 22.
-    #[test]
-    fn btc_tail_work_uses_the_period_after_the_start() -> eyre::Result<()> {
-        let g0 = mine_at(BlockHash::all_zeros(), BASE_TIME, WORK22_BITS);
-        let g2016 = mine_at(g0.block_hash(), BASE_TIME + 1, WORK20_BITS);
-        let chain = initialized_with(Network::Regtest, &[(0, g0), (DIFFICULTY_PERIOD, g2016)]);
-        let period = DIFFICULTY_PERIOD as usize;
-
-        let now = g2016.time as u64 + 1_000 * finality::TARGET_BLOCK_SECONDS;
-        let tail_needed = (period * 22).div_ceil(20);
-        let tail = mine_chain_from(&g2016, tail_needed, WORK20_BITS, 1);
-        chain.submit_bitcoin_headers(&tail, now)?;
-
-        assert_eq!(
-            chain.btc_final_height()?.unwrap(),
-            (period + tail_needed) as u64 - finality::COINBASE_MATURITY
-        );
-        let after = chain.chainwork_at(2 * DIFFICULTY_PERIOD)?.unwrap()
-            - chain.chainwork_at(DIFFICULTY_PERIOD)?.unwrap();
-        let before =
-            chain.chainwork_at(DIFFICULTY_PERIOD)?.unwrap() - chain.chainwork_at(0)?.unwrap();
-        assert_eq!(chain.btc_tail_work(DIFFICULTY_PERIOD)?, Some(after));
-        assert!(after < before, "the drop makes the after-period lighter");
         Ok(())
     }
 

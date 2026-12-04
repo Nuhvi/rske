@@ -1,5 +1,5 @@
 //! The pure Rootstock checkpoint rules: where a trusted RSK checkpoint block
-//! is, and when a Rootstock tail has enough work to trust one.
+//! is.
 //!
 //! "Checkpoint" here is the **RSK checkpoint** — a trusted Rootstock block, an
 //! *ephemeral chain* checkpoint. It is not a Bitcoin period boundary, not a CPV
@@ -20,28 +20,18 @@
 //!
 //! An RSK checkpoint is a canonical Rootstock block whose **own** anchor is inside
 //! the trusted, finalized Bitcoin range `[B, mark]` — at or after the last
-//! finalized checkpoint `B`, and at or below the finality mark. The tail is
-//! trusted once the work built on the checkpoint (GHOST-weighted, see
-//! [`crate::rsk`]) exceeds `2/3` of the Bitcoin tail's work.
+//! finalized checkpoint `B`, and at or below the finality mark.
 //!
 //! These are *ephemeral chain* checkpoints — trusted places to start syncing
 //! from — and must not be confused with the hardcoded Rootstock checkpoints
 //! that mark hardfork activation (nor with the Bitcoin period boundaries in
 //! [`crate::btc::finality`]).
 
-use alloy_primitives::U256;
 use bitcoin::block::Header as BitcoinHeader;
 use rsk_consensus::Header as RskHeader;
 
 use crate::Core;
 use crate::error::Error;
-
-/// The trust threshold, `2/3`: the Rootstock tail's work must exceed
-/// `CHECKPOINT_THRESHOLD_NUM / CHECKPOINT_THRESHOLD_DEN` of the Bitcoin tail's
-/// work. Kept as a fraction so the comparison stays exact in integer
-/// arithmetic.
-pub const CHECKPOINT_THRESHOLD_NUM: u64 = 2;
-pub const CHECKPOINT_THRESHOLD_DEN: u64 = 3;
 
 /// The embedded merge-mining solution header of a Rootstock header, decoded.
 /// `None` if it is absent or not a decodable 80-byte Bitcoin header.
@@ -73,16 +63,10 @@ pub fn in_tail(anchor: u64, btc_tail_start: u64, btc_mark: u64) -> bool {
     anchor >= btc_tail_start && anchor <= btc_mark
 }
 
-/// The trust rule: the Rootstock tail's work exceeds `2/3` of the Bitcoin
-/// tail's work. (Strict `>`, so a tie is not trusted.)
-pub fn clears_threshold(rsk_work: U256, btc_tail_work: U256) -> bool {
-    rsk_work * U256::from(CHECKPOINT_THRESHOLD_DEN)
-        > btc_tail_work * U256::from(CHECKPOINT_THRESHOLD_NUM)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::U256;
     use bitcoin::Network;
     use bitcoin::block::{BlockHash, Version};
     use bitcoin::consensus::Encodable;
@@ -182,13 +166,5 @@ mod tests {
         // Anchored on an unknown Bitcoin block.
         let header = rsk(BlockHash::all_zeros(), 5_000_001, 10);
         assert_eq!(anchor_height(&chain, &header).unwrap(), None);
-    }
-
-    #[test]
-    fn trust_needs_more_than_two_thirds() {
-        assert!(clears_threshold(U256::from(100), U256::from(100)));
-        assert!(!clears_threshold(U256::from(66), U256::from(100)));
-        assert!(clears_threshold(U256::from(67), U256::from(100)));
-        assert!(!clears_threshold(U256::from(0), U256::from(0)));
     }
 }

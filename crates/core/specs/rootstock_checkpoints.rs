@@ -23,7 +23,7 @@ use super::support::{
     CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EASY_BITS, History, core_from_history, mainnet_spec_config,
     mainnet_zero_bar_core, mine,
 };
-use crate::{Action, Core, EphemeralChainCheckpoint, Error, Outcome, RskEntry};
+use crate::{Action, Core, Error, Outcome, RskEntry};
 
 const BASE_TIME: u32 = 1_600_000_000;
 
@@ -146,8 +146,6 @@ struct RskFixture {
     core: Core,
     entries: Vec<RskFixtureEntry>,
     info: Vec<RskEntryInfo>,
-    tail_work: U256,
-    tail_start: u64,
 }
 
 fn rsk_fixture() -> &'static RskFixture {
@@ -197,29 +195,12 @@ fn rsk_fixture() -> &'static RskFixture {
             })
             .collect();
 
-        let tail_work = U256::from_be_slice(
-            &core
-                .btc_tail_work(tail_start)
-                .expect("read")
-                .expect("a full tail period")
-                .to_be_bytes(),
-        );
-
         RskFixture {
             core,
             entries,
             info,
-            tail_work,
-            tail_start,
         }
     })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RskCheckpoint {
-    hash: [u8; 32],
-    number: u64,
-    work: U256,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,7 +208,6 @@ enum RskPrediction {
     Noop,
     Proposed,
     Refused,
-    Attempt(Option<RskCheckpoint>),
     Synced,
 }
 
@@ -241,18 +221,11 @@ struct RskModel {
     /// child before its parent leaves it unlinked; the model must do the same.
     children: HashMap<[u8; 32], Vec<[u8; 32]>>,
     sync: Option<[u8; 32]>,
-    tail_work: U256,
     last: RskPrediction,
 }
 
 impl RskModel {
-    fn sorted_roots(&self) -> Vec<[u8; 32]> {
-        let mut roots: Vec<_> = self.roots.iter().copied().collect();
-        roots.sort_unstable();
-        roots
-    }
-
-    // R6: subtree work is the root plus every stored descendant.
+    // R4: subtree work is the root plus every stored descendant.
     fn subtree_work(&self, root: [u8; 32]) -> U256 {
         let mut total = U256::ZERO;
         let mut stack = vec![root];
@@ -271,50 +244,6 @@ impl RskModel {
         total
     }
 
-    // R4/R5: strict 2/3, then the heaviest clearing root.
-    fn clearing_root(&self) -> Option<RskCheckpoint> {
-        let mut best: Option<RskCheckpoint> = None;
-        for root in self.sorted_roots() {
-            let work = self.subtree_work(root);
-            if work * U256::from(3u64) <= self.tail_work * U256::from(2u64) {
-                continue;
-            }
-            if best.as_ref().is_none_or(|best| work > best.work) {
-                let entry = self
-                    .info
-                    .iter()
-                    .find(|entry| entry.hash == root)
-                    .expect("roots are known headers");
-                best = Some(RskCheckpoint {
-                    hash: root,
-                    number: entry.number,
-                    work,
-                });
-            }
-        }
-        best
-    }
-
-    fn heaviest_root(&self) -> Option<RskCheckpoint> {
-        let mut best: Option<RskCheckpoint> = None;
-        for root in self.sorted_roots() {
-            let work = self.subtree_work(root);
-            if best.as_ref().is_none_or(|best| work > best.work) {
-                let entry = self
-                    .info
-                    .iter()
-                    .find(|entry| entry.hash == root)
-                    .expect("roots are known headers");
-                best = Some(RskCheckpoint {
-                    hash: root,
-                    number: entry.number,
-                    work,
-                });
-            }
-        }
-        best
-    }
-
     fn resolve_sync(&self) -> Option<([u8; 32], u64)> {
         let hash = self.sync?;
         let entry = self
@@ -328,7 +257,6 @@ impl RskModel {
 #[derive(Clone, Debug)]
 enum RskTransition {
     Propose(usize),
-    Attempt,
     Sync(usize),
 }
 
@@ -346,7 +274,6 @@ impl ReferenceStateMachine for RskMachine {
             roots: HashSet::new(),
             children: HashMap::new(),
             sync: None,
-            tail_work: fixture.tail_work,
             last: RskPrediction::Noop,
         })
         .boxed()
@@ -356,7 +283,6 @@ impl ReferenceStateMachine for RskMachine {
         let count = state.info.len();
         prop_oneof![
             (0..count).prop_map(RskTransition::Propose),
-            Just(RskTransition::Attempt),
             (0..count).prop_map(RskTransition::Sync),
         ]
         .boxed()
@@ -380,11 +306,6 @@ impl ReferenceStateMachine for RskMachine {
                 } else {
                     state.last = RskPrediction::Refused;
                 }
-            }
-            // R4: predict the attempt from the model's forest.
-            RskTransition::Attempt => {
-                let checkpoint = state.clearing_root();
-                state.last = RskPrediction::Attempt(checkpoint);
             }
             RskTransition::Sync(index) => {
                 state.sync = Some(state.info[*index].hash);
@@ -421,7 +342,6 @@ impl StateMachineTest for RskMachine {
                 let entry = fixture.entries[*index].to_entry();
                 sut.core.apply(Action::ProposeCheckpoint { entry: &entry })
             }
-            RskTransition::Attempt => sut.core.apply(Action::SubmitRskHeaders { entries: &[] }),
             RskTransition::Sync(index) => sut.core.apply(Action::SetRskSyncTip {
                 hash: B256::from(fixture.entries[*index].hash()),
             }),
@@ -441,34 +361,6 @@ impl StateMachineTest for RskMachine {
             // R2: refusal is atomic.
             (RskPrediction::Refused, RskTransition::Propose(_), Err(_)) => {
                 assert_eq!(before, after, "a refused proposal changed the forest");
-            }
-            (
-                RskPrediction::Attempt(None),
-                RskTransition::Attempt,
-                Ok(Outcome::RskSubmitted(outcome)),
-            ) => {
-                // R8: an attempt is read-only.
-                assert_eq!(outcome.accepted, 0);
-                assert!(outcome.checkpoint.is_none(), "model expected no checkpoint");
-                assert_eq!(before, after, "an attempt mutated state");
-            }
-            (
-                RskPrediction::Attempt(Some(expected)),
-                RskTransition::Attempt,
-                Ok(Outcome::RskSubmitted(outcome)),
-            ) => {
-                assert_eq!(outcome.accepted, 0);
-                assert_eq!(
-                    outcome.checkpoint,
-                    Some(EphemeralChainCheckpoint {
-                        hash: B256::from(expected.hash),
-                        number: expected.number,
-                        work: expected.work,
-                        btc_tail_work: fixture.tail_work,
-                        tail_start: fixture.tail_start,
-                    })
-                );
-                assert_eq!(before, after, "an attempt mutated state");
             }
             (RskPrediction::Synced, RskTransition::Sync(index), Ok(Outcome::SyncTipSet)) => {
                 assert_eq!(
@@ -497,11 +389,11 @@ impl StateMachineTest for RskMachine {
         roots.sort_unstable();
         assert_eq!(state.rootstock.roots, roots, "root set diverged");
 
-        // R7: the sync tip is recorded and resolves iff stored.
+        // R5: the sync tip is recorded and resolves iff stored.
         assert_eq!(state.rootstock.sync_tip, model.sync);
         assert_eq!(state.rootstock.sync_tip_header, model.resolve_sync());
 
-        // R6: GHOST work agrees with the store.
+        // R4: GHOST work agrees with the store.
         for root in &state.rootstock.roots {
             let entry = model
                 .info
@@ -525,15 +417,6 @@ impl StateMachineTest for RskMachine {
                 );
             }
         }
-
-        assert_eq!(
-            sut.core
-                .rsk_best_checkpoint()
-                .expect("read")
-                .map(|(hash, work)| (hash.0, work)),
-            model.heaviest_root().map(|root| (root.hash, root.work)),
-            "the heaviest root diverged"
-        );
     }
 }
 
@@ -598,37 +481,6 @@ fn r1_a_stale_ancestor_anchor_is_refused() {
     );
 }
 
-/// R4 known gap: the root header's work is not validated.
-///
-/// `propose_checkpoint` checks the merge-mining anchor but stores the root's
-/// `difficulty` as its work. The checkpoint attempt then trusts that number.
-/// A root with an arbitrary difficulty and a canonical anchor therefore
-/// establishes a checkpoint without any proof of work. This test pins the
-/// current behaviour so the gap is visible; it is ignored until the root header
-/// is validated (or its work is excluded until it is).
-#[test]
-#[ignore = "known gap: propose_checkpoint trusts the root header's difficulty"]
-fn r4_a_root_with_unvalidated_work_establishes_a_checkpoint() {
-    let core = btc_with_tail();
-    let anchor = core
-        .header_at(2500)
-        .expect("read")
-        .expect("a canonical tail block")
-        .block_hash();
-    let mut entry = rsk_entry(5_000_000, B256::ZERO, anchor, 10, 0);
-    entry.header.difficulty = U256::MAX / U256::from(4u64);
-
-    let root = core
-        .propose_checkpoint(&entry.to_entry())
-        .expect("the canonical anchor is accepted");
-    let out = core.submit_rsk_headers(&[]).expect("checkpoint attempt");
-    assert_eq!(
-        out.checkpoint.map(|checkpoint| checkpoint.hash),
-        Some(root),
-        "a root with unvalidated work becomes a trusted checkpoint"
-    );
-}
-
 /// The failure seeds for the Rootstock checkpoint machine.
 ///
 /// `proptest` cannot derive the path here. It looks for `lib.rs` next to the
@@ -646,9 +498,9 @@ prop_state_machine! {
         .. ProptestConfig::default()
     })]
 
-    /// Proposals, checkpoint attempts and sync-tip writes over a synthetic
-    /// mainnet-parameter Bitcoin tail must leave the forest, roots and sync tip
-    /// exactly as the model predicts.
+    /// Proposals and sync-tip writes over a synthetic mainnet-parameter
+    /// Bitcoin tail must leave the forest, roots and sync tip exactly as the
+    /// model predicts.
     #[test]
     fn rsk_checkpoint_policy_matches_the_spec(sequential 1..24 => RskMachine);
 }

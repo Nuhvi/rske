@@ -5,12 +5,13 @@
 //! follows rskj's rule — a block's own contribution is `difficulty + Σ(included
 //! uncle difficulty)` — and the tree is weighted by **GHOST**: a block's weight
 //! is the sum over its whole subtree, so side branches count, not just the one
-//! chain. A tree is trusted once its work exceeds `2/3` of the Bitcoin tail's
-//! work (see [`crate::rsk::checkpoint`]).
+//! chain.
 
 pub mod checkpoint;
 
-use alloy_primitives::{B256, U256};
+use alloy_primitives::B256;
+#[cfg(test)]
+use alloy_primitives::U256;
 use bitcoin::Network;
 use rsk_consensus::Header;
 use rsk_consensus::types::block::Block;
@@ -123,26 +124,6 @@ impl Iterator for RskHeadersBack {
 pub struct RskSubmitOutcome {
     /// Headers newly accepted.
     pub accepted: usize,
-    /// The checkpoint this batch established, if any: a proposed checkpoint
-    /// whose tree first cleared the trust threshold.
-    pub checkpoint: Option<EphemeralChainCheckpoint>,
-}
-
-/// A trusted place to start syncing from: a proposed **RSK checkpoint** — a
-/// Rootstock block whose tree carries more than `2/3` of the Bitcoin tail's
-/// work. Not a Bitcoin period boundary, and not a CPV sample.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EphemeralChainCheckpoint {
-    /// The Rootstock block hash of the checkpoint.
-    pub hash: B256,
-    /// Its Rootstock block number.
-    pub number: u64,
-    /// The GHOST work of its tree.
-    pub work: U256,
-    /// The Bitcoin tail work it was measured against.
-    pub btc_tail_work: U256,
-    /// The Bitcoin tail start the measurement used.
-    pub tail_start: u64,
 }
 
 // ── the tree on `Core` ──────────────────────────────────────────────────────
@@ -189,13 +170,11 @@ impl<M: ClockMode> Core<M> {
     /// including block's ancestors) against a store-backed [`AncestorSource`].
     ///
     /// Batches are incremental — feed them as they arrive, ascending, each
-    /// parent already stored. After storing, the call attempts to establish a
-    /// checkpoint and reports it in [`RskSubmitOutcome::checkpoint`].
+    /// parent already stored.
     pub(crate) fn submit_rsk_headers_impl(
         &self,
         entries: &[RskEntry],
     ) -> Result<RskSubmitOutcome, Error> {
-        let tail = self.checkpoint_tail()?;
         let txn = self.store.write()?;
         let verifier = HeaderVerifier::default_rsk(self.config.rsk_chain.clone());
         let mut accepted = 0usize;
@@ -204,17 +183,8 @@ impl<M: ClockMode> Core<M> {
             txn.rsk_put_entry(entry)?;
             accepted += 1;
         }
-        let checkpoint = match tail {
-            Some((tail_start, btc_tail_work)) => {
-                attempt_checkpoint(&txn, tail_start, btc_tail_work)?
-            }
-            None => None,
-        };
         txn.commit()?;
-        Ok(RskSubmitOutcome {
-            accepted,
-            checkpoint,
-        })
+        Ok(RskSubmitOutcome { accepted })
     }
 
     /// Validate and store an ascending run of RSK headers **without their uncle
@@ -227,9 +197,8 @@ impl<M: ClockMode> Core<M> {
     /// the plain `BlockHeaders` response carries headers alone.
     ///
     /// Because the stored entries have no uncle lists, their cumulative
-    /// difficulty understates the true chain and this call deliberately never
-    /// establishes a checkpoint. Use [`Core::submit_rsk_headers`] once bodies
-    /// are available.
+    /// difficulty understates the true chain. Use [`Core::submit_rsk_headers`]
+    /// once bodies are available.
     pub(crate) fn submit_rsk_headers_without_uncles_impl(
         &self,
         entries: &[RskEntry],
@@ -243,10 +212,7 @@ impl<M: ClockMode> Core<M> {
             accepted += 1;
         }
         txn.commit()?;
-        Ok(RskSubmitOutcome {
-            accepted,
-            checkpoint: None,
-        })
+        Ok(RskSubmitOutcome { accepted })
     }
 
     /// Stream RSK headers backwards from a stored tip, newest-first, stopping
@@ -281,18 +247,6 @@ impl<M: ClockMode> Core<M> {
         txn.commit()
     }
 
-    /// The Bitcoin tail a checkpoint is measured against: `(tail_start, its
-    /// work)`, or `None` while no tail work is stored yet.
-    fn checkpoint_tail(&self) -> Result<Option<(u64, U256)>, Error> {
-        let Some(tail_start) = self.finalized_checkpoint()? else {
-            return Ok(None);
-        };
-        let Some(work) = self.btc_tail_work(tail_start)? else {
-            return Ok(None);
-        };
-        Ok(Some((tail_start, U256::from_be_slice(&work.to_be_bytes()))))
-    }
-
     /// GHOST weight of the subtree rooted at `root`: the sum of each block's own
     /// work (`difficulty + included uncle difficulty`) over `root` and every
     /// descendant.
@@ -300,50 +254,6 @@ impl<M: ClockMode> Core<M> {
     pub fn rsk_subtree_work(&self, root: &B256) -> Result<U256, Error> {
         self.store.read()?.rsk_subtree_work(root.as_slice())
     }
-
-    /// The root with the heaviest subtree, if any.
-    #[cfg(test)]
-    pub fn rsk_best_checkpoint(&self) -> Result<Option<(B256, U256)>, Error> {
-        let txn = self.store.read()?;
-        let mut best: Option<(B256, U256)> = None;
-        for root in txn.rsk_roots()? {
-            let work = txn.rsk_subtree_work(&root)?;
-            if best.as_ref().is_none_or(|(_, w)| work > *w) {
-                best = Some((B256::from(root), work));
-            }
-        }
-        Ok(best)
-    }
-}
-
-/// The RSK checkpoint attempt: among the proposed roots, the heaviest whose
-/// tree clears `2/3` of the Bitcoin tail's work. `None` if none does.
-fn attempt_checkpoint(
-    txn: &WriteTxn,
-    tail_start: u64,
-    btc_tail_work: U256,
-) -> Result<Option<EphemeralChainCheckpoint>, Error> {
-    let mut best: Option<EphemeralChainCheckpoint> = None;
-    for root in txn.rsk_roots()? {
-        let work = txn.rsk_subtree_work(&root)?;
-        if !checkpoint::clears_threshold(work, btc_tail_work) {
-            continue;
-        }
-        let Some(block) = txn.rsk_block(&root)? else {
-            continue;
-        };
-        let candidate = EphemeralChainCheckpoint {
-            hash: B256::from(root),
-            number: block.number,
-            work,
-            btc_tail_work,
-            tail_start,
-        };
-        if best.is_none_or(|b| candidate.work > b.work) {
-            best = Some(candidate);
-        }
-    }
-    Ok(best)
 }
 
 /// Validate one entry: commitment, header rules against its parent, and the
@@ -605,8 +515,7 @@ mod tests {
     }
 
     /// A regtest chain with a usable Bitcoin tail: the trusted checkpoints at
-    /// 0 and 2016, then
-    /// easy headers up to 4032, so `btc_tail_work(2016) = work[2016..4032)`.
+    /// 0 and 2016, then easy headers up to 4032, so the finality mark is 3932.
     fn btc_with_tail() -> Core<Clocked> {
         let g0 = mine(BlockHash::all_zeros(), 1_600_000_000);
         let g2016 = mine(g0.block_hash(), 1_600_000_001);
@@ -694,23 +603,6 @@ mod tests {
     }
 
     #[test]
-    fn checkpoints_are_ranked_by_subtree_work() {
-        let core = core();
-        let small = put(&core, &entry(0, B256::ZERO, 10, 0));
-        let big = put(&core, &entry(100, B256::ZERO, 1000, 0));
-        {
-            let txn = core.store.write().unwrap();
-            txn.rsk_put_root(small.as_slice()).unwrap();
-            txn.rsk_put_root(big.as_slice()).unwrap();
-            txn.commit().unwrap();
-        }
-
-        let (best, work) = core.rsk_best_checkpoint().unwrap().unwrap();
-        assert_eq!(best, big);
-        assert_eq!(work, U256::from(1000));
-    }
-
-    #[test]
     fn connect_rejects_a_mismatched_uncle_list() {
         let core = core();
         let f = put(&core, &entry(0, B256::ZERO, 100, 0));
@@ -720,58 +612,6 @@ mod tests {
         bad.header.uncle_count = 1;
         let err = core.submit_rsk_headers(&[bad]).unwrap_err();
         assert!(matches!(err, Error::Rootstock(_)), "got {err:?}");
-    }
-
-    #[test]
-    fn the_attempt_trusts_the_heaviest_qualifying_tree() {
-        let core = core();
-        let light = put(&core, &entry(0, B256::ZERO, 10, 0));
-        let heavy = put(&core, &entry(0, B256::ZERO, 100, 1));
-        put(&core, &entry(1, heavy, 50, 0));
-        {
-            let txn = core.store.write().unwrap();
-            txn.rsk_put_root(light.as_slice()).unwrap();
-            txn.rsk_put_root(heavy.as_slice()).unwrap();
-            txn.commit().unwrap();
-        }
-
-        // light = 10, heavy = 150; 2/3 of 100 is ~67, so only `heavy` qualifies.
-        let txn = core.store.write().unwrap();
-        let cp = attempt_checkpoint(&txn, 2016, U256::from(100))
-            .unwrap()
-            .expect("a checkpoint");
-        assert_eq!(cp.hash, heavy);
-        assert_eq!(cp.number, 0);
-        assert_eq!(cp.work, U256::from(150));
-        assert_eq!(cp.tail_start, 2016);
-
-        // 2/3 of 300 is 200: nothing qualifies.
-        assert!(
-            attempt_checkpoint(&txn, 2016, U256::from(300))
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn submit_rsk_headers_reports_an_established_checkpoint() {
-        let core = btc_with_tail();
-        assert_eq!(core.finalized_checkpoint().unwrap(), Some(2016));
-
-        // A single, very heavy root clears 2/3 of the (easy-target) tail work.
-        let f = put(&core, &entry(0, B256::ZERO, u64::MAX, 0));
-        {
-            let txn = core.store.write().unwrap();
-            txn.rsk_put_root(f.as_slice()).unwrap();
-            txn.commit().unwrap();
-        }
-
-        let out = core.submit_rsk_headers(&[]).unwrap();
-        assert_eq!(out.accepted, 0);
-        let cp = out.checkpoint.expect("a checkpoint");
-        assert_eq!(cp.hash, f);
-        assert_eq!(cp.tail_start, 2016);
-        assert_eq!(cp.work, U256::from(u64::MAX));
     }
 
     #[test]
@@ -816,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn connect_without_uncles_stages_the_header_and_skips_the_checkpoint() {
+    fn connect_without_uncles_stages_the_header() {
         let core = Core::in_memory(Network::Bitcoin).unwrap();
         let root = put(&core, &entry(0, B256::ZERO, 100, 0));
         let mut child = entry(1, root, 7_000_000_000_000_000, 0);
@@ -829,10 +669,6 @@ mod tests {
             .submit_rsk_headers_without_uncles(std::slice::from_ref(&child))
             .unwrap();
         assert_eq!(out.accepted, 1);
-        assert!(
-            out.checkpoint.is_none(),
-            "an entry without its uncles must not establish a checkpoint"
-        );
 
         let hash = child.header.hash();
         let txn = core.store.read().unwrap();
