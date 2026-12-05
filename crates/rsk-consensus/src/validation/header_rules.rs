@@ -24,9 +24,9 @@ impl ParentHeaderValidator for BlockNumberRule {
 /// height calls for.
 ///
 /// 0 before RSKIP-351, 1 from it, 2 from RSKIP-535
-/// ([`ChainConfig::header_version`]). rskj runs this in both the block rule
-/// list and the snap rule list (`RskContext.getBlockValidationRule`,
-/// `getSnapBlockValidationRule`).
+/// ([`crate::config::ActivationHeights::header_version`]). rskj runs this in
+/// both the block rule list and the snap rule list
+/// (`RskContext.getBlockValidationRule`, `getSnapBlockValidationRule`).
 ///
 /// # Why a missing rule is a split rather than a nicety
 ///
