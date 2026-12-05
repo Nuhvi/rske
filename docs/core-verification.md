@@ -345,6 +345,12 @@ the synced rows directly; only the reopen transition is under test.
 and `btc_11_a_stored_floor_above_the_mark_raises_the_mark` covers the same
 store shape when the depth-based mark sits below the stored floor: the open
 must raise the mark to the stored floor, not only to a configured entry.
+`btc_11_legacy_floor_below_the_mark_on_a_dead_branch` covers the complement: a
+stored floor below the mark on a dead root branch, where the prune would delete
+the mark's block, so the open must fail closed and change nothing.
+`btc_06_a_stored_batch_with_a_gap_is_not_a_noop` pins the prefix skip to the
+longest *linked* stored run; two stored headers with a missing ancestor fail
+`LinkBreak` instead of passing as a no-op.
 `btc_09_two_ancestor_forks` checks the canonical walk.
 
 ### `bitcoin-finality` (FIN-00 to FIN-10; OpenSpec change, not yet archived)

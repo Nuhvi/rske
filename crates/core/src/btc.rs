@@ -341,6 +341,24 @@ impl<M: ClockMode> Core<M> {
                         txn.set_finalized(floor, entry.block_hash())?;
                     }
                 }
+                // The prune may have removed the fork that carried the stored
+                // mark: a legacy ladder entry can sit on a dead root branch
+                // while the mark lives on a heavier child branch below it.
+                // Fail closed rather than commit a mark whose block is gone.
+                if let Some((mark_height, mark_hash)) = txn.finalized_mark()? {
+                    let best = txn.best_fork()?.ok_or_else(|| {
+                        Error::Internal("the store has a finality mark but no best fork".into())
+                    })?;
+                    let on_best = txn
+                        .header_at(best, mark_height)?
+                        .map(|header| header.block_hash());
+                    if on_best != Some(mark_hash) {
+                        return Err(Error::Internal(format!(
+                            "the finality mark {mark_hash} at {mark_height} is not on the \
+                             best chain after the checkpoint prune"
+                        )));
+                    }
+                }
                 txn.set_clock_mode(mode)?;
                 txn.commit()?;
                 return Ok(());
@@ -725,9 +743,16 @@ impl<M: ClockMode> Core<M> {
             });
         }
 
-        // Skip a leading prefix that is already stored anywhere (reconnects).
+        // Skip the longest leading run of stored headers that links to itself
+        // (reconnects). A stored header that does not name the one before it is
+        // not part of the run: it stays in the new run, so the contiguity check
+        // below reports the broken link instead of treating the batch as a
+        // no-op.
         let mut start = 0usize;
-        while start < headers.len() && txn.locate(&headers[start].block_hash())?.is_some() {
+        while start < headers.len()
+            && txn.locate(&headers[start].block_hash())?.is_some()
+            && (start == 0 || headers[start].prev_blockhash == headers[start - 1].block_hash())
+        {
             start += 1;
         }
         if start == headers.len() {

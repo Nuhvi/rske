@@ -621,6 +621,31 @@ fn btc_06_contiguity() {
     );
 }
 
+/// BTC-06: the skip is a *linked* run, not any leading stored headers.
+///
+/// Two stored headers with a missing ancestor between them are not a prefix:
+/// the second one has to be checked as the first new header and fail the link.
+#[test]
+fn btc_06_a_stored_batch_with_a_gap_is_not_a_noop() {
+    let (core, _, trunk) = store_with_trunk(8);
+    let before = core.state().expect("state");
+
+    // Both headers are stored, but trunk[4] does not name trunk[1].
+    let err = expect_err(&core, &[trunk[1], trunk[4]], None);
+    assert!(
+        matches!(
+            err,
+            Error::LinkBreak { height, .. } if height == CHECKPOINT_HEIGHT + 3
+        ),
+        "got {err:?}"
+    );
+    assert_eq!(
+        core.state().expect("state"),
+        before,
+        "a gapped stored batch changed the store"
+    );
+}
+
 // ── Tree (BTC-07, BTC-08) ──────────────────────────────────────────────
 
 /// BTC-07: the parent block, not the tip, chooses the fork.
@@ -1362,4 +1387,59 @@ fn btc_11_a_stored_floor_above_the_mark_raises_the_mark() {
         expect_accepted(&core, &[next], Some(u64::from(next.time) + 1)),
         1
     );
+}
+
+/// BTC-11/FIN-01: the open refuses a legacy floor that would delete the mark.
+///
+/// The old runtime ladder recorded a root-chain period boundary in the
+/// checkpoint table. A heavier child fork can branch below that boundary, win,
+/// and carry the mark above it. On the new open the stored floor is the root
+/// boundary, so `prune_to_floor` removes the child fork and, with it, the
+/// mark's row. The open must fail closed instead of committing a mark that
+/// names a block no longer in the store.
+#[test]
+fn btc_11_legacy_floor_below_the_mark_on_a_dead_branch() {
+    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
+
+    // The root chain crosses `high`; the old ladder recorded that root header.
+    let run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize + 10, 0);
+    let root_at_high = run[(DIFFICULTY_PERIOD - 1) as usize];
+
+    // A heavier fork branches below `high` and carries the mark above it.
+    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, first)]);
+    history.push_trunk(&run);
+    let fork = seeded_contiguous(run[99], DIFFICULTY_PERIOD as usize + 100, 900);
+    let fork_id = history.add_fork(0, CHECKPOINT_HEIGHT + 100, &fork);
+    history.set_best_heaviest();
+    assert_eq!(history.best_fork, fork_id, "the branch is heavier");
+    let mark_height = high + 10;
+    let mark = history
+        .chain_block(fork_id, mark_height)
+        .expect("the mark is on the branch");
+    history.set_final(mark_height, mark);
+
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
+    // Reproduce the old runtime ladder row directly, as the old `put_headers`
+    // did when fork 0 crossed the boundary.
+    {
+        let txn = core.store.write().expect("write");
+        txn.put_checkpoint_rows(&[(high, root_at_high)])
+            .expect("ladder row");
+        txn.commit().expect("commit");
+    }
+
+    let config = chain_config().with_checkpoints(&[(CHECKPOINT_HEIGHT, first)]);
+    let (core, result) = core.reopen_with(config);
+    assert!(result.is_err(), "the open must fail closed: {result:?}");
+
+    // A refused open changes nothing: the branch is still best, and the mark
+    // still names a stored header with its real time.
+    let state = core.state().expect("state");
+    assert_eq!(state.best_fork, Some(fork_id));
+    let block = core.btc_final_block().expect("read").expect("a mark");
+    assert_eq!(block.height, mark_height);
+    assert_eq!(block.hash, mark);
+    assert_ne!(block.time, 0, "the mark block is still stored");
+    assert_eq!(core.height_of(&mark).expect("read"), Some(mark_height));
 }
