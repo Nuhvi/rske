@@ -8,8 +8,8 @@
 //!   [`Core`] construct these and call the crate-visible `Core::apply`; the
 //!   clock mode is enforced by the typed methods, so an external caller cannot
 //!   bypass it.
-//! * [`CoreState`] — the whole stored state, read in one transaction. Tests use
-//!   it to deduplicate explored states; a reader uses it to see the tree.
+//! * [`CoreState`] — the whole stored state, read in one transaction. Test-only:
+//!   the state-machine oracle compares it before and after each action.
 //!
 //! The behaviour lives with the domain: [`crate::btc`] and [`crate::rsk`].
 
@@ -71,8 +71,9 @@ pub struct Config {
     ///
     /// Production always uses the embedded set: mainnet's compiled-in
     /// checkpoint file, or genesis on every other network. Tests may inject a
-    /// list. Entry `k` sits at `k * DIFFICULTY_PERIOD`. The store adopts the
-    /// entries a shorter set left behind; a submission never extends the set.
+    /// list. Entry `k` sits at `k * DIFFICULTY_PERIOD`. An existing store must
+    /// already hold every configured entry at or below its tip; adding entries
+    /// on open is not supported yet, and a submission never extends the set.
     checkpoints: CheckpointSource,
     /// A test-only scale on the bar. Production is exactly 1.0.
     #[cfg(test)]
@@ -89,6 +90,10 @@ pub(crate) enum CheckpointSource {
     /// recent height instead of genesis, so they skip the genesis check.
     #[cfg(test)]
     Explicit(Vec<(u64, BitcoinHeader)>),
+    /// Test-only checkpoint text, parsed and validated exactly as the embedded
+    /// file is.
+    #[cfg(test)]
+    Text(String),
 }
 
 impl Config {
@@ -124,7 +129,11 @@ impl Config {
     pub(crate) fn resolve_checkpoints(&self) -> Result<Vec<(u64, BitcoinHeader)>, Error> {
         let entries = match &self.checkpoints {
             #[cfg(test)]
+            // The synthetic fixtures start at a recent height instead of
+            // genesis, so they skip the genesis check.
             CheckpointSource::Explicit(entries) => return Ok(entries.clone()),
+            #[cfg(test)]
+            CheckpointSource::Text(text) => crate::btc::checkpoints::parse_text(text)?,
             CheckpointSource::Embedded => match self.params.network {
                 Network::Bitcoin => crate::btc::checkpoints::parse()?,
                 network => vec![(0, genesis_block(network).header)],
@@ -161,6 +170,17 @@ impl Config {
     #[cfg(test)]
     pub(crate) fn with_checkpoints(mut self, entries: &[(u64, BitcoinHeader)]) -> Self {
         self.checkpoints = CheckpointSource::Explicit(entries.to_vec());
+        self
+    }
+
+    /// Replace the embedded checkpoint file with test-only text.
+    ///
+    /// Unlike [`Config::with_checkpoints`], this goes through the production
+    /// parser and the open-time validity check, so it can prove the open path
+    /// still rejects a bad set.
+    #[cfg(test)]
+    pub(crate) fn with_checkpoint_text(mut self, text: impl Into<String>) -> Self {
+        self.checkpoints = CheckpointSource::Text(text.into());
         self
     }
 
@@ -388,11 +408,10 @@ impl<M: ClockMode> Core<M> {
     ///
     /// The first row is the root fork's forkpoint. Production networks start
     /// at genesis; an explicit test checkpoint set may start at a later period
-    /// boundary. Between the first and highest trusted checkpoints the
-    /// iterator yields each period-boundary checkpoint; above the highest
-    /// trusted checkpoint it yields every contiguous height through the tip.
-    /// Yields an [`Error::Internal`] once if a canonical height has no stored
-    /// row.
+    /// boundary. It yields every canonical height the store holds, so a synced
+    /// store yields each height through the tip; only an empty store with a
+    /// sparse checkpoint set skips the heights between entries. Yields an
+    /// [`Error::Internal`] once if a canonical height has no stored row.
     #[cfg(test)]
     pub(crate) fn canonical_headers(&self) -> Result<CanonicalHeaders, Error> {
         let txn = self.store.read()?;
@@ -511,7 +530,8 @@ pub(crate) enum Outcome {
     FinalMarkTrusted(crate::BtcFinalBlock),
 }
 
-/// The whole stored state, as [`Core::state`] reports it.
+/// The whole stored state. Test-only: the state-machine oracle compares it
+/// before and after each action.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg(test)]
 pub(crate) struct CoreState {
@@ -694,6 +714,33 @@ mod tests {
         );
 
         let err = Config::validate_trusted(&[], Network::Bitcoin).unwrap_err();
+        assert!(matches!(err, Error::CheckpointFormat { .. }), "got {err:?}");
+    }
+
+    /// BTC-01: `Core::try_new` runs the trusted check through
+    /// `resolve_checkpoints`, so a bad set fails the open before any write.
+    #[test]
+    fn btc_01_open_validates_the_trusted_set() {
+        use bitcoin::consensus::Encodable;
+
+        let other = genesis_block(Network::Testnet).header;
+        let mut bytes = Vec::new();
+        other
+            .consensus_encode(&mut bytes)
+            .expect("a vec is infallible");
+        let config = Config::in_memory(Network::Bitcoin)
+            .with_checkpoint_text(format!("{}\n", hex::encode(bytes)));
+        let err = Core::try_new(config)
+            .err()
+            .expect("a non-genesis entry must fail the open");
+        assert!(
+            matches!(err, Error::CheckpointFormat { line: 0, .. }),
+            "got {err:?}"
+        );
+
+        let err = Core::try_new(Config::in_memory(Network::Bitcoin).with_checkpoint_text(""))
+            .err()
+            .expect("an empty set must fail the open");
         assert!(matches!(err, Error::CheckpointFormat { .. }), "got {err:?}");
     }
 }

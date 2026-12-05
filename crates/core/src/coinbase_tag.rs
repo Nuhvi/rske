@@ -15,14 +15,14 @@ use bitcoin::transaction::Transaction;
 
 /// The marker a merged-mining coinbase carries, immediately followed by the
 /// RSK block's merged-mining hash. rskj `RskMiningConstants.RSK_TAG`.
-pub const RSK_TAG: &[u8] = b"RSKBLOCK:";
+pub(crate) const RSK_TAG: &[u8] = b"RSKBLOCK:";
 
 /// From wasabi100 on, only this much of the merged-mining hash is the hash
 /// itself; the remaining 12 bytes are RSKIP110 fork-detection data.
-pub const HASH_FOR_MERGED_MINING_PREFIX_LENGTH: usize = 20;
+pub(crate) const HASH_FOR_MERGED_MINING_PREFIX_LENGTH: usize = 20;
 
 /// A coinbase may carry at most this much after the tag and hash.
-pub const MAX_BYTES_AFTER_MERGED_MINING_HASH: usize = 128;
+pub(crate) const MAX_BYTES_AFTER_MERGED_MINING_HASH: usize = 128;
 
 /// prefix (20) + cpv (7) + uncle count (1) + block number (4).
 const TAG_PAYLOAD_SIZE: usize = 32;
@@ -67,7 +67,7 @@ impl Tag {
     /// Parse the tag out of a non-witness coinbase serialization.
     ///
     /// Returns the last `RSKBLOCK:` whose 32-byte payload is complete and has
-    /// at most [`MAX_BYTES_AFTER_MERGED_MINING_HASH`] bytes after it to the end
+    /// at most 128 bytes after it to the end
     /// of `bytes`.
     pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let at = find_last_subsequence(bytes, RSK_TAG)?;

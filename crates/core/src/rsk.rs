@@ -260,7 +260,6 @@ impl<M: ClockMode> Core<M> {
     /// work (`difficulty + included uncle difficulty`) over `root` and every
     /// descendant.
     #[cfg(test)]
-    #[cfg(test)]
     pub(crate) fn rsk_subtree_work(&self, root: &B256) -> Result<U256, Error> {
         self.store.read()?.rsk_subtree_work(root.as_slice())
     }

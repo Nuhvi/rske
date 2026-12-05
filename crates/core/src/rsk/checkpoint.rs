@@ -35,7 +35,7 @@ use crate::error::Error;
 
 /// The embedded merge-mining solution header of a Rootstock header, decoded.
 /// `None` if it is absent or not a decodable 80-byte Bitcoin header.
-pub fn merge_mining_header(header: &RskHeader) -> Option<BitcoinHeader> {
+pub(crate) fn merge_mining_header(header: &RskHeader) -> Option<BitcoinHeader> {
     let bytes = header.bitcoin_merged_mining_header.as_ref()?;
     if bytes.len() != 80 {
         return None;
@@ -46,7 +46,7 @@ pub fn merge_mining_header(header: &RskHeader) -> Option<BitcoinHeader> {
 /// The canonical Bitcoin height a Rootstock header was built on — the anchor.
 /// `None` if the header carries no usable merge-mining header, or its anchor is
 /// not on the Bitcoin chain we hold.
-pub fn anchor_height<M: crate::ClockMode>(
+pub(crate) fn anchor_height<M: crate::ClockMode>(
     btc: &Core<M>,
     header: &RskHeader,
 ) -> Result<Option<u64>, Error> {
@@ -59,7 +59,7 @@ pub fn anchor_height<M: crate::ClockMode>(
 /// Whether a Bitcoin anchor height is inside the trusted range: at or after the
 /// last finalized checkpoint, and at or below the finality mark. The mark is
 /// itself kept one reorg depth below the tip, so it carries the depth.
-pub fn in_tail(anchor: u64, btc_tail_start: u64, btc_mark: u64) -> bool {
+pub(crate) fn in_tail(anchor: u64, btc_tail_start: u64, btc_mark: u64) -> bool {
     anchor >= btc_tail_start && anchor <= btc_mark
 }
 

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the Bitcoin header contract: the trusted checkpoint set adopted at
+Defines the Bitcoin header contract: the trusted checkpoint set installed at
 open, the checkpoint floor, the batch contract, the fork tree, the best chain
 and the submission outcome.
 Per-header rules belong to `bitcoin-header-validation`. The difficulty period
@@ -46,7 +46,7 @@ SHALL install the headers with their work and make that fork best.
   period one and period two, plus its own work
 
 #### Scenario: Sparse region
-- **WHEN** the core holds a set with two entries or more
+- **WHEN** the core opens empty with a set of two entries or more
 - **THEN** a height between two entries holds no header
 
 ### Requirement: [BTC-01] Checkpoint validity
@@ -64,24 +64,24 @@ trusted: the core SHALL NOT apply the per-header rules to them.
 
 ### Requirement: [BTC-02] Chain identity
 Opening a core that already holds a chain SHALL compare the network, failing
-with `NetworkMismatch` on a difference. Each configured entry at or below the
-best-fork tip SHALL match the best-chain header there, or the open SHALL fail
-with `CheckpointMismatch`. Matching entries SHALL be adopted; an entry above
-the tip SHALL be ignored and never adopted. The highest held entry SHALL be
-on the best-fork chain and at or below the tip, or the open SHALL fail and
-change nothing.
+with `NetworkMismatch` on a difference. Every configured entry at or below the
+best-fork tip SHALL already be held and match the header there, or the open
+SHALL fail. An entry the store does not hold SHALL fail with
+`CheckpointNotHeld`; a held entry that differs SHALL fail with
+`CheckpointMismatch`. An entry above the tip SHALL be ignored. The highest held
+entry SHALL be on the best-fork chain at or below the tip.
 
 #### Scenario: Reopen
 - **WHEN** the core reopens with the same network and the same set
 - **THEN** the open succeeds and adds no header
 
-#### Scenario: Longer set
-- **WHEN** the core opens with a longer set on the same chain
-- **THEN** the open adopts the entries, the floor rises to the highest entry,
-  the tip stays, and it adds no header outside the adopted entries
+#### Scenario: Entry not held
+- **WHEN** the core opens with an entry at or below the tip that the store
+  does not hold
+- **THEN** the open fails with `CheckpointNotHeld` and adds nothing
 
 #### Scenario: Best fork stays
-- **WHEN** the open adopts a matching entry
+- **WHEN** the open succeeds
 - **THEN** the best fork is the same fork it was before the open
 
 #### Scenario: Shorter set
@@ -296,18 +296,14 @@ keep its headers and its fork.
 - **WHEN** a fork becomes best and no advance runs
 - **THEN** the headers of the old best fork stay
 
-#### Scenario: Open keeps a dead fork
-- **WHEN** an open adopts a higher checkpoint and an existing fork falls below it
-- **THEN** the fork and its headers stay
-- **AND** the fork gate refuses to extend it
-
 ### Requirement: [BTC-09] Best fork
 After it adds the headers, a submission SHALL make the target fork best only
 when it has strictly more cumulative work than the best fork. Equal work SHALL
 keep the best fork. No fork SHALL have more work than the best fork.
 The best fork's chain SHALL be the canonical chain. `header_at` SHALL return
-the best chain's header at a height, so an ancestor block above the child's
-first height is not canonical.
+the best chain's header at a height, so when a fork of a fork is best the
+canonical header above the child's first height is the child's, not the
+ancestor's.
 
 #### Scenario: Heavier wins
 - **WHEN** a submission adds headers on a fork with more cumulative work
@@ -355,32 +351,33 @@ first height is not canonical.
 #### Scenario: Stale ancestor header
 - **WHEN** a fork of a fork is best and an ancestor fork still holds a
   different header above the child's first height
-- **THEN** `header_at` names the best chain's block
-- **AND** the ancestor header is not canonical
+- **THEN** `header_at` at that height names the best chain's block
+- **AND** not the ancestor's header
 
 ### Requirement: [BTC-10] Outcome
 A successful submission SHALL report the number of new headers and the
 canonical tip height after it. A submission that adds no header SHALL report
 zero accepted headers and the current tip. A refused submission SHALL return an
-error and no outcome. The best fork is a core read, not part of the outcome.
+error and no outcome. The outcome SHALL hold only those two values; the canonical
+chain is how a caller tells an extension from a switch.
 
 #### Scenario: Extend
 - **WHEN** a submission extends the best fork
 - **THEN** the outcome reports one accepted header and the new tip height
-- **AND** the best fork is unchanged
+- **AND** the header at the previous tip height is still canonical
 
 #### Scenario: Switch
 - **WHEN** a submission makes a new fork best
 - **THEN** the outcome reports the accepted count and the new fork's tip height
-- **AND** the core names the new fork as best
+- **AND** `header_at` names the new fork's headers on the canonical chain
 
 #### Scenario: No-op
 - **WHEN** a submission adds no header
 - **THEN** the outcome reports zero accepted headers and the current tip height
-- **AND** the best fork is unchanged
+- **AND** the canonical tip is unchanged
 
 #### Scenario: Losing fork
 - **WHEN** a submission adds headers on a fork that does not become best
 - **THEN** the outcome reports the accepted header count and the canonical tip
   height
-- **AND** the best fork is unchanged
+- **AND** the canonical chain is unchanged

@@ -232,7 +232,8 @@ fn reopened_in_place(
     core.reopen_with(config)
 }
 
-/// Reopen the stored state with a checkpoint set. The open adopts the entries.
+/// Reopen the stored state with a checkpoint set. The open must already hold
+/// every entry at or below the tip.
 fn reopened(core: Core, checkpoints: &[(u64, BitcoinHeader)]) -> Result<Core, Error> {
     let (next, result) = reopened_in_place(core, checkpoints);
     result.map(|()| next)
@@ -321,23 +322,6 @@ fn fin_00_a_move_keeps_the_canonical_rows() {
 
 // ── FIN-01: open ───────────────────────────────────────────────────────────
 
-/// FIN-01: a higher checkpoint on the block's chain raises the block.
-///
-/// Scenario: Higher trusted checkpoint. The checkpoint is adopted and the
-/// block becomes that entry.
-#[test]
-fn fin_01_a_higher_checkpoint_raises_the_block() {
-    let core = core_at_depth(100);
-    grow_clockless(&core, 10, 1);
-    let higher = CHECKPOINT_HEIGHT + 5;
-    let header = canonical(&core, higher);
-
-    let again =
-        reopened(core, &[(CHECKPOINT_HEIGHT, checkpoint()), (higher, header)]).expect("reopen");
-    assert_eq!(final_block(&again).height, higher);
-    assert_eq!(final_block(&again).hash, header.block_hash());
-}
-
 /// FIN-01: a checkpoint above the best-fork tip is ignored.
 ///
 /// Scenario: Checkpoint above the best-fork tip. The block stays, the floor
@@ -385,53 +369,6 @@ fn fin_01_a_lower_checkpoint_does_not_move_the_block() {
     // A set that names only the lower entry leaves the block alone.
     let again = reopened(core, &[(CHECKPOINT_HEIGHT, checkpoint())]).expect("reopen");
     assert_eq!(final_block(&again), block);
-}
-
-/// FIN-01: a checkpoint off the block's chain is refused atomically.
-///
-/// Scenario: Conflicting checkpoint. The open fails with `CheckpointMismatch`
-/// and the stored rows are unchanged.
-#[test]
-fn fin_01_a_conflicting_checkpoint_is_refused() {
-    let core = core_at_depth(100);
-    grow_clockless(&core, 10, 1);
-    let higher = CHECKPOINT_HEIGHT + 5;
-    let other = mine(
-        canonical(&core, higher - 1).block_hash(),
-        CHECKPOINT_TIME + 5_000,
-        77,
-    );
-    let rows = stored_rows(&core);
-    let before = core.state().expect("state");
-    let (core, result) =
-        reopened_in_place(core, &[(CHECKPOINT_HEIGHT, checkpoint()), (higher, other)]);
-    let err = match result {
-        Ok(()) => panic!("a checkpoint off the block's chain must be refused"),
-        Err(err) => err,
-    };
-    // Scenario: Conflicting checkpoint
-    let stored_hash = canonical(&core, higher).block_hash();
-    assert!(
-        matches!(
-            err,
-            Error::CheckpointMismatch {
-                height,
-                stored,
-                configured,
-            } if height == higher && stored == stored_hash && configured == other.block_hash()
-        ),
-        "got {err:?}"
-    );
-    assert_eq!(
-        core.state().expect("state"),
-        before,
-        "a refused open changed the store"
-    );
-    assert_eq!(
-        stored_rows(&core),
-        rows,
-        "a refused open changed the stored rows"
-    );
 }
 
 // ── FIN-02: the fork gate ──────────────────────────────────────────────────

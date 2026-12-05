@@ -62,9 +62,12 @@ The permitted configuration seam is the test-only `Config::with_checkpoints`,
 plus `Config::with_max_attainable_target`, `Config::with_params` (only
 `hdr_06`), `Config::with_bar_scale` and the public
 `Config::with_final_confirmations`. The checkpoint seam starts a synthetic
-history above genesis and therefore skips the genesis-identity check; it does
-not relax a production consensus rule. Production takes its trusted
-checkpoints from the binary, never from a caller.
+history above genesis and therefore skips the genesis-identity check; the
+test-only `Config::with_checkpoint_text` instead goes through the production
+parser and the open-time validity check, and exists so BTC-01 can prove that
+`Core::try_new` still validates the set. Neither seam relaxes a production
+consensus rule. Production takes its trusted checkpoints from the binary,
+never from a caller.
 
 Rules:
 
@@ -286,6 +289,12 @@ state-machine transition, or an entry in this list.
 - The coinbase actions and the Rootstock actions inside the chain machine. They
   are covered outside this machine only. The coinbase prune on a best-fork
   switch has no test.
+- Adopting checkpoint entries into an existing store. The open refuses an entry
+  it does not hold with `CheckpointNotHeld` (a TODO in
+  `check_configured_entries`), so a store cannot yet move to a longer embedded
+  set. Because the floor cannot rise on an existing store, every retained fork
+  stays above it and the finality gate's stored-fork-below-floor branch is
+  unreachable.
 - One machine that interleaves Bitcoin and Rootstock actions. The Rootstock
   fixture opens its own Bitcoin tail, so the cross-capability seam is not
   covered.

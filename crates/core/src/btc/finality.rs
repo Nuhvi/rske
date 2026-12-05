@@ -79,17 +79,17 @@ use crate::store::DIFFICULTY_PERIOD;
 pub const COINBASE_MATURITY: u64 = 100;
 
 /// Bitcoin's target block interval, in seconds.
-pub const TARGET_BLOCK_SECONDS: u64 = 600;
+const TARGET_BLOCK_SECONDS: u64 = 600;
 
 /// A Julian year, in seconds.
-pub const SECONDS_PER_YEAR: f64 = 31_557_600.0;
+pub(crate) const SECONDS_PER_YEAR: f64 = 31_557_600.0;
 
 /// The decay constant of the margin weight, in years.
 ///
 /// The study fits it to the measured mean reversion of `log(actual/median)`:
 /// the slope against its own past is 0.99 at a quarter year, 0.83 at one year,
 /// 0.45 at two, and 0.10 at three.
-pub const MARGIN_TAU_YEARS: f64 = 2.3;
+const MARGIN_TAU_YEARS: f64 = 2.3;
 
 /// Bottom price law `P(d) = 10^(A + N log10 d)`, USD/BTC, `d` days since
 /// genesis. The low end of the price estimate; the study's security bound is

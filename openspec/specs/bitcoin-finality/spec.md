@@ -52,16 +52,9 @@ canonical header or a coinbase.
 
 ### Requirement: [FIN-01] Open
 On open, the final block SHALL be the greater of the current final block and the
-highest trusted checkpoint at or below the best-fork tip. A checkpoint above
-the block and at or below the best-fork tip SHALL lie on its chain, or
-the open SHALL fail with `CheckpointMismatch`. A checkpoint above the
-best-fork tip SHALL NOT move or be adopted. A checkpoint below the
-current final block SHALL NOT move it.
-
-#### Scenario: Higher trusted checkpoint
-- **WHEN** the Core reopens with a trusted checkpoint above the current final block,
-  at or below the best-fork tip, on the block's fork
-- **THEN** the final block is that checkpoint
+highest held trusted checkpoint. A checkpoint above the best-fork tip SHALL NOT
+move or be adopted. A checkpoint below the current final block SHALL NOT move
+it.
 
 #### Scenario: Checkpoint above the best-fork tip
 - **WHEN** a trusted checkpoint is above the best-fork tip
@@ -72,19 +65,13 @@ current final block SHALL NOT move it.
 - **WHEN** the Core reopens with a trusted checkpoint below the current final block
 - **THEN** the final block is unchanged
 
-#### Scenario: Conflicting checkpoint
-- **WHEN** a trusted checkpoint above the current final block and at or below the
-  best-fork tip is not on the block's chain
-- **THEN** the open fails with `CheckpointMismatch`
-- **AND** the state is unchanged
-
 ### Requirement: [FIN-02] Fork gate
 A submission SHALL refuse a header whose chain does not contain the final
 block with `ForkBelowFinalized`, after the checkpoint floor test. A chain
 contains the block when its block at the block's height, found by a parent
 walk, is the final block. The best chain SHALL contain the final block after
-every accepted submission. A fork at or below the checkpoint floor SHALL fail
-with `ForkBelowCheckpoint` first.
+every accepted submission. A new fork at or below the checkpoint floor SHALL
+fail with `ForkBelowCheckpoint` first.
 
 #### Scenario: New fork at the block
 - **WHEN** a submission starts a new fork at the block's height
@@ -125,7 +112,7 @@ with `ForkBelowCheckpoint` first.
 - **THEN** the submission accepts the header
 
 #### Scenario: Checkpoint floor precedence
-- **WHEN** a fork is at or below the checkpoint floor
+- **WHEN** a submission starts a new fork at or below the checkpoint floor
 - **THEN** the submission fails with `ForkBelowCheckpoint`
 - **AND** not with `ForkBelowFinalized`
 
@@ -202,7 +189,7 @@ successful advance SHALL change only the final block; every fork and header stay
 - **WHEN** the bar fails
 - **THEN** the final block is unchanged
 - **AND** every header the submission added stays
-- **AND** every coinbase is unchanged
+- **AND** every canonical coinbase is unchanged
 
 #### Scenario: Idempotent
 - **WHEN** an advance runs and a second advance runs at the same tip with the
@@ -390,4 +377,4 @@ that fails the bar SHALL keep its headers and leave the block unchanged.
 #### Scenario: Failure keeps the headers
 - **WHEN** the final block does not move
 - **THEN** every header is unchanged
-- **AND** every coinbase is unchanged
+- **AND** every canonical coinbase is unchanged

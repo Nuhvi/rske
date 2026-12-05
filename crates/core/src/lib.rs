@@ -47,8 +47,8 @@ pub use core::{Config, Core};
 pub(crate) use core::{CoreState, ForkState, RskState, StoredHeader};
 pub use error::Error;
 pub use rsk::{
-    FIVE_SIGMA_ALPHA, HeaderRef, RootScore, RskEntry, RskHeadersBack, RskSubmitOutcome, Scoreboard,
-    Share, min_tags_for_fraud_proof, oldest_checkpoint, required_endorsements, score,
+    FIVE_SIGMA_ALPHA, HeaderRef, RootScore, RskEntry, RskHeadersBack, RskSubmitOutcome, RskUncle,
+    Scoreboard, Share, min_tags_for_fraud_proof, oldest_checkpoint, required_endorsements, score,
 };
 #[cfg(test)]
 pub(crate) use store::DIFFICULTY_PERIOD;

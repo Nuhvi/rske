@@ -16,10 +16,10 @@
 //! period, each trusted checkpoint pins the work of its whole period, so the
 //! cumulative work of the *entire* chain is known without holding every block.
 //!
-//! The set is fixed at each open. An open adopts matching configured entries at
-//! or below the tip and leaves the stored rows in place. A submission never
-//! extends the set. The **checkpoint floor** is the highest stored entry; a new
-//! fork at or below it is refused.
+//! The set is fixed at each open. An existing store must already hold every
+//! configured entry at or below the tip; adding entries on open is not
+//! supported yet. A submission never extends the set. The **checkpoint floor**
+//! is the highest stored entry; a new fork at or below it is refused.
 //!
 //! The **Bitcoin final block** is a stored block identity with teeth. A
 //! submission that carries a clock advances it, and [`Core::trust_best_chain`]
@@ -234,9 +234,9 @@ fn first_link_break(headers: &[BitcoinHeader]) -> Option<usize> {
 /// Compare each configured checkpoint entry at or below `tip` with `best`'s
 /// chain.
 ///
-/// A configured entry above the tip is ignored; it is never adopted and never
-/// moved. An entry at or below the tip must name the stored block there, either
-/// as a header row or as a trusted checkpoint row.
+/// A configured entry above the tip is ignored; it is never stored and never
+/// moves the floor. An entry at or below the tip must already be a held
+/// checkpoint row that matches the best-chain header there.
 fn check_configured_entries(
     txn: &WriteTxn,
     best: u64,
@@ -247,24 +247,25 @@ fn check_configured_entries(
         if *height > tip {
             continue;
         }
-        let stored = match txn.header_at(best, *height)? {
-            Some(header) => Some(header),
-            None => txn.checkpoint_at(*height)?,
+        // TODO: adopt an entry that a store written by an older binary lacks.
+        // Until the floor/fork interaction is handled, only a set the store
+        // already holds may reopen it; adding an entry would raise the floor
+        // and could strand a retained fork.
+        let Some(stored) = txn.checkpoint_at(*height)? else {
+            return Err(Error::CheckpointNotHeld { height: *height });
         };
-        match stored {
-            Some(stored) if stored.block_hash() != header.block_hash() => {
-                return Err(Error::CheckpointMismatch {
-                    height: *height,
-                    stored: stored.block_hash(),
-                    configured: header.block_hash(),
-                });
-            }
-            None => {
-                return Err(Error::Internal(format!(
-                    "no stored header at checkpoint height {height}"
-                )));
-            }
-            Some(_) => {}
+        if stored.block_hash() != header.block_hash() {
+            return Err(Error::CheckpointMismatch {
+                height: *height,
+                stored: stored.block_hash(),
+                configured: header.block_hash(),
+            });
+        }
+        let on_best = txn.header_at(best, *height)?;
+        if on_best.map(|header| header.block_hash()) != Some(stored.block_hash()) {
+            return Err(Error::Internal(format!(
+                "the stored checkpoint at height {height} is not on the best chain"
+            )));
         }
     }
     Ok(())
@@ -287,9 +288,9 @@ impl<M: ClockMode> Core<M> {
         let mode = M::KIND;
         let entries = self.config.resolve_checkpoints()?;
 
-        // One write transaction for the whole open: the reads that decide the
-        // adoption and the writes that apply it see the same store. A refused
-        // open drops the transaction and changes nothing.
+        // One write transaction for the whole open: the checks and the writes
+        // see the same store. A refused open drops the transaction and changes
+        // nothing.
         let txn = self.store.write()?;
 
         // The network is recorded when the store is initialized. Refuse a
@@ -324,10 +325,10 @@ impl<M: ClockMode> Core<M> {
         }
 
         if has_chain {
-            // No pruning: the open adopts matching entries, checks the stored
-            // floor and raises the mark. Rows and forks are left in place. A
-            // dead fork stays stored but the floor and finality gates make it
-            // unwinnable and unextendable.
+            // No pruning: the open checks the configured entries, the stored
+            // floor and the mark. Rows and forks are left in place. A dead fork
+            // below the mark stays stored but the finality gate makes it
+            // unextendable.
             let best = txn
                 .best_fork()?
                 .ok_or_else(|| Error::Internal("the store has a chain but no best fork".into()))?;
@@ -335,17 +336,9 @@ impl<M: ClockMode> Core<M> {
 
             check_configured_entries(&txn, best, tip, &entries)?;
 
-            // Adopt every matching entry at or below the tip. The comparison
-            // above proved each one matches the stored header, so rewriting an
-            // entry the store already holds is a no-op.
-            let adopted: Vec<(u64, BitcoinHeader)> = entries
-                .iter()
-                .filter(|(height, _)| *height <= tip)
-                .copied()
-                .collect();
-            if !adopted.is_empty() {
-                txn.put_checkpoint_rows(&adopted)?;
-            }
+            // The floor cannot rise here: the check above proved the store
+            // already holds every configured entry at or below the tip, so the
+            // retained forks stay above the floor.
 
             // The highest stored entry is the finality floor: the mark is
             // raised to it, and a new fork may not start at or below it. It
@@ -406,6 +399,9 @@ impl<M: ClockMode> Core<M> {
     }
 
     /// The best (heaviest) chain id, if the store is initialized.
+    ///
+    /// Test-only: the public surface reports the canonical chain through
+    /// [`Core::header_at`] and [`Core::tip_height`].
     #[cfg(test)]
     pub(crate) fn best_fork(&self) -> Result<Option<u64>, Error> {
         self.store.read()?.best_fork()
@@ -647,14 +643,14 @@ impl<M: ClockMode> Core<M> {
         txn.commit()
     }
 
-    /// The lowest height the coinbase table is allowed to hold: the newest
-    /// finalized difficulty-period boundary. Before the first boundary has
-    /// settled (a store initialized at genesis, or a very fresh store), this falls
-    /// back to one
-    /// period below the tip rather than allowing a scan to walk the whole chain.
+    /// The height at which a coinbase scan stops: the newest finalized
+    /// difficulty-period boundary. Before the first boundary has settled (a
+    /// store initialized at genesis, or a very fresh store), this falls back to
+    /// one period below the tip rather than letting a scan walk the whole chain.
     ///
-    /// The table is **sparse**, not a complete window: the IBD scan fetches only
-    /// the coinbases it reads. This is that scan's stop floor.
+    /// This is a scan floor, not a retention limit: rows already stored below
+    /// it are kept. The table is **sparse**, not a complete window — the IBD
+    /// scan fetches only the coinbases it reads — and it grows with the chain.
     pub fn coinbase_retention_floor(&self) -> Result<Option<u64>, Error> {
         let Some(tip) = self.tip_height()? else {
             return Ok(None);
@@ -978,7 +974,7 @@ impl<M: ClockMode> Core<M> {
             self.advance_mark_in(&txn, now)?;
         }
 
-        txn.validate_open_state()?;
+        txn.validate_committed_state(&[target_fork])?;
         txn.commit()?;
 
         Ok(SubmitBitcoinOutcome {
@@ -1015,7 +1011,7 @@ impl<M: ClockMode> Core<M> {
         let block = stored_block(&txn, best, target)?
             .ok_or_else(|| Error::Internal(format!("the target {target} is not stored")))?;
         txn.set_finalized(block.height, block.hash)?;
-        txn.validate_open_state()?;
+        txn.validate_committed_state(&[])?;
         txn.commit()?;
         Ok(block)
     }
@@ -1341,8 +1337,7 @@ mod last_normal_bits_tests {
 
 // ── proof-of-work helper ────────────────────────────────────────────────────
 
-/// Compute the `Work` carried by a header (needed by callers that assemble
-/// branches before handing them to [`Core::submit_bitcoin_headers`]).
+/// Compute the `Work` carried by a header.
 #[must_use]
 pub(crate) fn header_work(header: &BitcoinHeader) -> Work {
     header.target().to_work()
@@ -2485,8 +2480,7 @@ mod tests {
         Ok(())
     }
 
-    /// A mark move keeps every coinbase row; the separate prune action keeps
-    /// the mark as its floor.
+    /// A mark move keeps every coinbase row.
     #[test]
     fn a_mark_move_keeps_coinbases() -> anyhow::Result<()> {
         let (genesis, coinbase, proof) = coinbase_fixture(BlockHash::all_zeros(), BASE_TIME);

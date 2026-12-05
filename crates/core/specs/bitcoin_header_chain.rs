@@ -119,8 +119,8 @@ fn btc_00_trusted_checkpoints() {
 /// changes nothing.
 ///
 /// Covers the same set, a longer set above the tip, a different network, a
-/// different entry at the first and the highest height, a matching higher entry
-/// that is adopted, and a conflicting higher entry that is refused.
+/// different entry at the first and the highest height, an entry the store
+/// does not hold, and a shorter set.
 #[test]
 fn btc_02_store_identity() {
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
@@ -211,9 +211,9 @@ fn btc_02_store_identity() {
     assert_eq!(core.state().expect("state"), before);
     drop(core);
 
-    // Scenario: Matching higher checkpoint
-    // The synced boundary matches the fork's tip, so the open adopts it and
-    // raises the floor. Stored rows are left in place.
+    // Scenario: Entry not held
+    // The synced boundary matches the best chain, but the store never adopted
+    // it, so the open refuses to add it and changes nothing.
     let core = core_from_history(chain_config(), &history).expect("seeded core");
     let synced_state = core.state().expect("state");
     let matching_longer = [
@@ -221,55 +221,26 @@ fn btc_02_store_identity() {
         (high, second),
         (high + DIFFICULTY_PERIOD, boundary),
     ];
-    let core =
-        reopen(core, Network::Bitcoin, &matching_longer).expect("reopen with a matching boundary");
-    let adopted = core.state().expect("state");
-    assert_eq!(adopted.checkpoint_floor, Some(high + DIFFICULTY_PERIOD));
-    assert_eq!(adopted.best_fork, synced_state.best_fork);
-    assert_eq!(
-        core.tip_height().expect("read"),
-        Some(high + DIFFICULTY_PERIOD)
-    );
-    let trunk = adopted
-        .forks
-        .iter()
-        .find(|fork| fork.id == 0)
-        .expect("the base trunk");
-    assert_eq!(trunk.tip_height, high + 1, "the trunk tip stays");
-    let stored: std::collections::HashSet<_> = core
-        .stored_headers()
-        .expect("read")
-        .map(|row| row.expect("row").hash)
-        .collect();
+    let (core, result) = reopen_in_place(core, Network::Bitcoin, &matching_longer);
     assert!(
-        stored.contains(&trunk_step.block_hash()),
-        "the transient trunk row stays"
+        matches!(
+            result,
+            Err(Error::CheckpointNotHeld { height }) if height == high + DIFFICULTY_PERIOD
+        ),
+        "got {result:?}"
     );
-
-    // Scenario: Shorter set
-    // Reopening with the original shorter set adopts nothing, keeps the high
-    // floor and leaves the tip alone.
-    let core = reopen(core, Network::Bitcoin, &checkpoints).expect("shorter checkpoint set");
-    assert_eq!(core.state().expect("state"), adopted);
+    assert_eq!(
+        core.state().expect("state"),
+        synced_state,
+        "a refused open changed the store"
+    );
     drop(core);
 
-    // Scenario: Conflicting higher checkpoint
-    // A different header at the synced boundary is refused; the store is
-    // unchanged.
+    // Scenario: Shorter set
+    // The original set is a subset of the held rows, so it keeps the floor and
+    // leaves the tip alone.
     let core = core_from_history(chain_config(), &history).expect("seeded core");
-    let (core, result) = reopen_in_place(
-        core,
-        Network::Bitcoin,
-        &[
-            (CHECKPOINT_HEIGHT, first),
-            (high, second),
-            (high + DIFFICULTY_PERIOD, third),
-        ],
-    );
-    assert!(matches!(
-        result,
-        Err(Error::CheckpointMismatch { height, .. }) if height == high + DIFFICULTY_PERIOD
-    ));
+    let core = reopen(core, Network::Bitcoin, &checkpoints).expect("shorter checkpoint set");
     assert_eq!(core.state().expect("state"), synced_state);
 }
 
@@ -1303,65 +1274,6 @@ fn btc_02_a_stored_checkpoint_above_the_mark_raises_it() {
         expect_accepted(&core, &[next], Some(u64::from(next.time) + 1)),
         1
     );
-}
-
-/// BTC-08: a floor rise keeps a dead fork, and the gates make it unwinnable.
-///
-/// The open adopts a higher entry on the best chain. The lighter fork below
-/// the new floor stays stored; extending it is refused by the finality gate,
-/// and a new fork below the floor is refused by the floor gate.
-#[test]
-fn btc_08_a_floor_rise_keeps_a_dead_fork() {
-    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
-    let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
-    let run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize + 3, 0);
-    let entry = run[(DIFFICULTY_PERIOD - 1) as usize];
-    let tip = *run.last().expect("the trunk tip");
-    let fork = seeded_contiguous(first, 3, 900);
-
-    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, first)]);
-    history.push_trunk(&run);
-    history.add_fork(0, CHECKPOINT_HEIGHT, &fork);
-    history.set_best_heaviest();
-    assert_eq!(history.best_fork, 0, "the trunk is heavier");
-
-    let core = core_from_history(chain_config(), &history).expect("seeded core");
-    let core = reopen(
-        core,
-        Network::Bitcoin,
-        &[(CHECKPOINT_HEIGHT, first), (high, entry)],
-    )
-    .expect("open with the higher checkpoint");
-    let state = core.state().expect("state");
-    assert_eq!(state.checkpoint_floor, Some(high));
-    assert_eq!(state.best_fork, Some(0));
-    assert_eq!(state.forks.len(), 2, "the dead fork stays stored");
-    assert!(core.locate(&fork[0].block_hash()).expect("read").is_some());
-    assert!(core.locate(&fork[2].block_hash()).expect("read").is_some());
-    assert_eq!(
-        core.header_at(high + 3)
-            .expect("read")
-            .map(|header| header.block_hash()),
-        Some(tip.block_hash())
-    );
-
-    // Extending the dead fork is refused: its tip is below the mark.
-    let child = mine(fork[2].block_hash(), fork[2].time + 1, 77);
-    let err = expect_err(&core, &[child], None);
-    assert!(
-        matches!(err, Error::ForkBelowFinalized { .. }),
-        "got {err:?}"
-    );
-
-    // A new fork at or below the floor is refused by the floor gate.
-    let below = mine(first.block_hash(), first.time + 1, 78);
-    let err = expect_err(&core, &[below], None);
-    assert!(
-        matches!(err, Error::ForkBelowCheckpoint { .. }),
-        "got {err:?}"
-    );
-
-    core.validate_chain_state().expect("structural invariants");
 }
 
 /// BTC-02: the open refuses a checkpoint row above the best-fork tip.

@@ -29,9 +29,9 @@ const BTC_HEADERS: TableDefinition<(u64, u64), BtcRow> = TableDefinition::new("b
 const BTC_HASH_LOC: TableDefinition<&[u8], (u64, u64)> = TableDefinition::new("btc_hash_loc");
 /// Fork metadata: `fork_id → ForkMeta`.
 const BTC_FORKS: TableDefinition<u64, ForkMeta> = TableDefinition::new("btc_forks");
-/// The checkpoint table: the trusted set as configured at the last open, one
-/// header per difficulty period. A submission never grows it; an open adopts a
-/// higher configured entry.
+/// The checkpoint table: the trusted set as installed at the first open, one
+/// header per difficulty period. A submission never grows it, and an existing
+/// store refuses a configured entry it does not hold.
 const BTC_CHECKPOINTS: TableDefinition<u64, BtcHeader> = TableDefinition::new("btc_checkpoints");
 /// The canonical chain: the block hash the best fork holds at each height.
 /// This is the single source of truth for `header_at`/`height_of`; forks are
@@ -444,12 +444,14 @@ macro_rules! btc_read_methods {
         }
 
         /// The trusted checkpoint header stored at `height`, if any.
+        #[allow(dead_code)] // both transaction types; production uses it on the writer, tests read it from a snapshot
         pub(crate) fn checkpoint_at(&self, height: u64) -> Result<Option<BitcoinHeader>, Error> {
             let table = self.txn.open_table(BTC_CHECKPOINTS)?;
             Ok(table.get(height)?.map(|v| v.value().0))
         }
 
-        /// Every fork's metadata, by id, for the whole-state view.
+        /// Every fork's metadata, by id.
+        #[allow(dead_code)] // both transaction types; production uses it on the writer, tests read it from a snapshot
         pub(crate) fn all_forks(&self) -> Result<Vec<(u64, ForkMeta)>, Error> {
             let forks = self.txn.open_table(BTC_FORKS)?;
             let mut out = Vec::new();
@@ -462,6 +464,7 @@ macro_rules! btc_read_methods {
         }
 
         /// The height of the highest stored trusted checkpoint, if any.
+        #[allow(dead_code)] // both transaction types; production uses it on the writer, tests read it from a snapshot
         pub(crate) fn checkpoint_floor(&self) -> Result<Option<u64>, Error> {
             let table = self.txn.open_table(BTC_CHECKPOINTS)?;
             Ok(table.last()?.map(|(height, _)| height.value()))
@@ -510,6 +513,7 @@ macro_rules! btc_read_methods {
         }
 
         /// The highest height the canonical index holds, and its hash.
+        #[allow(dead_code)] // both transaction types; production uses it on the writer, tests read it from a snapshot
         pub(crate) fn canonical_tip(&self) -> Result<Option<(u64, BlockHash)>, Error> {
             let table = self.txn.open_table(BTC_CANONICAL)?;
             Ok(table
@@ -517,183 +521,10 @@ macro_rules! btc_read_methods {
                 .map(|(height, value)| (height.value(), value.value().0)))
         }
 
-        /// The header the canonical index names at `height`.
-        ///
-        /// A canonical hash with no stored row is a broken store, not a gap:
-        /// return an internal error so a reader cannot silently invent a hole.
-        #[allow(dead_code)] // available on both transaction types; the writer uses it in tests
-        pub(crate) fn canonical_header(&self, height: u64) -> Result<Option<BitcoinHeader>, Error> {
-            let Some(hash) = self.canonical_at(height)? else {
-                return Ok(None);
-            };
-            let Some((fork, stored_height)) = self.locate(&hash)? else {
-                return Err(Error::Internal(format!(
-                    "the canonical block {hash} at {height} has no stored row"
-                )));
-            };
-            self.header_at(fork, stored_height)
-        }
-
-        /// The store layout version, if recorded.
-        #[allow(dead_code)] // available on both transaction types; only the writer uses it
-        pub(crate) fn schema_version(&self) -> Result<Option<u64>, Error> {
-            self.meta_u64(META_SCHEMA_VERSION)
-        }
-
         /// The greatest caller clock seen, if any.
-        #[allow(dead_code)] // the read side is test-only; the writer uses it
+        #[allow(dead_code)] // both transaction types; production uses it on the writer, tests read it from a snapshot
         pub(crate) fn caller_clock_mark(&self) -> Result<Option<u64>, Error> {
             self.meta_u64(META_CALLER_CLOCK_MARK)
-        }
-
-        /// Cached tag states for the coinbase rows in `from..=to`.
-        ///
-        /// Rows are pruned when they stop being canonical, so the scan trusts
-        /// the stored canonicity and reads only the coinbase table.
-        #[allow(dead_code)]
-        pub(crate) fn coinbase_tags(
-            &self,
-            from: u64,
-            to: u64,
-        ) -> Result<Vec<(u64, CoinbaseTag)>, Error> {
-            let table = self.txn.open_table(BTC_COINBASES)?;
-            let mut out = Vec::new();
-            for item in table.range(from..=to)? {
-                let (height, row) = item?;
-                let row = row.value();
-                let state = match row.tag {
-                    Some(payload) => CoinbaseTag::Tagged(Tag::from_payload(&payload)),
-                    None => CoinbaseTag::Legacy,
-                };
-                out.push((height.value(), state));
-            }
-            Ok(out)
-        }
-
-        /// The stored coinbase row at `height`, if any.
-        #[allow(dead_code)]
-        pub(crate) fn coinbase_at(&self, height: u64) -> Result<Option<CoinbaseRow>, Error> {
-            let table = self.txn.open_table(BTC_COINBASES)?;
-            Ok(table.get(height)?.map(|v| v.value()))
-        }
-
-        /// The clock mode the store was initialized with, if recorded.
-        #[allow(dead_code)]
-        pub(crate) fn clock_mode(&self) -> Result<Option<ClockModeKind>, Error> {
-            let table = self.txn.open_table(BTC_META)?;
-            Ok(table
-                .get(META_CLOCK_MODE)?
-                .and_then(|value| value.value().as_text().and_then(ClockModeKind::parse)))
-        }
-
-        /// The cheap, always-on structural check: best fork, floor and mark.
-        ///
-        /// This is O(forks), not O(rows), so the open can run it before every
-        /// commit. The full row scan is [`validate_chain_state`], which is
-        /// test/debug-only.
-        #[allow(dead_code)] // available on both transaction types; the read side is test-only
-        pub(crate) fn validate_open_state(&self) -> Result<(), Error> {
-            let Some(best) = self.best_fork()? else {
-                return Ok(());
-            };
-            let best_meta = self
-                .fork_meta(best)?
-                .ok_or_else(|| Error::Internal(format!("the best fork {best} has no metadata")))?;
-            let tip_height = best_meta.tip_height;
-            let tip_header = self.header_at(best, tip_height)?.ok_or_else(|| {
-                Error::Internal(format!(
-                    "the best fork {best} has no row at its tip {tip_height}"
-                ))
-            })?;
-            if tip_header.block_hash() != best_meta.tip_hash {
-                return Err(Error::Internal(format!(
-                    "the best fork {best} tip hash does not match its metadata"
-                )));
-            }
-            let tip_work = self.work_at(best, tip_height)?.ok_or_else(|| {
-                Error::Internal(format!("the best fork {best} has no work at its tip"))
-            })?;
-            if tip_work != best_meta.tip_work {
-                return Err(Error::Internal(format!(
-                    "the best fork {best} tip work does not match its metadata"
-                )));
-            }
-
-            let zero = || Work::from_be_bytes([0; 32]);
-            let best_work = self.fork_chainwork(best)?.unwrap_or_else(zero);
-            for (fork, _) in self.all_forks()? {
-                if self.fork_chainwork(fork)?.unwrap_or_else(zero) > best_work {
-                    return Err(Error::Internal(format!(
-                        "fork {fork} carries more work than the best fork {best}"
-                    )));
-                }
-            }
-
-            let floor = self.checkpoint_floor()?;
-            if let Some(floor) = floor {
-                if floor > tip_height {
-                    return Err(Error::Internal(format!(
-                        "the checkpoint floor {floor} is above the best tip {tip_height}"
-                    )));
-                }
-                let entry = self.checkpoint_at(floor)?.ok_or_else(|| {
-                    Error::Internal(format!("no stored checkpoint at the floor {floor}"))
-                })?;
-                let on_best = self.header_at(best, floor)?;
-                if on_best.map(|header| header.block_hash()) != Some(entry.block_hash()) {
-                    return Err(Error::Internal(format!(
-                        "the checkpoint floor {floor} is not on the best chain"
-                    )));
-                }
-            }
-
-            if let Some((mark_height, mark_hash)) = self.finalized_mark()? {
-                if mark_height > tip_height {
-                    return Err(Error::Internal(format!(
-                        "the finality mark {mark_height} is above the best tip {tip_height}"
-                    )));
-                }
-                let on_best = self.header_at(best, mark_height)?;
-                if on_best.map(|header| header.block_hash()) != Some(mark_hash) {
-                    return Err(Error::Internal(format!(
-                        "the finality mark {mark_hash} at {mark_height} is not on the best chain"
-                    )));
-                }
-                if let Some(floor) = floor
-                    && mark_height < floor
-                {
-                    return Err(Error::Internal(format!(
-                        "the finality mark {mark_height} is below the checkpoint floor {floor}"
-                    )));
-                }
-            }
-
-            if self.canonical_at(tip_height)? != Some(best_meta.tip_hash) {
-                return Err(Error::Internal(format!(
-                    "the canonical index does not name the best tip {tip_height}"
-                )));
-            }
-            if let Some(floor) = floor
-                && floor <= tip_height
-            {
-                let entry = self.checkpoint_at(floor)?.ok_or_else(|| {
-                    Error::Internal(format!("no stored checkpoint at the floor {floor}"))
-                })?;
-                if self.canonical_at(floor)? != Some(entry.block_hash()) {
-                    return Err(Error::Internal(format!(
-                        "the canonical index does not name the floor {floor}"
-                    )));
-                }
-            }
-            if let Some((canonical_tip, _)) = self.canonical_tip()?
-                && canonical_tip > tip_height
-            {
-                return Err(Error::Internal(format!(
-                    "the canonical index reaches {canonical_tip}, above the best tip {tip_height}"
-                )));
-            }
-
-            Ok(())
         }
 
         /// The full structural check.
@@ -726,6 +557,12 @@ macro_rules! btc_read_methods {
             let best_work = self.fork_chainwork(best)?.unwrap_or_else(zero);
 
             for (fork, meta) in self.all_forks()? {
+                if meta.tip_height < meta.forkpoint {
+                    return Err(Error::Internal(format!(
+                        "fork {fork} has an empty header range: tip {} is below its forkpoint {}",
+                        meta.tip_height, meta.forkpoint
+                    )));
+                }
                 let work = self.fork_chainwork(fork)?.unwrap_or_else(zero);
                 if work > best_work {
                     return Err(Error::Internal(format!(
@@ -884,6 +721,51 @@ macro_rules! btc_read_methods {
 impl ReadTxn {
     btc_read_methods!();
 
+    /// The header the canonical index names at `height`.
+    ///
+    /// A canonical hash with no stored row is a broken store, not a gap:
+    /// return an internal error so a reader cannot silently invent a hole.
+    pub(crate) fn canonical_header(&self, height: u64) -> Result<Option<BitcoinHeader>, Error> {
+        let Some(hash) = self.canonical_at(height)? else {
+            return Ok(None);
+        };
+        let Some((fork, stored_height)) = self.locate(&hash)? else {
+            return Err(Error::Internal(format!(
+                "the canonical block {hash} at {height} has no stored row"
+            )));
+        };
+        self.header_at(fork, stored_height)
+    }
+
+    /// Cached tag states for the coinbase rows in `from..=to`.
+    ///
+    /// Rows are pruned when they stop being canonical, so the scan trusts
+    /// the stored canonicity and reads only the coinbase table.
+    pub(crate) fn coinbase_tags(
+        &self,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<(u64, CoinbaseTag)>, Error> {
+        let table = self.txn.open_table(BTC_COINBASES)?;
+        let mut out = Vec::new();
+        for item in table.range(from..=to)? {
+            let (height, row) = item?;
+            let row = row.value();
+            let state = match row.tag {
+                Some(payload) => CoinbaseTag::Tagged(Tag::from_payload(&payload)),
+                None => CoinbaseTag::Legacy,
+            };
+            out.push((height.value(), state));
+        }
+        Ok(out)
+    }
+
+    /// The stored coinbase row at `height`, if any.
+    pub(crate) fn coinbase_at(&self, height: u64) -> Result<Option<CoinbaseRow>, Error> {
+        let table = self.txn.open_table(BTC_COINBASES)?;
+        Ok(table.get(height)?.map(|v| v.value()))
+    }
+
     /// The first stored header on `fork_id` in `from_height..=tip_height`.
     #[cfg(test)]
     pub(crate) fn next_stored_header(
@@ -920,6 +802,165 @@ impl ReadTxn {
 
 impl WriteTxn {
     btc_read_methods!();
+
+    /// The store layout version, if recorded.
+    pub(crate) fn schema_version(&self) -> Result<Option<u64>, Error> {
+        self.meta_u64(META_SCHEMA_VERSION)
+    }
+
+    /// The clock mode the store was initialized with, if recorded.
+    pub(crate) fn clock_mode(&self) -> Result<Option<ClockModeKind>, Error> {
+        let table = self.txn.open_table(BTC_META)?;
+        Ok(table
+            .get(META_CLOCK_MODE)?
+            .and_then(|value| value.value().as_text().and_then(ClockModeKind::parse)))
+    }
+
+    /// The full structural check: best fork, floor, mark and every fork's
+    /// work.
+    ///
+    /// O(forks), not O(rows). It runs once per open. A commit uses
+    /// [`Self::validate_committed_state`], which checks only the forks the
+    /// transaction wrote. The full row scan is [`validate_chain_state`],
+    /// which is test/debug-only.
+    pub(crate) fn validate_open_state(&self) -> Result<(), Error> {
+        self.validate_state(None)
+    }
+
+    /// The per-commit structural check: the same invariants as
+    /// [`Self::validate_open_state`], but only the written forks are
+    /// compared against the best fork.
+    ///
+    /// A fork is never rewritten outside the commit that writes it, so a
+    /// fork the transaction did not touch cannot become heavier than the
+    /// best fork. The open proves the whole set once per process.
+    pub(crate) fn validate_committed_state(&self, touched: &[u64]) -> Result<(), Error> {
+        self.validate_state(Some(touched))
+    }
+
+    fn validate_state(&self, touched: Option<&[u64]>) -> Result<(), Error> {
+        let Some(best) = self.best_fork()? else {
+            return Ok(());
+        };
+        let best_meta = self
+            .fork_meta(best)?
+            .ok_or_else(|| Error::Internal(format!("the best fork {best} has no metadata")))?;
+        let tip_height = best_meta.tip_height;
+        let tip_header = self.header_at(best, tip_height)?.ok_or_else(|| {
+            Error::Internal(format!(
+                "the best fork {best} has no row at its tip {tip_height}"
+            ))
+        })?;
+        if tip_header.block_hash() != best_meta.tip_hash {
+            return Err(Error::Internal(format!(
+                "the best fork {best} tip hash does not match its metadata"
+            )));
+        }
+        let tip_work = self.work_at(best, tip_height)?.ok_or_else(|| {
+            Error::Internal(format!("the best fork {best} has no work at its tip"))
+        })?;
+        if tip_work != best_meta.tip_work {
+            return Err(Error::Internal(format!(
+                "the best fork {best} tip work does not match its metadata"
+            )));
+        }
+
+        // `tip_work` was just proved equal to the best tip row's work, so
+        // the metadata holds the comparison value; no parent walk needed.
+        let best_work = best_meta.tip_work;
+        match touched {
+            None => {
+                for (fork, meta) in self.all_forks()? {
+                    if meta.tip_work > best_work {
+                        return Err(Error::Internal(format!(
+                            "fork {fork} carries more work than the best fork {best}"
+                        )));
+                    }
+                }
+            }
+            Some(touched) => {
+                for &fork in touched {
+                    if fork == best {
+                        continue;
+                    }
+                    let meta = self.fork_meta(fork)?.ok_or_else(|| {
+                        Error::Internal(format!("the written fork {fork} has no metadata"))
+                    })?;
+                    if meta.tip_work > best_work {
+                        return Err(Error::Internal(format!(
+                            "fork {fork} carries more work than the best fork {best}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        let floor = self.checkpoint_floor()?;
+        if let Some(floor) = floor {
+            if floor > tip_height {
+                return Err(Error::Internal(format!(
+                    "the checkpoint floor {floor} is above the best tip {tip_height}"
+                )));
+            }
+            let entry = self.checkpoint_at(floor)?.ok_or_else(|| {
+                Error::Internal(format!("no stored checkpoint at the floor {floor}"))
+            })?;
+            let on_best = self.header_at(best, floor)?;
+            if on_best.map(|header| header.block_hash()) != Some(entry.block_hash()) {
+                return Err(Error::Internal(format!(
+                    "the checkpoint floor {floor} is not on the best chain"
+                )));
+            }
+        }
+
+        if let Some((mark_height, mark_hash)) = self.finalized_mark()? {
+            if mark_height > tip_height {
+                return Err(Error::Internal(format!(
+                    "the finality mark {mark_height} is above the best tip {tip_height}"
+                )));
+            }
+            let on_best = self.header_at(best, mark_height)?;
+            if on_best.map(|header| header.block_hash()) != Some(mark_hash) {
+                return Err(Error::Internal(format!(
+                    "the finality mark {mark_hash} at {mark_height} is not on the best chain"
+                )));
+            }
+            if let Some(floor) = floor
+                && mark_height < floor
+            {
+                return Err(Error::Internal(format!(
+                    "the finality mark {mark_height} is below the checkpoint floor {floor}"
+                )));
+            }
+        }
+
+        if self.canonical_at(tip_height)? != Some(best_meta.tip_hash) {
+            return Err(Error::Internal(format!(
+                "the canonical index does not name the best tip {tip_height}"
+            )));
+        }
+        if let Some(floor) = floor
+            && floor <= tip_height
+        {
+            let entry = self.checkpoint_at(floor)?.ok_or_else(|| {
+                Error::Internal(format!("no stored checkpoint at the floor {floor}"))
+            })?;
+            if self.canonical_at(floor)? != Some(entry.block_hash()) {
+                return Err(Error::Internal(format!(
+                    "the canonical index does not name the floor {floor}"
+                )));
+            }
+        }
+        if let Some((canonical_tip, _)) = self.canonical_tip()?
+            && canonical_tip > tip_height
+        {
+            return Err(Error::Internal(format!(
+                "the canonical index reaches {canonical_tip}, above the best tip {tip_height}"
+            )));
+        }
+
+        Ok(())
+    }
 
     /// The network the store was initialized for, if any. Recorded at
     /// initialization time so a resume with the wrong network is refused rather
@@ -1103,8 +1144,12 @@ impl WriteTxn {
         Ok(())
     }
 
-    /// Adopt trusted checkpoint rows into an existing store. The header rows
-    /// already exist; only the checkpoint table changes.
+    /// Write checkpoint rows directly. The header rows must already exist;
+    /// only the checkpoint table changes.
+    ///
+    /// Test-only: production no longer adopts entries into an existing store.
+    /// The specs use this to reproduce the table an older store could hold.
+    #[cfg(test)]
     pub(crate) fn put_checkpoint_rows(
         &self,
         entries: &[(u64, BitcoinHeader)],

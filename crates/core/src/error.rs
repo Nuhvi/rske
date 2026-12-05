@@ -44,6 +44,11 @@ pub enum Error {
     #[error("malformed trusted checkpoint line {line}: {detail}")]
     CheckpointFormat { line: usize, detail: String },
 
+    #[error(
+        "the store does not hold the configured checkpoint at height {height}; adopting new checkpoints on an existing store is not supported yet"
+    )]
+    CheckpointNotHeld { height: u64 },
+
     #[error("unknown ancestor {0}: the batch does not link to any stored header")]
     UnknownAncestor(BlockHash),
 

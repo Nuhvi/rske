@@ -30,8 +30,8 @@ use crate::{Action, Clocked, Config, Core, DIFFICULTY_PERIOD, Error, Outcome};
 
 /// The work of one header, computed from its target.
 ///
-/// The test model uses this, not `crate::header_work`, so a broken helper
-/// cannot agree with itself.
+/// The test model computes this itself rather than calling the production
+/// helper, so a broken helper cannot agree with itself.
 pub(super) fn model_work(header: &BitcoinHeader) -> Work {
     header.target().to_work()
 }

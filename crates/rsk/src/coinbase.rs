@@ -112,9 +112,9 @@ pub fn scan_for_tags(
 
 /// One backwards coinbase scan, one height at a time.
 ///
-/// The scan never goes below [`Core::coinbase_retention_floor`]: rows below the
-/// newest finalized difficulty boundary are pruned by policy, so refetching them
-/// would just create work for the next prune.
+/// The scan never goes below [`Core::coinbase_retention_floor`]: stopping at
+/// the newest finalized difficulty boundary keeps a fresh scan from walking the
+/// whole chain. Stored rows below it are kept, not deleted.
 pub struct Scanner<'a> {
     config: &'a Config,
     /// Next height to visit, descending. `None` once `stop_at` is passed.
