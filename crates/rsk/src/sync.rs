@@ -316,7 +316,7 @@ fn report(core: &Core, config: &Config, stats: &Stats) -> Result<SyncReport> {
     info!("chainwork: {chainwork} (log2 {:.1})", chainwork.log2());
 
     // 3. Genesis survived and the best chain contains the Bitcoin final block.
-    let genesis = core.header_at(0)?.context("genesis pruned")?;
+    let genesis = core.header_at(0)?.context("genesis missing")?;
     anyhow::ensure!(
         genesis.block_hash() == genesis_block(config.network).header.block_hash(),
         "genesis hash changed"
@@ -379,7 +379,7 @@ mod tests {
     #[test]
     fn locator_is_the_tip_then_genesis() -> anyhow::Result<()> {
         let (_dir, core) = initialized()?;
-        let checkpoints = rsk_core::btc::checkpoints::parse()?;
+        let checkpoints = rsk_core::embedded_checkpoints()?;
 
         // Only the tip boundary is within the last ten heights; genesis is
         // always appended as the fallback.

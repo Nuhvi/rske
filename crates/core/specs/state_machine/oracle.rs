@@ -135,12 +135,7 @@ pub(super) fn assert_outcome(
         ) => {
             assert_eq!(result.accepted, 0, "model expected a no-op");
             assert_eq!(
-                result.prev_best_fork,
-                Some(*best_fork),
-                "a no-op changed prev_best_fork"
-            );
-            assert_eq!(
-                result.best_fork,
+                after.best_fork,
                 Some(*best_fork),
                 "a no-op changed best_fork"
             );
@@ -161,12 +156,12 @@ pub(super) fn assert_outcome(
         ) => {
             assert_eq!(result.accepted, *accepted, "accepted count diverged");
             assert_eq!(
-                result.prev_best_fork,
+                before.best_fork,
                 Some(*prev_best_fork),
                 "prev_best_fork diverged"
             );
             assert_eq!(
-                result.best_fork,
+                after.best_fork,
                 Some(*best_fork),
                 "outcome best_fork diverged"
             );
@@ -212,9 +207,9 @@ pub(super) fn assert_outcome(
 
 // ── I.6 Invariants ──────────────────────────────────────────────────────────
 
-/// The thirteen invariants checked after every generated step.
+/// The fifteen invariants checked after every generated step.
 ///
-/// I1  the checkpoint floor and network never move (BTC-00, BTC-11)
+/// I1  the checkpoint floor and network never move (BTC-00, BTC-02, BTC-03)
 /// I2  fork metadata (id, parent, forkpoint, tip height, hash, work) is exact
 /// I3  every stored (fork, height, hash) row is exact and unique (BTC-06)
 /// I4  the best fork is exact (BTC-07)
@@ -228,10 +223,10 @@ pub(super) fn assert_outcome(
 /// I12 the Rootstock state is untouched (capability isolation)
 /// I13 `height_of` names a stored block as canonical exactly when it is on the
 ///     best chain (BTC-09); the RSK anchor rule reads this
-/// I14 the final block is at or above the checkpoint floor (FIN-01, RIB-01)
+/// I14 the final block is at or above the checkpoint floor (FIN-00, FIN-01)
 /// I15 the store's own structural invariants pass: contiguous reachable rows,
 ///     exact hash locations, increasing work, and the floor/mark on the best
-///     chain (BTC-08, BTC-09, BTC-11)
+///     chain (BTC-08, BTC-09)
 ///
 /// The per-step outcome check (`assert_outcome`) is separate: it pins the exact
 /// `Outcome` fields or error variant, and for a no-op or refusal it compares
@@ -241,7 +236,7 @@ pub(super) fn assert_outcome(
 pub(super) fn check_chain_invariants(sut: &BitcoinSut, model: &BitcoinChainModel) {
     let state = sut.core.state().expect("state");
 
-    // I1, BTC-00/BTC-11: the configured floor and network never move.
+    // I1, BTC-00/BTC-02/BTC-03: the configured floor and network never move.
     assert_eq!(
         state.checkpoint_floor,
         Some(model.checkpoint_floor),
@@ -249,7 +244,7 @@ pub(super) fn check_chain_invariants(sut: &BitcoinSut, model: &BitcoinChainModel
     );
     assert_eq!(state.network, Some(model.network), "the network changed");
 
-    // I14, FIN-01/RIB-01: the final block is the greater of the stored mark
+    // I14, FIN-00/FIN-01: the final block is the greater of the stored mark
     // and the highest trusted checkpoint at or below the tip.
     check_finality_floor_invariant(&state);
 
@@ -370,7 +365,7 @@ pub(super) fn check_chain_invariants(sut: &BitcoinSut, model: &BitcoinChainModel
     // uses. A stale row on an ancestor fork is stored but not canonical.
     check_height_of_invariant(sut, model);
 
-    // I15, BTC-08/BTC-09/BTC-11: the store's own structural invariants pass on
+    // I15, BTC-08/BTC-09: the store's own structural invariants pass on
     // the same snapshot the model checks. This is the safety net for the fork
     // tree itself, not just for the public reads.
     sut.core

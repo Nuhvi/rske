@@ -27,7 +27,9 @@ use redb::{Database, ReadTransaction, TypeName, Value, WriteTransaction};
 mod btc;
 mod rsk;
 
-pub(crate) use btc::{BtcReads, CoinbaseRow, ForkMeta};
+#[cfg(test)]
+pub(crate) use btc::ForkMeta;
+pub(crate) use btc::{BtcReads, CoinbaseRow};
 
 use crate::error::Error;
 

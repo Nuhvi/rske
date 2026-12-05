@@ -152,7 +152,8 @@ impl Node {
     pub fn export_checkpoints(&self) -> Result<String> {
         let finalized = self
             .core
-            .btc_final_height()?
+            .btc_final_block()?
+            .map(|b| b.height)
             .context("store has no trusted checkpoints")?;
         let checkpoints: Vec<_> = self
             .core
@@ -186,7 +187,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             ..Config::default()
         })?;
-        let checkpoints = rsk_core::btc::checkpoints::parse()?;
+        let checkpoints = rsk_core::embedded_checkpoints()?;
         assert_eq!(
             node.core().tip_height()?,
             Some(checkpoints.last().expect("embedded checkpoints").0)

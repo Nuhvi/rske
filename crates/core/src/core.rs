@@ -22,6 +22,7 @@ use bitcoin::Network;
 use bitcoin::block::{BlockHash, Header as BitcoinHeader};
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::consensus::Params;
+#[cfg(test)]
 use bitcoin::hashes::Hash as _;
 use bitcoin::merkle_tree::MerkleBlock;
 #[cfg(test)]
@@ -32,12 +33,14 @@ use rsk_consensus::config::ChainConfig;
 use crate::clock::{ClockMode, Clocked, Clockless};
 use crate::error::Error;
 use crate::rsk;
-use crate::store::{ForkMeta, ReadTxn, Store};
+use crate::store::Store;
+#[cfg(test)]
+use crate::store::{ForkMeta, ReadTxn};
 use crate::{RskEntry, RskSubmitOutcome, SubmitBitcoinOutcome, Tag};
 
 /// The storage backend a [`Core`] opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StoreConfig {
+pub(crate) enum StoreConfig {
     /// A file-backed redb store at this path.
     File(PathBuf),
     /// A volatile in-memory store.
@@ -52,7 +55,7 @@ pub enum StoreConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Where the store lives.
-    pub store: StoreConfig,
+    store: StoreConfig,
     /// Bitcoin consensus parameters used for header validation. The network
     /// they name also selects the finality rule, so there is no second copy
     /// of the network on the handle. The constructors fill them from
@@ -60,16 +63,16 @@ pub struct Config {
     pub(crate) params: Params,
     /// Rootstock consensus parameters the RSK tree validates against. Kept in
     /// step with `params.network`.
-    pub rsk_chain: Arc<ChainConfig>,
+    pub(crate) rsk_chain: Arc<ChainConfig>,
     /// The confirmation depth of the advance target, in blocks. The default is
     /// [`crate::COINBASE_MATURITY`], which is 100; zero names the tip.
     pub final_confirmations: u64,
     /// The trusted checkpoints fixed at each open.
     ///
-    /// The embedded set on mainnet, genesis on every other network, or a
-    /// caller list. Entry `k` sits at `k * DIFFICULTY_PERIOD`. The store
-    /// adopts the entries a shorter set left behind; a submission never
-    /// extends the set.
+    /// Production always uses the embedded set: mainnet's compiled-in
+    /// checkpoint file, or genesis on every other network. Tests may inject a
+    /// list. Entry `k` sits at `k * DIFFICULTY_PERIOD`. The store adopts the
+    /// entries a shorter set left behind; a submission never extends the set.
     checkpoints: CheckpointSource,
     /// A test-only scale on the bar. Production is exactly 1.0.
     #[cfg(test)]
@@ -82,10 +85,8 @@ pub(crate) enum CheckpointSource {
     /// The trusted checkpoints compiled into the crate: the embedded set on
     /// mainnet, genesis on every other network.
     Embedded,
-    /// A caller list, with heights resolved from the position.
-    List(Vec<(u64, BitcoinHeader)>),
-    /// An explicit list at explicit heights. Test-only: the synthetic fixtures
-    /// start at a recent height instead of genesis.
+    /// A test-only list at explicit heights. The synthetic fixtures start at a
+    /// recent height instead of genesis, so they skip the genesis check.
     #[cfg(test)]
     Explicit(Vec<(u64, BitcoinHeader)>),
 }
@@ -124,7 +125,6 @@ impl Config {
         let entries = match &self.checkpoints {
             #[cfg(test)]
             CheckpointSource::Explicit(entries) => return Ok(entries.clone()),
-            CheckpointSource::List(entries) => entries.clone(),
             CheckpointSource::Embedded => match self.params.network {
                 Network::Bitcoin => crate::btc::checkpoints::parse()?,
                 network => vec![(0, genesis_block(network).header)],
@@ -152,24 +152,6 @@ impl Config {
             });
         }
         Ok(())
-    }
-
-    /// Fix the trusted checkpoints to a list of period-start headers.
-    ///
-    /// Entry `k` sits at height `k * DIFFICULTY_PERIOD`; entry zero must be the
-    /// network genesis. The open adopts the entries that a shorter set left
-    /// behind, and a submission never extends the set.
-    #[must_use]
-    pub fn with_trusted_checkpoints(mut self, headers: &[BitcoinHeader]) -> Self {
-        let period = crate::DIFFICULTY_PERIOD;
-        self.checkpoints = CheckpointSource::List(
-            headers
-                .iter()
-                .enumerate()
-                .map(|(k, header)| (k as u64 * period, *header))
-                .collect(),
-        );
-        self
     }
 
     /// Replace the embedded trusted checkpoints with an explicit list.
@@ -274,15 +256,9 @@ impl<M: ClockMode> Core<M> {
         Ok(core)
     }
 
-    /// Drop every Bitcoin table and initialize again from the configuration
-    /// (destructive: replay from an empty store).
-    pub fn reset(&self) -> Result<(), Error> {
-        self.store.reset_btc()?;
-        self.initialize_with_checkpoints()
-    }
-
     /// Drop every Rootstock table, keeping the Bitcoin side intact.
-    pub fn reset_rsk(&self) -> Result<(), Error> {
+    #[cfg(test)]
+    pub(crate) fn reset_rsk(&self) -> Result<(), Error> {
         self.store.reset_rsk()
     }
 
@@ -311,7 +287,6 @@ impl<M: ClockMode> Core<M> {
             Action::SetCoinbaseTag { height, tag } => {
                 Outcome::CoinbaseTagUpdated(self.set_coinbase_tag_impl(height, tag)?)
             }
-            Action::PruneCoinbases => Outcome::CoinbasesPruned(self.prune_coinbases_impl()?),
             Action::ProposeCheckpoint { entry } => {
                 Outcome::CheckpointProposed(self.propose_checkpoint_impl(entry)?)
             }
@@ -340,7 +315,8 @@ impl<M: ClockMode> Core<M> {
     /// ([`Core::stored_headers`], [`Core::canonical_headers`],
     /// [`Core::finalized_checkpoints`], [`Core::coinbase_tags`],
     /// [`Core::rsk_headers_back`]).
-    pub fn state(&self) -> Result<CoreState, Error> {
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> Result<CoreState, Error> {
         let txn = self.store.read()?;
         let mut forks: Vec<ForkState> = txn
             .all_forks()?
@@ -397,7 +373,8 @@ impl<M: ClockMode> Core<M> {
     ///
     /// The rows are streamed from the read snapshot: a caller that only needs
     /// the first few does not pay for the whole tree.
-    pub fn stored_headers(&self) -> Result<StoredHeaders, Error> {
+    #[cfg(test)]
+    pub(crate) fn stored_headers(&self) -> Result<StoredHeaders, Error> {
         let txn = self.store.read()?;
         let forks = txn.all_forks()?;
         Ok(StoredHeaders {
@@ -416,7 +393,8 @@ impl<M: ClockMode> Core<M> {
     /// trusted checkpoint it yields every contiguous height through the tip.
     /// Yields an [`Error::Internal`] once if a canonical height has no stored
     /// row.
-    pub fn canonical_headers(&self) -> Result<CanonicalHeaders, Error> {
+    #[cfg(test)]
+    pub(crate) fn canonical_headers(&self) -> Result<CanonicalHeaders, Error> {
         let txn = self.store.read()?;
         let Some(best) = txn.best_fork()? else {
             return Ok(CanonicalHeaders::empty());
@@ -438,7 +416,8 @@ impl<M: ClockMode> Core<M> {
     /// Where a stored block lives, canonical or not.
     ///
     /// Returns `(fork_id, height)` for the fork that stores the block.
-    pub fn locate(&self, hash: &BlockHash) -> Result<Option<(u64, u64)>, Error> {
+    #[cfg(test)]
+    pub(crate) fn locate(&self, hash: &BlockHash) -> Result<Option<(u64, u64)>, Error> {
         self.store.read()?.locate(hash)
     }
 }
@@ -462,7 +441,8 @@ impl Core<Clocked> {
     }
 
     /// Open an in-memory store (no disk I/O) for the given network.
-    pub fn try_in_memory(network: Network) -> Result<Self, Error> {
+    #[cfg(test)]
+    pub(crate) fn try_in_memory(network: Network) -> Result<Self, Error> {
         Self::build(Config::in_memory(network))
     }
 }
@@ -480,11 +460,6 @@ impl Core<Clockless> {
     pub fn open_clockless(path: &Path, network: Network) -> Result<Self, Error> {
         Self::build(Config::open(path, network))
     }
-
-    /// Open a clockless in-memory store (no disk I/O) for the given network.
-    pub fn try_in_memory_clockless(network: Network) -> Result<Self, Error> {
-        Self::build(Config::in_memory(network))
-    }
 }
 
 /// Every state-changing operation the core can perform.
@@ -493,7 +468,7 @@ impl Core<Clockless> {
 /// crate-visible `Core::apply`. External callers use the typed methods, so
 /// the clock mode cannot be bypassed by building an action directly.
 #[derive(Debug)]
-pub enum Action<'a> {
+pub(crate) enum Action<'a> {
     /// Submit a run of Bitcoin headers at the caller's clock.
     SubmitBitcoinHeaders {
         headers: &'a [BitcoinHeader],
@@ -511,8 +486,6 @@ pub enum Action<'a> {
     },
     /// Backfill the cached tag on a coinbase row.
     SetCoinbaseTag { height: u64, tag: Option<Tag> },
-    /// Drop coinbases below the retention floor.
-    PruneCoinbases,
     /// Propose an RSK checkpoint block and make it a forest root.
     ProposeCheckpoint { entry: &'a RskEntry },
     /// Validate and store a contiguous RSK run with its uncle lists.
@@ -528,11 +501,10 @@ pub enum Action<'a> {
 
 /// What `Core::apply` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
+pub(crate) enum Outcome {
     BitcoinSubmitted(SubmitBitcoinOutcome),
     CoinbaseStored,
     CoinbaseTagUpdated(bool),
-    CoinbasesPruned(usize),
     CheckpointProposed(B256),
     RskSubmitted(RskSubmitOutcome),
     SyncTipSet,
@@ -541,37 +513,41 @@ pub enum Outcome {
 
 /// The whole stored state, as [`Core::state`] reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CoreState {
-    pub network: Option<Network>,
-    pub best_fork: Option<u64>,
+#[cfg(test)]
+pub(crate) struct CoreState {
+    pub(crate) network: Option<Network>,
+    pub(crate) best_fork: Option<u64>,
     /// The Bitcoin final block as a stored block identity.
-    pub btc_final: Option<crate::BtcFinalBlock>,
+    pub(crate) btc_final: Option<crate::BtcFinalBlock>,
     /// The height of the highest stored trusted checkpoint.
-    pub checkpoint_floor: Option<u64>,
+    pub(crate) checkpoint_floor: Option<u64>,
     /// The greatest caller clock seen, if any.
-    pub caller_clock_mark: Option<u64>,
-    pub forks: Vec<ForkState>,
-    pub rootstock: RskState,
+    pub(crate) caller_clock_mark: Option<u64>,
+    pub(crate) forks: Vec<ForkState>,
+    pub(crate) rootstock: RskState,
 }
 
 /// One stored Bitcoin header, with the fork and height it occupies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct StoredHeader {
-    pub fork: u64,
-    pub height: u64,
-    pub hash: BlockHash,
+#[cfg(test)]
+pub(crate) struct StoredHeader {
+    pub(crate) fork: u64,
+    pub(crate) height: u64,
+    pub(crate) hash: BlockHash,
 }
 
 /// Streams every stored Bitcoin header, one row at a time.
 ///
 /// Created by [`Core::stored_headers`]. Rows are grouped by fork and ascending
 /// height. The underlying read snapshot is held for the life of the iterator.
-pub struct StoredHeaders {
+#[cfg(test)]
+pub(crate) struct StoredHeaders {
     txn: ReadTxn,
     forks: std::vec::IntoIter<(u64, ForkMeta)>,
     current: Option<(u64, u64, u64)>, // (fork, next height, tip height)
 }
 
+#[cfg(test)]
 impl Iterator for StoredHeaders {
     type Item = Result<StoredHeader, Error>;
 
@@ -613,12 +589,14 @@ impl Iterator for StoredHeaders {
 ///
 /// Created by [`Core::canonical_headers`]. Holds one read snapshot while it
 /// yields rows.
-pub struct CanonicalHeaders {
+#[cfg(test)]
+pub(crate) struct CanonicalHeaders {
     txn: Option<ReadTxn>,
     next: u64,
     tip: u64,
 }
 
+#[cfg(test)]
 impl CanonicalHeaders {
     fn empty() -> Self {
         Self {
@@ -629,6 +607,7 @@ impl CanonicalHeaders {
     }
 }
 
+#[cfg(test)]
 impl Iterator for CanonicalHeaders {
     type Item = Result<BitcoinHeader, Error>;
 
@@ -670,24 +649,51 @@ impl Iterator for CanonicalHeaders {
 
 /// One Bitcoin fork: its identity, parent and tip.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ForkState {
-    pub id: u64,
-    pub forkpoint: u64,
-    pub parent: Option<u64>,
-    pub tip_height: u64,
-    pub tip_hash: [u8; 32],
-    pub tip_work: [u8; 32],
+#[cfg(test)]
+pub(crate) struct ForkState {
+    pub(crate) id: u64,
+    pub(crate) forkpoint: u64,
+    pub(crate) parent: Option<u64>,
+    pub(crate) tip_height: u64,
+    pub(crate) tip_hash: [u8; 32],
+    pub(crate) tip_work: [u8; 32],
 }
 
 /// The Rootstock forest: stored headers, proposed roots and the sync tip.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct RskState {
+#[cfg(test)]
+pub(crate) struct RskState {
     /// Every stored header hash, sorted.
-    pub forest: Vec<[u8; 32]>,
+    pub(crate) forest: Vec<[u8; 32]>,
     /// Every proposed RSK checkpoint root, sorted.
-    pub roots: Vec<[u8; 32]>,
+    pub(crate) roots: Vec<[u8; 32]>,
     /// The recorded sync tip exactly as stored (may name an unstored header).
-    pub sync_tip: Option<[u8; 32]>,
+    pub(crate) sync_tip: Option<[u8; 32]>,
     /// What `rsk_sync_tip` resolves to: a stored header, or nothing.
-    pub sync_tip_header: Option<([u8; 32], u64)>,
+    pub(crate) sync_tip_header: Option<([u8; 32], u64)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::blockdata::constants::genesis_block;
+
+    /// BTC-01: the trusted set starts at the network genesis and holds a
+    /// header. The embedded set must pass the same check.
+    #[test]
+    fn btc_01_checkpoint_validity() {
+        let genesis = genesis_block(Network::Bitcoin).header;
+        Config::validate_trusted(&[(0, genesis)], Network::Bitcoin)
+            .expect("the network genesis is accepted");
+
+        let other = genesis_block(Network::Testnet).header;
+        let err = Config::validate_trusted(&[(0, other)], Network::Bitcoin).unwrap_err();
+        assert!(
+            matches!(err, Error::CheckpointFormat { line: 0, .. }),
+            "got {err:?}"
+        );
+
+        let err = Config::validate_trusted(&[], Network::Bitcoin).unwrap_err();
+        assert!(matches!(err, Error::CheckpointFormat { .. }), "got {err:?}");
+    }
 }

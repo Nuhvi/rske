@@ -152,7 +152,11 @@ fn rsk_fixture() -> &'static RskFixture {
     static FIXTURE: OnceLock<RskFixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
         let core = btc_with_tail();
-        let mark = core.btc_final_height().expect("read").expect("initialized");
+        let mark = core
+            .btc_final_block()
+            .expect("read")
+            .map(|b| b.height)
+            .expect("initialized");
         let tail_start = core
             .finalized_checkpoint()
             .expect("read")
@@ -423,7 +427,7 @@ impl StateMachineTest for RskMachine {
 /// R1 regression: a proposal anchored on a stale ancestor block is refused.
 ///
 /// A heavier child fork makes the base trunk a dead branch. The trunk keeps its
-/// rows above the child's forkpoint until an advance trims them. One of those
+/// rows above the child's forkpoint; the advance no longer trims them. One of those
 /// stale rows sits inside the finalized Bitcoin tail, but it is not canonical:
 /// the anchor rule must refuse a checkpoint built on it.
 #[test]

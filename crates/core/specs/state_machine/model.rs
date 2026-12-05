@@ -94,8 +94,9 @@ pub(super) struct BitcoinChainModel {
     /// The highest trusted checkpoint.
     pub(super) checkpoint_floor: u64,
     checkpoint_heights: Vec<u64>,
-    /// Slots indexed by fork id. A pruned fork becomes `None`, so the surviving
-    /// ids stay stable, as they do in the store.
+    /// Slots indexed by fork id. A removed fork becomes `None`, so the
+    /// surviving ids stay stable, as they do in the store. The current model
+    /// never removes a fork; the slot shape keeps that option open.
     pub(super) forks: Vec<Option<ModelFork>>,
     pub(super) best_fork: u64,
     pub(super) final_height: u64,
@@ -158,15 +159,6 @@ impl BitcoinChainModel {
     /// The best chain's tip height.
     pub(super) fn tip(&self) -> u64 {
         self.fork(self.best_fork).tip_height()
-    }
-
-    /// The number of rows stored across every live fork.
-    pub(super) fn stored_rows(&self) -> usize {
-        self.forks
-            .iter()
-            .flatten()
-            .map(|fork| fork.rows.len())
-            .sum()
     }
 
     fn checkpoint_at(&self, height: u64) -> bool {
@@ -275,38 +267,6 @@ impl BitcoinChainModel {
             }
         }
         chain
-    }
-
-    /// Trim every fork whose chain does not contain `(height, hash)` at its
-    /// first divergence from the canonical chain. A fork with no row left goes.
-    pub(super) fn trim_forks(&mut self, height: u64, hash: BlockHash) {
-        let best = self.best_fork;
-        for id in 0..self.forks.len() as u64 {
-            let Some(fork) = self.forks[id as usize].as_ref() else {
-                continue;
-            };
-            if id == best || self.contains(id, height, hash) {
-                continue;
-            }
-            let tip = fork.tip_height();
-            let forkpoint = fork.forkpoint;
-            let mut divergence = None;
-            for at in self.first_stored_height()..=tip {
-                if self.chain_block(id, at) != self.chain_block(best, at) {
-                    divergence = Some(at);
-                    break;
-                }
-            }
-            let Some(first) = divergence else {
-                continue;
-            };
-            let from = first.max(forkpoint);
-            let fork = self.forks[id as usize].as_mut().expect("live fork");
-            fork.rows.retain(|(row, _, _)| *row < from);
-            if from <= forkpoint || fork.rows.is_empty() {
-                self.forks[id as usize] = None;
-            }
-        }
     }
 
     /// Apply one submission to the model.
@@ -513,7 +473,7 @@ impl Case {
             .max(self.model.first_stored_height())
     }
 
-    /// Move the block and trim every fork that excludes it.
+    /// Move the block. Stored forks are left in place.
     fn advance_block(&mut self, height: u64) {
         let hash = self
             .model
@@ -521,7 +481,6 @@ impl Case {
             .expect("the target is on the best chain");
         self.model.final_height = height;
         self.model.final_hash = hash;
-        self.model.trim_forks(height, hash);
     }
 
     /// The automatic advance: the clock, then the target, then the bar.

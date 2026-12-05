@@ -10,8 +10,9 @@
 //! One driver uses the model: `RskeMachine` seeds a history with either an
 //! inert or a live confirmation depth, then submits a header or applies the
 //! trusted advance. The inert regime keeps the final block fixed so the chain
-//! tree is the subject; the live regime moves the final block, trims dead forks
-//! and gates submissions below it. The init distribution covers both.
+//! tree is the subject; the live regime moves the final block and gates
+//! submissions below it. Stored forks are kept in place. The init distribution
+//! covers both.
 //!
 //! The deterministic scenarios stay in `bitcoin_header_chain.rs` and
 //! `bitcoin_finality.rs`; this module owns the generated cases and the
@@ -102,10 +103,10 @@ prop_state_machine! {
     /// history.
     ///
     /// This is the composition property: the same model and invariants, but a
-    /// short sequence instead of one transition. A live depth can advance and
-    /// trim forks between steps, so extension, forking, best-fork switching,
-    /// structural gates, trims and clock updates must compose without
-    /// violating I1–I14 at any intermediate step.
+    /// short sequence instead of one transition. A live depth can advance the
+    /// mark between steps, so extension, forking, best-fork switching,
+    /// structural gates and clock updates must compose without violating
+    /// I1–I14 at any intermediate step.
     #[test]
     fn rske_machine_sequences(sequential SEQUENCE_MIN..=SEQUENCE_MAX => RskeMachine);
 }

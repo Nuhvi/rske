@@ -69,7 +69,7 @@ impl Tag {
     /// Returns the last `RSKBLOCK:` whose 32-byte payload is complete and has
     /// at most [`MAX_BYTES_AFTER_MERGED_MINING_HASH`] bytes after it to the end
     /// of `bytes`.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let at = find_last_subsequence(bytes, RSK_TAG)?;
         let after = bytes.get(at + RSK_TAG.len()..)?;
         if after.len() < TAG_PAYLOAD_SIZE
@@ -84,7 +84,7 @@ impl Tag {
     /// The 32-byte wire payload: prefix (20) + CPV (7) + uncle count (1) + BN
     /// (4).
     #[must_use]
-    pub fn to_payload(self) -> [u8; TAG_PAYLOAD_SIZE] {
+    pub(crate) fn to_payload(self) -> [u8; TAG_PAYLOAD_SIZE] {
         let mut payload = [0u8; TAG_PAYLOAD_SIZE];
         payload[..HASH_FOR_MERGED_MINING_PREFIX_LENGTH].copy_from_slice(&self.prefix);
         payload[HASH_FOR_MERGED_MINING_PREFIX_LENGTH..27].copy_from_slice(&self.cpv);
@@ -94,7 +94,7 @@ impl Tag {
     }
 
     /// Decode a 32-byte payload previously produced by [`Self::to_payload`].
-    pub fn from_payload(payload: &[u8; TAG_PAYLOAD_SIZE]) -> Self {
+    pub(crate) fn from_payload(payload: &[u8; TAG_PAYLOAD_SIZE]) -> Self {
         let mut prefix = [0u8; HASH_FOR_MERGED_MINING_PREFIX_LENGTH];
         prefix.copy_from_slice(&payload[..HASH_FOR_MERGED_MINING_PREFIX_LENGTH]);
         let mut cpv = [0u8; 7];

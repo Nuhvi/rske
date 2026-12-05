@@ -19,35 +19,36 @@
 // is intentional; every fallible method returns it.
 #![allow(clippy::result_large_err)]
 
-pub mod btc;
+mod btc;
 mod clock;
-pub mod coinbase_tag;
+mod coinbase_tag;
 mod core;
-pub mod error;
-pub mod rsk;
+mod error;
+mod rsk;
 mod store;
 
 #[cfg(test)]
 #[path = "../specs/mod.rs"]
 mod specs;
 
-pub use btc::finality::{COINBASE_MATURITY, is_checkpoint};
-pub use btc::validation::MEDIAN_TIME_PAST;
+pub use btc::checkpoints::parse as embedded_checkpoints;
+pub use btc::finality::COINBASE_MATURITY;
+#[cfg(test)]
+pub(crate) use btc::validation::MEDIAN_TIME_PAST;
 pub use btc::{
     BtcFinalBlock, Coinbase, CoinbaseTag, CoinbaseTags, FinalizedCheckpoints, SubmitBitcoinOutcome,
-    bip34_height, header_work,
+    bip34_height,
 };
 pub use clock::{ClockMode, ClockModeKind, Clocked, Clockless};
 pub use coinbase_tag::Tag;
 pub(crate) use core::{Action, Outcome};
-pub use core::{
-    CanonicalHeaders, Config, Core, CoreState, ForkState, RskState, StoreConfig, StoredHeader,
-    StoredHeaders,
-};
+pub use core::{Config, Core};
+#[cfg(test)]
+pub(crate) use core::{CoreState, ForkState, RskState, StoredHeader};
 pub use error::Error;
 pub use rsk::{
     FIVE_SIGMA_ALPHA, HeaderRef, RootScore, RskEntry, RskHeadersBack, RskSubmitOutcome, Scoreboard,
-    Share, WORK_EQUIVALENT_BLOCKS, min_tags_for_fraud_proof, oldest_checkpoint,
-    required_endorsements, score,
+    Share, min_tags_for_fraud_proof, oldest_checkpoint, required_endorsements, score,
 };
-pub use store::DIFFICULTY_PERIOD;
+#[cfg(test)]
+pub(crate) use store::DIFFICULTY_PERIOD;

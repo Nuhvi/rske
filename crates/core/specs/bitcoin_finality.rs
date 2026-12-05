@@ -20,9 +20,9 @@
 //! 2.3-year weight and at five years, and from the block's own header across a
 //! difficulty boundary; the effective clock with 10 rows and with 11, the bar
 //! on the caller-clock mark and on the chain time; the fork gate at the block,
-//! above it, on a trimmed prefix and on a fork of a fork; the trim of a dead
-//! fork and the retention of a fork above the block; and coinbase retention
-//! across a move.
+//! above it, on a stored fork and on a fork of a fork; the retention of a
+//! dead fork and of a fork above the block; and coinbase retention across a
+//! move.
 //!
 //! The generated history model and the Bitcoin state machine live in
 //! `state_machine/`; this file owns the deterministic FIN scenarios.
@@ -262,7 +262,10 @@ fn fin_00_the_block_is_a_stored_identity() {
         core.btc_final_block().expect("read").expect("a block")
     );
     // The height reader agrees.
-    assert_eq!(core.btc_final_height().expect("read"), Some(block.height));
+    assert_eq!(
+        core.btc_final_block().expect("read").map(|b| b.height),
+        Some(block.height)
+    );
 }
 
 /// FIN-00: a reopen with the same checkpoint set keeps the block.
@@ -625,14 +628,13 @@ fn fin_02_a_fork_of_a_fork_above_the_block_extends() {
     );
 }
 
-/// FIN-02: a fork from the trimmed canonical prefix is refused.
+/// FIN-02: extending a stored fork below the block is refused.
 ///
-/// Scenario: Trimmed prefix extends below the block. After the advance trims
-/// the dead chain, the retained prefix is the canonical chain; a sibling of
-/// its root is below the block at its forkpoint and is refused. The dead fork
-/// itself has no row left and is removed.
+/// Scenario: Stored fork below the block. The dead fork stays stored after the
+/// advance; a sibling of its root is below the block at its forkpoint and is
+/// refused.
 #[test]
-fn fin_02_a_trimmed_prefix_below_the_block_is_refused() {
+fn fin_02_a_stored_fork_below_the_block_is_refused() {
     let core = zero_bar_core(2);
     // The root chain: five rows above the checkpoint.
     let root = grow_clockless(&core, 5, 1);
@@ -642,18 +644,22 @@ fn fin_02_a_trimmed_prefix_below_the_block_is_refused() {
     expect_accepted(&core, &fork, None);
     assert_ne!(core.best_fork().expect("read"), Some(0));
 
-    // A clocked submission advances along the new best chain, which trims the
-    // dead fork to its divergence from the canonical chain.
+    // A clocked submission advances along the new best chain. The dead fork
+    // stays stored.
     let more = extend(&fork[5], 1, 1);
     expect_accepted(&core, &more, Some(clock_after(10)));
     let block = final_block(&core);
     assert!(
         block.height > CHECKPOINT_HEIGHT + 3,
-        "the block is above the dead fork's trimmed tip"
+        "the block is above the dead fork's tip"
     );
 
-    // A sibling of the fork root: its parent is the dead fork's tip, below the
-    // block.
+    assert!(
+        core.locate(&root[4].block_hash()).expect("read").is_some(),
+        "the dead fork stays stored"
+    );
+
+    // A sibling of a dead-fork row: its parent is below the block.
     let sibling = mine(root[2].block_hash(), root[2].time + 1, 55);
     let err = expect_err(&core, &[sibling], None);
     assert!(
@@ -805,12 +811,12 @@ fn fin_04_the_trusted_call_works_on_testnet() {
 
 // ── FIN-05: the advance ────────────────────────────────────────────────────
 
-/// FIN-05: a move trims a dead fork at its first divergence.
+/// FIN-05: a move keeps a dead fork in place.
 ///
-/// Scenarios: Advance, Forks trimmed at the divergence. The dead fork loses
-/// every row and is removed; canonical rows stay.
+/// The advance no longer trims stored forks. A branch whose chain excludes the
+/// mark stays stored but the fork gate refuses to extend it.
 #[test]
-fn fin_05_a_move_trims_a_dead_fork() {
+fn fin_05_a_move_keeps_a_dead_fork() {
     let core = zero_bar_core(2);
     grow_clockless(&core, 10, 1);
     // A dead fork from height +5, five rows to +9.
@@ -822,17 +828,25 @@ fn fin_05_a_move_trims_a_dead_fork() {
     let more = extend(&canonical(&core, CHECKPOINT_HEIGHT + 10), 1, 1);
     expect_accepted(&core, &more, Some(clock_after(11)));
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 9);
-    // Every row of the fork is gone: it diverged at its first height.
+    // Every row of the fork stays.
     assert!(
-        core.locate(&fork[0].block_hash()).expect("read").is_none(),
-        "the dead fork survived the move"
+        core.locate(&fork[0].block_hash()).expect("read").is_some(),
+        "the dead fork was removed by the move"
     );
-    // With no row left, the fork itself is gone.
-    assert_eq!(
-        core.state().expect("state").forks.len(),
-        1,
-        "the empty fork stayed in the tree"
+    assert!(core.locate(&fork[4].block_hash()).expect("read").is_some());
+    // The fork stays in the tree.
+    assert_eq!(core.state().expect("state").forks.len(), 2);
+
+    // Extending it is refused because its chain excludes the mark.
+    let dead_child = mine(fork[4].block_hash(), fork[4].time + 1, 31);
+    let err = core
+        .submit_bitcoin_headers(&[dead_child], clock_after(12))
+        .expect_err("a dead fork below the mark must not extend");
+    assert!(
+        matches!(err, Error::ForkBelowFinalized { .. }),
+        "got {err:?}"
     );
+
     // The canonical rows stay.
     for height in CHECKPOINT_HEIGHT..=CHECKPOINT_HEIGHT + 11 {
         assert!(core.header_at(height).expect("read").is_some());
@@ -841,8 +855,7 @@ fn fin_05_a_move_trims_a_dead_fork() {
 
 /// FIN-05: a fork above the block survives the move.
 ///
-/// Scenario: Fork above the block stays. The fork's chain contains the block,
-/// so the trim keeps all of its rows.
+/// Scenario: Fork above the block stays. The fork's chain contains the block.
 #[test]
 fn fin_05_a_fork_above_the_block_survives() {
     let core = zero_bar_core(2);
@@ -859,15 +872,15 @@ fn fin_05_a_fork_above_the_block_survives() {
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 9);
     assert!(
         core.locate(&fork[0].block_hash()).expect("read").is_some(),
-        "the fork above the block was trimmed"
+        "the fork above the block was removed"
     );
     assert!(core.locate(&fork[1].block_hash()).expect("read").is_some());
 }
 
 /// FIN-05: a move keeps the canonical coinbase row.
 ///
-/// Scenarios: Forks trimmed at the divergence (FIN-05), Canonical rows stay
-/// (FIN-00). The separate coinbase store is not pruned by a header advance.
+/// Scenarios: Stored rows stay (FIN-05), Canonical rows stay (FIN-00). The
+/// separate coinbase store is not pruned by a header advance.
 #[test]
 fn fin_05_a_coinbase_survives_the_move() {
     // The checkpoint is a block whose merkle root commits to a coinbase, so the
@@ -1491,7 +1504,7 @@ fn fin_10_no_clock_does_not_advance() {
         .expect("clockless submission");
     assert_eq!(outcome.accepted, 10);
     assert_eq!(
-        core.btc_final_height().expect("read"),
+        core.btc_final_block().expect("read").map(|b| b.height),
         Some(CHECKPOINT_HEIGHT),
         "a clockless core must not advance the final block"
     );

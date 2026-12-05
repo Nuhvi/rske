@@ -29,10 +29,11 @@ use super::support::{
     core_from_history, core_from_history_without_canonical, expect_accepted, expect_err, mine,
     mine_bad, mine_with_bits, submit, synthetic_core,
 };
-use crate::{Config, Core, DIFFICULTY_PERIOD, Error, Outcome, SubmitBitcoinOutcome, header_work};
+use crate::btc::header_work;
+use crate::{Config, Core, DIFFICULTY_PERIOD, Error, Outcome, SubmitBitcoinOutcome};
 
 // ══════════════════════════════════════════════════════════════════════════════
-// Scenario tests (BTC-00 to BTC-12)
+// Scenario tests (BTC-00 to BTC-10)
 //
 // Each test seeds only the history it needs and asserts the concrete contract.
 // The `// Scenario:` comments name the spec scenario each block proves. The
@@ -114,48 +115,12 @@ fn btc_00_trusted_checkpoints() {
     );
 }
 
-/// BTC-01: the trusted set starts at the network genesis and holds a header.
-///
-/// A genesis-only set opens; a non-genesis first entry and an empty set fail
-/// with `CheckpointFormat`.
-#[test]
-fn btc_01_checkpoint_validity() {
-    let genesis = bitcoin::blockdata::constants::genesis_block(Network::Bitcoin).header;
-
-    // Scenario: A genesis-only set opens
-    // The public positional path accepts the real genesis and sets the floor.
-    let core =
-        Core::try_new(Config::in_memory(Network::Bitcoin).with_trusted_checkpoints(&[genesis]))
-            .expect("a genesis-only set opens");
-    assert_eq!(core.state().expect("state").checkpoint_floor, Some(0));
-
-    // Scenario: First entry is not genesis
-    let bad = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
-    let err =
-        match Core::try_new(Config::in_memory(Network::Bitcoin).with_trusted_checkpoints(&[bad])) {
-            Ok(_) => panic!("a non-genesis first entry must be refused"),
-            Err(err) => err,
-        };
-    assert!(
-        matches!(err, Error::CheckpointFormat { line: 0, .. }),
-        "got {err:?}"
-    );
-
-    // Scenario: Empty set
-    let err = match Core::try_new(Config::in_memory(Network::Bitcoin).with_trusted_checkpoints(&[]))
-    {
-        Ok(_) => panic!("an empty set must be refused"),
-        Err(err) => err,
-    };
-    assert!(matches!(err, Error::CheckpointFormat { .. }), "got {err:?}");
-}
-
 /// BTC-02: reopening compares the network and every stored checkpoint, and
 /// changes nothing.
 ///
 /// Covers the same set, a longer set above the tip, a different network, a
 /// different entry at the first and the highest height, a matching higher entry
-/// that is adopted and prunes, and a conflicting higher entry that is refused.
+/// that is adopted, and a conflicting higher entry that is refused.
 #[test]
 fn btc_02_store_identity() {
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
@@ -247,8 +212,8 @@ fn btc_02_store_identity() {
     drop(core);
 
     // Scenario: Matching higher checkpoint
-    // The synced boundary matches the fork's tip, so the open adopts it, raises
-    // the floor and prunes the transient trunk row.
+    // The synced boundary matches the fork's tip, so the open adopts it and
+    // raises the floor. Stored rows are left in place.
     let core = core_from_history(chain_config(), &history).expect("seeded core");
     let synced_state = core.state().expect("state");
     let matching_longer = [
@@ -270,15 +235,15 @@ fn btc_02_store_identity() {
         .iter()
         .find(|fork| fork.id == 0)
         .expect("the base trunk");
-    assert_eq!(trunk.tip_height, high);
+    assert_eq!(trunk.tip_height, high + 1, "the trunk tip stays");
     let stored: std::collections::HashSet<_> = core
         .stored_headers()
         .expect("read")
         .map(|row| row.expect("row").hash)
         .collect();
     assert!(
-        !stored.contains(&trunk_step.block_hash()),
-        "the transient trunk row is pruned"
+        stored.contains(&trunk_step.block_hash()),
+        "the transient trunk row stays"
     );
 
     // Scenario: Shorter set
@@ -1136,7 +1101,7 @@ fn btc_09_two_ancestor_forks() {
 /// is not canonical.
 ///
 /// A heavier child fork makes the base trunk a dead branch. The trunk keeps its
-/// rows above the child's forkpoint until an advance trims them. `height_of`
+/// rows above the child's forkpoint; the advance no longer trims them. `height_of`
 /// must not report those stale rows as canonical: the RSK checkpoint anchor
 /// rule uses it to decide whether a Bitcoin block is canonical.
 #[test]
@@ -1224,25 +1189,27 @@ fn btc_09_an_open_rebuilds_a_missing_canonical_index() {
     assert_eq!(canonical_tip.0, CHECKPOINT_HEIGHT + 10);
 }
 
-/// BTC-10: the four chain outcome fields.
+/// BTC-10: the submission outcome and the best fork.
 ///
 /// Covers an extension, a best-fork switch, a no-op and a losing fork, checking
-/// accepted, prev_best_fork, best_fork and tip_height each time.
+/// the accepted count, the tip height and the best fork before and after each.
 #[test]
 fn btc_10_outcome() {
     let (core, _, trunk) = store_with_trunk(4);
 
     // Scenario: Extend
     // Extend: same best fork, new tip.
+    let prev = core.best_fork().expect("read");
     let next = mine(trunk[3].block_hash(), trunk[3].time + 1, 110);
     let out = submitted(&core, &[next], None);
     assert_eq!(out.accepted, 1);
-    assert_eq!(out.prev_best_fork, Some(0));
-    assert_eq!(out.best_fork, Some(0));
+    assert_eq!(prev, Some(0));
+    assert_eq!(core.best_fork().expect("read"), Some(0));
     assert_eq!(out.tip_height, CHECKPOINT_HEIGHT + 5);
 
     // Scenario: Switch
     // Switch: previous best, new best, the new fork's tip.
+    let prev = core.best_fork().expect("read");
     let heavy = contiguous(trunk[0], 5, 111);
     let out = submitted(&core, &heavy, None);
     let heavy_id = core
@@ -1251,151 +1218,45 @@ fn btc_10_outcome() {
         .expect("the heavy fork is stored")
         .0;
     assert_eq!(out.accepted, 5);
-    assert_eq!(out.prev_best_fork, Some(0));
-    assert_eq!(out.best_fork, Some(heavy_id));
+    assert_eq!(prev, Some(0));
+    assert_eq!(core.best_fork().expect("read"), Some(heavy_id));
     assert_eq!(out.tip_height, CHECKPOINT_HEIGHT + 6);
 
     // Scenario: No-op
     // No-op: zero accepted, the same best fork, the current canonical tip.
+    let prev = core.best_fork().expect("read");
     let out = submitted(&core, &trunk, None);
     assert_eq!(out.accepted, 0);
-    assert_eq!(out.prev_best_fork, Some(heavy_id));
-    assert_eq!(out.best_fork, Some(heavy_id));
+    assert_eq!(prev, Some(heavy_id));
+    assert_eq!(core.best_fork().expect("read"), Some(heavy_id));
     assert_eq!(out.tip_height, CHECKPOINT_HEIGHT + 6);
 
     // Scenario: Losing fork
     // Losing fork: the accepted count, the same best fork, the canonical tip.
+    let prev = core.best_fork().expect("read");
     let light = mine(trunk[3].block_hash(), trunk[3].time + 1, 112);
     let out = submitted(&core, &[light], None);
     assert_eq!(out.accepted, 1);
-    assert_eq!(out.prev_best_fork, Some(heavy_id));
-    assert_eq!(out.best_fork, Some(heavy_id));
+    assert_eq!(prev, Some(heavy_id));
+    assert_eq!(core.best_fork().expect("read"), Some(heavy_id));
     assert_eq!(out.tip_height, CHECKPOINT_HEIGHT + 6);
 }
 
-// ── Prune to the floor (BTC-11) ────────────────────────────────────────
-
-/// BTC-11: a higher entry prunes the forks and initial-chain rows below it.
+/// BTC-02/FIN-01: a checkpoint row above the finality mark raises the mark on
+/// open, even when the configuration no longer names it.
 ///
-/// Seeds a dense base-trunk run and a lighter fork, then opens with a matching higher
-/// entry. Asserts the floor, the surviving tip, the pruned fork and rows.
+/// The old sync appended a root-chain period boundary to the checkpoint table
+/// and kept the depth-based mark below it. Reopening with the shorter
+/// configured set must trust the stored checkpoint for the finality mark.
 #[test]
-fn btc_11_prune_to_the_floor() {
-    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
-    let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
-
-    // The synced base-trunk chain reaches the next boundary and three rows above it.
-    // The 2016 rows are seeded, not synced.
-    let run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize + 3, 0);
-    let entry = run[(DIFFICULTY_PERIOD - 1) as usize];
-    let tip = *run.last().expect("the trunk tip");
-
-    // A lighter fork from the first entry. Its tip is below the new entry.
-    let fork = seeded_contiguous(first, 3, 900);
-
-    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, first)]);
-    history.push_trunk(&run);
-    history.add_fork(0, CHECKPOINT_HEIGHT, &fork);
-    history.set_best_heaviest();
-    let core = core_from_history(chain_config(), &history).expect("seeded core");
-    assert_eq!(
-        core.state().expect("state").checkpoint_floor,
-        Some(CHECKPOINT_HEIGHT)
-    );
-    assert_eq!(core.state().expect("state").forks.len(), 2);
-
-    // Scenario: Higher checkpoint
-    // Scenario: Matching header pruned
-    // Scenario: Tip stays
-    let core = reopen(
-        core,
-        Network::Bitcoin,
-        &[(CHECKPOINT_HEIGHT, first), (high, entry)],
-    )
-    .expect("open with the higher checkpoint");
-    let state = core.state().expect("state");
-
-    assert_eq!(state.checkpoint_floor, Some(high));
-    assert_eq!(core.tip_height().expect("read"), Some(high + 3));
-    assert_eq!(state.forks.len(), 1, "the lighter fork is pruned");
-    assert_eq!(state.forks[0].id, 0);
-    assert_eq!(state.best_fork, Some(0));
-
-    let stored: Vec<_> = core
-        .stored_headers()
-        .expect("read")
-        .map(|row| row.expect("row"))
-        .collect();
-    // The two entries and the three canonical headers above the new entry.
-    assert_eq!(stored.len(), 5);
-    assert!(
-        stored
-            .iter()
-            .all(|row| row.height == CHECKPOINT_HEIGHT || row.height == high || row.height > high),
-        "an initial-chain header below the entry survived"
-    );
-    assert!(
-        core.header_at(CHECKPOINT_HEIGHT + 1)
-            .expect("read")
-            .is_none(),
-        "the matching header below the entry is pruned"
-    );
-    assert_eq!(
-        core.header_at(high + 3)
-            .expect("read")
-            .map(|h| h.block_hash()),
-        Some(tip.block_hash())
-    );
-}
-
-/// The open prunes a legacy runtime-ladder entry even when the configuration
-/// does not add a higher one.
-///
-/// The stored history carries the boundary as a trusted row; a later open with
-/// only the lower configured set must still trust that stored floor.
-#[test]
-fn btc_11_legacy_ladder_is_pruned() {
-    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
-    let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
-    let run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize + 3, 0);
-    let entry = run[(DIFFICULTY_PERIOD - 1) as usize];
-
-    // The stored history already carries the boundary as a trusted row, as the
-    // old runtime ladder left it. The configuration below names only the first
-    // entry; the open must trust the stored floor.
-    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, first), (high, entry)]);
-    history.push_trunk(&run[DIFFICULTY_PERIOD as usize..]);
-    let core = core_from_history(chain_config(), &history).expect("seeded core");
-
-    let core = reopen(core, Network::Bitcoin, &[(CHECKPOINT_HEIGHT, first)])
-        .expect("reopen with the lower configured set");
-    let state = core.state().expect("state");
-    assert_eq!(state.checkpoint_floor, Some(high), "the stored floor wins");
-    assert_eq!(
-        state.forks.len(),
-        1,
-        "the fork below the stored floor is pruned"
-    );
-    assert_eq!(core.tip_height().expect("read"), Some(high + 3));
-}
-
-/// BTC-11/FIN-01: a stored runtime checkpoint above the finality mark raises
-/// the mark on open, even when the configuration no longer names it.
-///
-/// The old runtime ladder appended a root-chain period boundary to the
-/// checkpoint table and kept the depth-based mark below it. Reopening with the
-/// shorter configured set must trust the stored floor for the finality mark,
-/// not only for the prune.
-#[test]
-fn btc_11_a_stored_floor_above_the_mark_raises_the_mark() {
+fn btc_02_a_stored_checkpoint_above_the_mark_raises_it() {
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
     let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
     let run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize + 10, 0);
     let entry = run[(DIFFICULTY_PERIOD - 1) as usize];
     let tip = *run.last().expect("the trunk tip");
 
-    // The old mark is the depth target below the runtime boundary, on a row
-    // that the open is about to prune.
+    // The old mark is the depth target below the runtime boundary.
     let old_mark_height = CHECKPOINT_HEIGHT + 50;
     let old_mark = run[(old_mark_height - CHECKPOINT_HEIGHT - 1) as usize].block_hash();
     let mut history = History::trunk(CHECKPOINT_HEIGHT, first, &run);
@@ -1412,14 +1273,18 @@ fn btc_11_a_stored_floor_above_the_mark_raises_the_mark() {
         txn.commit().expect("commit");
     }
 
-    // The configuration names only the first entry; the stored floor wins.
+    // The configuration names only the first entry; the stored checkpoint wins.
     // Reopen with the fixture config so the relaxed proof-of-work limit is
     // kept and the extension below can be mined.
     let config = chain_config().with_checkpoints(&[(CHECKPOINT_HEIGHT, first)]);
     let (core, result) = core.reopen_with(config);
     result.expect("reopen with the lower configured set");
     let state = core.state().expect("state");
-    assert_eq!(state.checkpoint_floor, Some(high), "the stored floor wins");
+    assert_eq!(
+        state.checkpoint_floor,
+        Some(high),
+        "the stored checkpoint wins"
+    );
 
     let mark = core.btc_final_block().expect("read").expect("a mark");
     assert_eq!(
@@ -1440,16 +1305,107 @@ fn btc_11_a_stored_floor_above_the_mark_raises_the_mark() {
     );
 }
 
-/// BTC-11/FIN-01: the open refuses a legacy floor that would delete the mark.
+/// BTC-08: a floor rise keeps a dead fork, and the gates make it unwinnable.
 ///
-/// The old runtime ladder recorded a root-chain period boundary in the
-/// checkpoint table. A heavier child fork can branch below that boundary, win,
-/// and carry the mark above it. On the new open the stored floor is the root
-/// boundary, so `prune_to_floor` removes the child fork and, with it, the
-/// mark's row. The open must fail closed instead of committing a mark that
-/// names a block no longer in the store.
+/// The open adopts a higher entry on the best chain. The lighter fork below
+/// the new floor stays stored; extending it is refused by the finality gate,
+/// and a new fork below the floor is refused by the floor gate.
 #[test]
-fn btc_11_legacy_floor_below_the_mark_on_a_dead_branch() {
+fn btc_08_a_floor_rise_keeps_a_dead_fork() {
+    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
+    let run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize + 3, 0);
+    let entry = run[(DIFFICULTY_PERIOD - 1) as usize];
+    let tip = *run.last().expect("the trunk tip");
+    let fork = seeded_contiguous(first, 3, 900);
+
+    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, first)]);
+    history.push_trunk(&run);
+    history.add_fork(0, CHECKPOINT_HEIGHT, &fork);
+    history.set_best_heaviest();
+    assert_eq!(history.best_fork, 0, "the trunk is heavier");
+
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
+    let core = reopen(
+        core,
+        Network::Bitcoin,
+        &[(CHECKPOINT_HEIGHT, first), (high, entry)],
+    )
+    .expect("open with the higher checkpoint");
+    let state = core.state().expect("state");
+    assert_eq!(state.checkpoint_floor, Some(high));
+    assert_eq!(state.best_fork, Some(0));
+    assert_eq!(state.forks.len(), 2, "the dead fork stays stored");
+    assert!(core.locate(&fork[0].block_hash()).expect("read").is_some());
+    assert!(core.locate(&fork[2].block_hash()).expect("read").is_some());
+    assert_eq!(
+        core.header_at(high + 3)
+            .expect("read")
+            .map(|header| header.block_hash()),
+        Some(tip.block_hash())
+    );
+
+    // Extending the dead fork is refused: its tip is below the mark.
+    let child = mine(fork[2].block_hash(), fork[2].time + 1, 77);
+    let err = expect_err(&core, &[child], None);
+    assert!(
+        matches!(err, Error::ForkBelowFinalized { .. }),
+        "got {err:?}"
+    );
+
+    // A new fork at or below the floor is refused by the floor gate.
+    let below = mine(first.block_hash(), first.time + 1, 78);
+    let err = expect_err(&core, &[below], None);
+    assert!(
+        matches!(err, Error::ForkBelowCheckpoint { .. }),
+        "got {err:?}"
+    );
+
+    core.validate_chain_state().expect("structural invariants");
+}
+
+/// BTC-02: the open refuses a checkpoint row above the best-fork tip.
+#[test]
+fn btc_02_a_stored_checkpoint_above_the_tip_fails_the_open() {
+    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let trunk = seeded_contiguous(first, 5, 0);
+    let history = History::trunk(CHECKPOINT_HEIGHT, first, &trunk);
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
+    let above = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
+    {
+        let txn = core.store.write().expect("write");
+        txn.put_checkpoint_rows(&[(above, *trunk.last().expect("the trunk tip header"))])
+            .expect("stored checkpoint above the tip");
+        txn.commit().expect("commit");
+    }
+
+    let config = chain_config().with_checkpoints(&[(CHECKPOINT_HEIGHT, first)]);
+    let (core, result) = core.reopen_with(config);
+    assert!(
+        matches!(result, Err(Error::Internal(ref detail)) if detail.contains("above the best tip")),
+        "got {result:?}"
+    );
+
+    // A refused open changes nothing.
+    let state = core.state().expect("state");
+    assert_eq!(state.checkpoint_floor, Some(above));
+    assert_eq!(state.best_fork, Some(0));
+    assert_eq!(
+        core.tip_height().expect("read"),
+        Some(CHECKPOINT_HEIGHT + 5)
+    );
+}
+
+/// BTC-02/FIN-01: the open refuses a checkpoint row that is not on the best
+/// chain.
+///
+/// The old sync recorded a root-chain period boundary in the checkpoint table.
+/// A heavier child fork can branch below that boundary and win. The stored
+/// checkpoint is then a root block, not the branch's block, so the checkpoint
+/// and the mark cannot both be placed on the best chain. The open must fail
+/// closed.
+#[test]
+fn btc_02_a_stored_checkpoint_off_the_best_chain_is_refused() {
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
     let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
 
@@ -1493,78 +1449,4 @@ fn btc_11_legacy_floor_below_the_mark_on_a_dead_branch() {
     assert_eq!(block.hash, mark);
     assert_ne!(block.time, 0, "the mark block is still stored");
     assert_eq!(core.height_of(&mark).expect("read"), Some(mark_height));
-}
-
-/// BTC-02/BTC-11/FIN-01: a stored legacy floor cannot make the open delete a
-/// configured checkpoint's block.
-///
-/// The configured entries are valid on the pre-prune best `B`. The stored
-/// legacy floor `F` is the root chain's header, so `prune_to_floor` would keep
-/// the root and remove `B`; `B` carries the configured `L` block. The open
-/// validates one chain and keeps another, deleting the trusted block. It must
-/// refuse before deleting anything.
-#[test]
-fn btc_11_a_legacy_floor_cannot_prune_a_configured_checkpoint() {
-    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
-    let l_height = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
-    let f_height = CHECKPOINT_HEIGHT + 2 * DIFFICULTY_PERIOD;
-
-    // The root chain crosses `F`; the old runtime ladder recorded root_at_F.
-    let root_run = seeded_contiguous(first, 2 * DIFFICULTY_PERIOD as usize + 10, 0);
-    let root_at_l = root_run[(DIFFICULTY_PERIOD - 1) as usize];
-    let root_at_f = root_run[(2 * DIFFICULTY_PERIOD - 1) as usize];
-
-    // `B` forks below `L`, carries the configured `L` block, and is longer
-    // than the root, so it is the stored best.
-    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, first)]);
-    history.push_trunk(&root_run);
-    let b = seeded_contiguous(root_run[99], 2 * DIFFICULTY_PERIOD as usize + 40, 900);
-    let b_id = history.add_fork(0, CHECKPOINT_HEIGHT + 100, &b);
-    history.set_best_heaviest();
-    assert_eq!(history.best_fork, b_id, "B is the heavier chain");
-
-    let l_block = b[(l_height - (CHECKPOINT_HEIGHT + 101)) as usize];
-    assert_ne!(
-        l_block.block_hash(),
-        root_at_l.block_hash(),
-        "the two chains disagree at the configured checkpoint"
-    );
-
-    let core = core_from_history(chain_config(), &history).expect("seeded core");
-    // The old runtime ladder wrote the root-chain boundary into the checkpoint
-    // table even when the root was not the best chain.
-    {
-        let txn = core.store.write().expect("write");
-        txn.put_checkpoint_rows(&[(f_height, root_at_f)])
-            .expect("ladder row");
-        txn.commit().expect("commit");
-    }
-
-    let config =
-        chain_config().with_checkpoints(&[(CHECKPOINT_HEIGHT, first), (l_height, l_block)]);
-    let (core, result) = core.reopen_with(config);
-    assert!(
-        result.is_err(),
-        "the open must not delete the configured checkpoint: {result:?}"
-    );
-
-    // A refused open changes nothing. In particular the best chain still
-    // carries the configured L block and the mark is still on the best chain.
-    let state = core.state().expect("state");
-    assert_eq!(state.best_fork, Some(b_id), "the best fork changed");
-    assert_eq!(state.checkpoint_floor, Some(f_height), "the floor changed");
-    let mark = core.btc_final_block().expect("read").expect("a mark");
-    assert_eq!(mark.height, CHECKPOINT_HEIGHT);
-    assert_eq!(mark.hash, first.block_hash());
-    assert_eq!(
-        core.header_at(l_height)
-            .expect("read")
-            .map(|header| header.block_hash()),
-        Some(l_block.block_hash()),
-        "the canonical block at L changed"
-    );
-    assert!(
-        core.locate(&l_block.block_hash()).expect("read").is_some(),
-        "the configured checkpoint block was pruned"
-    );
 }

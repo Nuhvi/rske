@@ -37,8 +37,8 @@ pub const WORK_EQUIVALENT_BLOCKS: u64 = 100;
 
 /// The number of endorsing tags a root needs to be FINAL.
 ///
-/// This is the larger of the statistical bar `(1 − H)·N` (rounded up) and
-/// [`WORK_EQUIVALENT_BLOCKS`]. The floor keeps "FINAL" tied to Bitcoin work even
+/// This is the larger of the statistical bar `(1 − H)·N` (rounded up) and the
+/// work floor of 100 blocks. The floor keeps "FINAL" tied to Bitcoin work even
 /// when `H` is high enough that the statistical sample alone would be tiny.
 #[must_use]
 pub fn required_endorsements(honest: Share, needed: u64) -> u64 {

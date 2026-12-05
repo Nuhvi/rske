@@ -3,9 +3,8 @@
 This is the verification playbook for the workspace: how we gain confidence in
 the core, which layer answers which question, and how to use the tools we have
 set up. It is not a test inventory. The capability specifications under
-`openspec/specs/` (and, for `bitcoin-finality`, the OpenSpec change of the same
-name) are the source of truth; `specs/rootstock-checkpoints.md` is the human
-source for the trust policy. The executable form of each lives in
+`openspec/specs/` are the source of truth; `specs/rootstock-checkpoints.md` is
+the human source for the trust policy. The executable form of each lives in
 `crates/core/specs/`. Read the code for the current list of scenarios.
 
 ## The gate
@@ -59,11 +58,13 @@ ID, so a rename is a visible break. Every scenario calls the typed `Core`
 mutators, which build one `Action` and use the crate-visible `Core::apply`. Do
 not call a private helper, and do not disable a production validation flag.
 
-The permitted configuration seams are `Config::with_checkpoints`,
-`Config::with_max_attainable_target`, `Config::with_params` (only `hdr_06`) and
-`Config::with_bar_scale`, plus the public `Config::with_final_confirmations`.
-Each narrows a fixture or arranges a boundary; none turns off a production
-rule.
+The permitted configuration seam is the test-only `Config::with_checkpoints`,
+plus `Config::with_max_attainable_target`, `Config::with_params` (only
+`hdr_06`), `Config::with_bar_scale` and the public
+`Config::with_final_confirmations`. The checkpoint seam starts a synthetic
+history above genesis and therefore skips the genesis-identity check; it does
+not relax a production consensus rule. Production takes its trusted
+checkpoints from the binary, never from a caller.
 
 Rules:
 
@@ -236,15 +237,16 @@ phase with mainnet parameters and only the proof-of-work limit relaxed, then
 seeds a history and applies one transition. Half its cases pin the confirmation
 depth so the final block cannot move and the chain tree is the subject; the
 other half draw a live depth and a log-uniform bar scale. The chain cases own
-the fork and checkpoint rules; the live cases own the finality bar, the fork
-gate and the dead-fork trim. The deterministic scenarios own the exact
-boundaries.
+the fork and checkpoint rules; the live cases own the finality bar and the fork
+gate. The deterministic scenarios own the exact boundaries.
 
 The chain machine also checks the store's own structural invariants after every
 step (I15), with one negative control per observation. The same rule applies to
 the open and to canonical reads: decide which chain is authoritative, validate
 against it before mutating or reading, and let the validator prove the result
-instead of relying on a post-hoc guard.
+instead of relying on a post-hoc guard. The open and the finality advance leave
+stored rows and forks in place; the floor and finality gates, not deletion, are
+what make a dead fork unwinnable.
 
 Two fixture strategies are worth reusing. The finality fixture's anchor is an
 easy target, so the production bar scale truncates to zero; `with_bar_scale`
@@ -290,8 +292,8 @@ state-machine transition, or an entry in this list.
 - The node driver in `crates/rsk` has no state machine. `sync`, `ibd`,
   `coinbase` and `peers` are covered by unit tests and by mutation testing
   only.
-- The `prev_best_fork` is `Option` but always present after initialization, so
-  the submit path's `None` branch is dead. A mutant there survives as an
+- The stored best fork is `Option` but always present after initialization, so
+  the submit path's `None` branches are dead. A mutant there survives as an
   equivalent.
 
 ## Anti-patterns

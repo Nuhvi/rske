@@ -26,11 +26,6 @@ use crate::store::DIFFICULTY_PERIOD;
 /// The embedded trusted checkpoints, one hex header per line in height order.
 const CHECKPOINTS: &str = include_str!("../../data/checkpoints.txt");
 
-/// The raw checkpoint file contents (one hex header per line).
-pub fn text() -> &'static str {
-    CHECKPOINTS
-}
-
 /// The trusted checkpoints as `(height, header)`, line `i` at height
 /// `i * DIFFICULTY_PERIOD`.
 pub fn parse() -> Result<Vec<(u64, BitcoinHeader)>, Error> {
@@ -42,7 +37,7 @@ pub fn parse() -> Result<Vec<(u64, BitcoinHeader)>, Error> {
 /// Empty lines are skipped. Line `i` is at height `i * DIFFICULTY_PERIOD`.
 /// [`parse`] applies this to the embedded file; the separate entry point lets
 /// the fuzz target feed arbitrary bytes.
-pub fn parse_text(text: &str) -> Result<Vec<(u64, BitcoinHeader)>, Error> {
+pub(crate) fn parse_text(text: &str) -> Result<Vec<(u64, BitcoinHeader)>, Error> {
     let mut out = Vec::new();
     for (i, line) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
         let bytes = hex::decode(line.trim()).map_err(|e| Error::CheckpointFormat {

@@ -31,7 +31,7 @@ const BTC_HASH_LOC: TableDefinition<&[u8], (u64, u64)> = TableDefinition::new("b
 const BTC_FORKS: TableDefinition<u64, ForkMeta> = TableDefinition::new("btc_forks");
 /// The checkpoint table: the trusted set as configured at the last open, one
 /// header per difficulty period. A submission never grows it; an open adopts a
-/// higher configured entry and prunes what that entry leaves behind.
+/// higher configured entry.
 const BTC_CHECKPOINTS: TableDefinition<u64, BtcHeader> = TableDefinition::new("btc_checkpoints");
 /// The canonical chain: the block hash the best fork holds at each height.
 /// This is the single source of truth for `header_at`/`height_of`; forks are
@@ -541,6 +541,7 @@ macro_rules! btc_read_methods {
         }
 
         /// The greatest caller clock seen, if any.
+        #[allow(dead_code)] // the read side is test-only; the writer uses it
         pub(crate) fn caller_clock_mark(&self) -> Result<Option<u64>, Error> {
             self.meta_u64(META_CALLER_CLOCK_MARK)
         }
@@ -731,11 +732,6 @@ macro_rules! btc_read_methods {
                         "fork {fork} carries more work than the best fork {best}"
                     )));
                 }
-                if meta.tip_height < meta.forkpoint {
-                    return Err(Error::Internal(format!(
-                        "fork {fork} has an empty header range"
-                    )));
-                }
                 let tip_header = self.header_at(fork, meta.tip_height)?.ok_or_else(|| {
                     Error::Internal(format!(
                         "fork {fork} has no row at its tip {}",
@@ -885,35 +881,11 @@ macro_rules! btc_read_methods {
     };
 }
 
-impl super::Store {
-    /// Drop every Bitcoin table, so a replayed action sequence starts from an
-    /// empty store without paying for a new database.
-    pub(crate) fn reset_btc(&self) -> Result<(), Error> {
-        let txn = self.write()?;
-        txn.txn.delete_table(BTC_HEADERS)?;
-        txn.txn.delete_table(BTC_HASH_LOC)?;
-        txn.txn.delete_table(BTC_FORKS)?;
-        txn.txn.delete_table(BTC_CHECKPOINTS)?;
-        txn.txn.delete_table(BTC_CANONICAL)?;
-        txn.txn.delete_table(BTC_COINBASES)?;
-        txn.txn.delete_table(BTC_META)?;
-        // Recreate them empty: redb only creates tables in write transactions,
-        // so a read-only view after a reset would otherwise fail.
-        txn.txn.open_table(BTC_HEADERS)?;
-        txn.txn.open_table(BTC_HASH_LOC)?;
-        txn.txn.open_table(BTC_FORKS)?;
-        txn.txn.open_table(BTC_CHECKPOINTS)?;
-        txn.txn.open_table(BTC_CANONICAL)?;
-        txn.txn.open_table(BTC_COINBASES)?;
-        txn.txn.open_table(BTC_META)?;
-        txn.commit()
-    }
-}
-
 impl ReadTxn {
     btc_read_methods!();
 
     /// The first stored header on `fork_id` in `from_height..=tip_height`.
+    #[cfg(test)]
     pub(crate) fn next_stored_header(
         &self,
         fork_id: u64,
@@ -937,6 +909,7 @@ impl ReadTxn {
     }
 
     /// The network the store was initialized for, if any.
+    #[cfg(test)]
     pub(crate) fn network(&self) -> Result<Option<Network>, Error> {
         let table = self.txn.open_table(BTC_META)?;
         Ok(table
@@ -1143,218 +1116,6 @@ impl WriteTxn {
         Ok(())
     }
 
-    /// Drop every fork that does not carry the highest entry, and every header
-    /// below it that is not an entry. Then make the heaviest survivor best and
-    /// drop the coinbase rows that stopped being canonical.
-    pub(crate) fn prune_to_floor(&self) -> Result<(), Error> {
-        let Some(entry_height) = self.checkpoint_floor()? else {
-            return Ok(());
-        };
-        let Some(entry) = self.checkpoint_at(entry_height)? else {
-            return Ok(());
-        };
-        let entry_hash = entry.block_hash();
-
-        for (fork, meta) in self.all_forks()? {
-            if fork == 0 {
-                continue;
-            }
-            let carries = self
-                .header_at(fork, entry_height)?
-                .is_some_and(|header| header.block_hash() == entry_hash);
-            if !carries {
-                self.remove_fork_rows(fork, meta.forkpoint, meta.tip_height)?;
-                let mut forks = self.txn.open_table(BTC_FORKS)?;
-                forks.remove(fork)?;
-            }
-        }
-
-        let stale: Vec<(u64, BlockHash)> = {
-            let headers = self.txn.open_table(BTC_HEADERS)?;
-            let mut stale = Vec::new();
-            for item in headers.range((0u64, 0u64)..(0u64, entry_height))? {
-                let (key, row) = item?;
-                let height = key.value().1;
-                if self.checkpoint_at(height)?.is_none() {
-                    stale.push((height, row.value().header.block_hash()));
-                }
-            }
-            stale
-        };
-        for (height, hash) in stale {
-            self.remove_header_row(0, height, hash)?;
-            // The canonical index is a projection of the best chain. A stale
-            // root row below the floor can be the current canonical entry;
-            // drop it with the row.
-            if self.canonical_at(height)? == Some(hash) {
-                self.remove_canonical(height)?;
-            }
-        }
-
-        // The prune can remove the initial chain's tip. Move the tip down to
-        // the highest row that remains.
-        if let Some(mut meta) = self.fork_meta(0)?
-            && self.header_at(0, meta.tip_height)?.is_none()
-        {
-            let last = {
-                let headers = self.txn.open_table(BTC_HEADERS)?;
-                let mut last = None;
-                for item in headers.range((0u64, 0u64)..=(0u64, entry_height))? {
-                    let (key, row) = item?;
-                    last = Some((
-                        key.value().1,
-                        row.value().header.block_hash(),
-                        row.value().work,
-                    ));
-                }
-                last
-            };
-            if let Some((height, hash, work)) = last {
-                meta.tip_height = height;
-                meta.tip_hash = hash;
-                meta.tip_work = work;
-            }
-            let mut forks = self.txn.open_table(BTC_FORKS)?;
-            forks.insert(0, meta)?;
-        }
-
-        let zero = || Work::from_be_bytes([0; 32]);
-        let mut best = self.best_fork()?;
-        if let Some(fork) = best
-            && self.fork_meta(fork)?.is_none()
-        {
-            best = None;
-        }
-        let mut best_work = match best {
-            Some(fork) => self.fork_chainwork(fork)?.unwrap_or_else(zero),
-            None => zero(),
-        };
-        for (fork, _) in self.all_forks()? {
-            let work = self.fork_chainwork(fork)?.unwrap_or_else(zero);
-            if best.is_none() || work > best_work {
-                best = Some(fork);
-                best_work = work;
-            }
-        }
-        if let Some(fork) = best {
-            self.set_best_fork(fork)?;
-        }
-        self.prune_non_canonical_coinbases()?;
-        Ok(())
-    }
-
-    /// Trim every fork that excludes the finality mark.
-    ///
-    /// The canonical chain is the best chain once the mark has moved onto it.
-    /// For every other fork, the chain contains the mark when its block at the
-    /// mark's height is the mark block. A fork that contains the mark keeps
-    /// every row, so a branch above the mark stays extendable. A fork that does
-    /// not contain the mark loses every row from its first divergence from the
-    /// canonical chain to its tip, and the fork itself goes when no row is
-    /// left. The canonical chain's own rows are never touched.
-    pub(crate) fn prune_to_mark(&self, height: u64, hash: BlockHash) -> Result<(), Error> {
-        let Some(best) = self.best_fork()? else {
-            return Err(Error::Internal(
-                "the finality mark moved without a best chain".into(),
-            ));
-        };
-        if !self.fork_contains(best, height, hash)? {
-            return Err(Error::Internal(format!(
-                "the best chain does not contain the finality mark at {height}"
-            )));
-        }
-        let first_stored = self.fork_meta(0)?.map_or(0, |meta| meta.forkpoint);
-
-        for (fork, meta) in self.all_forks()? {
-            if fork == best || self.fork_contains(fork, height, hash)? {
-                continue;
-            }
-            // The first height whose block on this fork's chain differs from
-            // the canonical block there. Below its forkpoint the chain resolves
-            // through the ancestors, so a shared prefix compares equal and is
-            // kept: the canonical chain needs those rows.
-            let mut divergence = None;
-            for h in first_stored..=meta.tip_height {
-                let here = self.header_at(fork, h)?.map(|header| header.block_hash());
-                let canonical = self.header_at(best, h)?.map(|header| header.block_hash());
-                if here != canonical {
-                    divergence = Some(h);
-                    break;
-                }
-            }
-            let Some(first) = divergence else {
-                // Every surviving row is canonical. Keep the fork so a caller
-                // can still see the shared prefix; its old branch is gone.
-                continue;
-            };
-            let from = first.max(meta.forkpoint);
-            self.remove_fork_rows(fork, from, meta.tip_height)?;
-            if from == meta.forkpoint {
-                let mut forks = self.txn.open_table(BTC_FORKS)?;
-                forks.remove(fork)?;
-                continue;
-            }
-            // Keep the rows below the divergence and move the tip to the last
-            // kept row.
-            let mut meta = meta;
-            meta.tip_height = from - 1;
-            meta.tip_hash = self
-                .header_at(fork, from - 1)?
-                .ok_or_else(|| Error::Internal(format!("no kept row below {from}")))?
-                .block_hash();
-            meta.tip_work = self.work_at(fork, from - 1)?.ok_or_else(|| {
-                Error::Internal(format!("no work at the trimmed tip {}", from - 1))
-            })?;
-            let mut forks = self.txn.open_table(BTC_FORKS)?;
-            forks.insert(fork, meta)?;
-        }
-        Ok(())
-    }
-
-    /// Whether `fork`'s chain has `hash` at `height`. A fork whose tip is below
-    /// `height` does not reach it.
-    fn fork_contains(&self, fork: u64, height: u64, hash: BlockHash) -> Result<bool, Error> {
-        let Some(meta) = self.fork_meta(fork)? else {
-            return Ok(false);
-        };
-        if meta.tip_height < height {
-            return Ok(false);
-        }
-        Ok(self
-            .header_at(fork, height)?
-            .is_some_and(|header| header.block_hash() == hash))
-    }
-
-    /// Delete every row of `fork` in `from..=tip`.
-    fn remove_fork_rows(&self, fork: u64, from: u64, tip: u64) -> Result<(), Error> {
-        if tip < from {
-            return Ok(());
-        }
-        let rows: Vec<(u64, BlockHash)> = {
-            let headers = self.txn.open_table(BTC_HEADERS)?;
-            let mut out = Vec::new();
-            for item in headers.range((fork, from)..=(fork, tip))? {
-                let (key, row) = item?;
-                out.push((key.value().1, row.value().header.block_hash()));
-            }
-            out
-        };
-        for (height, hash) in rows {
-            self.remove_header_row(fork, height, hash)?;
-        }
-        Ok(())
-    }
-
-    fn remove_header_row(&self, fork: u64, height: u64, hash: BlockHash) -> Result<(), Error> {
-        {
-            let mut headers = self.txn.open_table(BTC_HEADERS)?;
-            headers.remove((fork, height))?;
-        }
-        let mut hash_loc = self.txn.open_table(BTC_HASH_LOC)?;
-        hash_loc.remove(hash.as_byte_array().as_slice())?;
-        Ok(())
-    }
-
     /// Store (or replace) the canonical coinbase at `height`.
     pub(crate) fn put_coinbase(&self, height: u64, row: CoinbaseRow) -> Result<(), Error> {
         let mut table = self.txn.open_table(BTC_COINBASES)?;
@@ -1375,28 +1136,6 @@ impl WriteTxn {
         row.tag = tag;
         table.insert(height, row)?;
         Ok(true)
-    }
-
-    /// Delete every coinbase below `height`; returns how many rows went away.
-    /// This is the period-retention rule: once a new difficulty period is
-    /// finalized, the superseded period's coinbases are no longer needed.
-    pub(crate) fn delete_coinbases_below(&self, height: u64) -> Result<usize, Error> {
-        let keys = {
-            let table = self.txn.open_table(BTC_COINBASES)?;
-            let mut keys = Vec::new();
-            for item in table.iter()? {
-                let (key, _) = item?;
-                if key.value() < height {
-                    keys.push(key.value());
-                }
-            }
-            keys
-        };
-        let mut table = self.txn.open_table(BTC_COINBASES)?;
-        for key in &keys {
-            table.remove(*key)?;
-        }
-        Ok(keys.len())
     }
 
     /// Delete coinbase rows that no longer match the canonical chain. Called
@@ -1591,8 +1330,8 @@ impl WriteTxn {
     /// suffix when the choice changes.
     pub(crate) fn set_best_fork(&self, fork_id: u64) -> Result<(), Error> {
         let old = self.best_fork()?;
-        // Always refresh: the fork id can stay the same while its tip grows or
-        // is trimmed. `update_canonical` is idempotent when nothing moved.
+        // Always refresh: the fork id can stay the same while its tip grows.
+        // `update_canonical` is idempotent when nothing moved.
         self.update_canonical(old, fork_id)?;
         let mut meta = self.txn.open_table(BTC_META)?;
         meta.insert(META_BEST_FORK, Meta::U64(fork_id))?;

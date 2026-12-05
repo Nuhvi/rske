@@ -35,14 +35,14 @@ use bitcoin::pow::{CompactTarget, Target};
 use crate::store::DIFFICULTY_PERIOD;
 
 /// Number of prior blocks whose timestamps form the median-time-past.
-pub const MEDIAN_TIME_PAST: usize = 11;
+pub(crate) const MEDIAN_TIME_PAST: usize = 11;
 
 /// Whether `bits` decodes to a valid target at or below the network limit.
 ///
 /// This mirrors Bitcoin Core's `DeriveTarget`: reject a negative mantissa, a
 /// zero target, an overflowing exponent and a target above
 /// [`Params::max_attainable_target`](bitcoin::consensus::Params::max_attainable_target).
-pub fn target_in_range(bits: CompactTarget, params: &Params) -> bool {
+pub(crate) fn target_in_range(bits: CompactTarget, params: &Params) -> bool {
     let raw = bits.to_consensus();
     let size = raw >> 24;
     let mantissa = raw & 0x007f_ffff;
@@ -64,7 +64,7 @@ pub fn target_in_range(bits: CompactTarget, params: &Params) -> bool {
 ///
 /// Bitcoin Core uses two hours. The header time is not checked against a
 /// network-adjusted clock; the caller supplies `now` on every connect.
-pub const MAX_FUTURE_BLOCK_TIME: u64 = 2 * 60 * 60;
+pub(crate) const MAX_FUTURE_BLOCK_TIME: u64 = 2 * 60 * 60;
 
 /// The bits a period-boundary retarget produces.
 ///
@@ -126,7 +126,7 @@ fn capped_target(scaled: U512, params: &Params) -> CompactTarget {
 /// treats that as an internal error: a trusted checkpoint at a period
 /// boundary makes it
 /// unreachable.
-pub fn expected_bits(
+pub(crate) fn expected_bits(
     height: u64,
     header_time: u32,
     parent: &BitcoinHeader,
@@ -158,7 +158,7 @@ pub fn expected_bits(
 /// The median-time-past of exactly [`MEDIAN_TIME_PAST`] timestamps: the sixth
 /// smallest (Core's `GetMedianTimePast` uses `nMedian = 11 / 2`). No
 /// allocation — the hot path calls this once per connected header.
-pub fn median_time_past(mut times: [u32; MEDIAN_TIME_PAST]) -> u32 {
+pub(crate) fn median_time_past(mut times: [u32; MEDIAN_TIME_PAST]) -> u32 {
     times.sort_unstable();
     times[MEDIAN_TIME_PAST / 2]
 }

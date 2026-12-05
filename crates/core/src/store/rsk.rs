@@ -275,6 +275,7 @@ macro_rules! rsk_read_methods {
 
 impl ReadTxn {
     /// Every stored RSK header hash, sorted, for the whole-state view.
+    #[cfg(test)]
     pub(crate) fn rsk_all_hashes(&self) -> Result<Vec<[u8; 32]>, Error> {
         let table = self.txn.open_table(RSK_HEADERS)?;
         let mut out = Vec::new();
@@ -289,6 +290,7 @@ impl ReadTxn {
     }
 
     /// The raw recorded sync-tip hash, whether or not the header is stored.
+    #[cfg(test)]
     pub(crate) fn rsk_sync_meta(&self) -> Result<Option<[u8; 32]>, Error> {
         let table = self.txn.open_table(RSK_META)?;
         let Some(Meta::Text(text)) = table.get(META_SYNC_TIP)?.map(|v| v.value()) else {
@@ -303,6 +305,7 @@ impl ReadTxn {
 impl super::Store {
     /// Drop every Rootstock table, so a replayed action sequence starts from an
     /// empty forest while the Bitcoin side stays initialized.
+    #[cfg(test)]
     pub(crate) fn reset_rsk(&self) -> Result<(), Error> {
         let txn = self.write()?;
         txn.txn.delete_table(RSK_HEADERS)?;

@@ -440,7 +440,7 @@ fn machine_generator_exercises_the_bar() {
     let mut positive_expected_advance = false;
     let mut trusted = false;
     let mut trusted_moved = false;
-    let mut trimmed = false;
+    let mut dead_fork_kept = false;
 
     for _ in 0..128 {
         let history = history_strategy()
@@ -468,19 +468,28 @@ fn machine_generator_exercises_the_bar() {
                 .expect("transition")
                 .current();
             let before_final = state.model.final_height;
-            let rows_before = state.model.stored_rows();
             let clocked_submit = match &transition {
                 RskeAction::BtcSubmit(transition) => transition.now.is_some(),
                 RskeAction::BtcTrustBestChain => false,
             };
             let trusted_action = matches!(&transition, RskeAction::BtcTrustBestChain);
             state = <RskeMachine as ReferenceStateMachine>::apply(state, &transition);
-            trimmed |= state.model.stored_rows() < rows_before;
 
             let connected = matches!(
                 state.last,
                 Prediction::Chain(BitcoinPrediction::Connected { .. })
             );
+            if state.model.final_height > before_final {
+                let dead = state.model.forks.iter().flatten().any(|fork| {
+                    fork.id != state.model.best_fork
+                        && !state.model.contains(
+                            fork.id,
+                            state.model.final_height,
+                            state.model.final_hash,
+                        )
+                });
+                dead_fork_kept |= dead;
+            }
             if trusted_action {
                 trusted = true;
                 trusted_moved |= state.model.final_height > before_final;
@@ -517,5 +526,5 @@ fn machine_generator_exercises_the_bar() {
         trusted_moved,
         "the trusted advance never moved the final block"
     );
-    assert!(trimmed, "no advance trimmed rows from a dead fork");
+    assert!(dead_fork_kept, "no advance kept a dead fork");
 }

@@ -9,25 +9,24 @@
 //!
 //! The **trusted checkpoints** are one header per difficulty period, at the
 //! period's first height (`P` blocks, 2016 on every network). They come from
-//! this crate's embedded `checkpoints.txt`, from genesis on every other
-//! network, or from a caller list. "Checkpoint" in this module always means
+//! this crate's embedded `checkpoints.txt`, or from genesis on every other
+//! network. "Checkpoint" in this module always means
 //! that Bitcoin period start — never an RSK checkpoint (a trusted RSK block)
 //! and never a CPV sample. Because Bitcoin difficulty is constant within a
 //! period, each trusted checkpoint pins the work of its whole period, so the
 //! cumulative work of the *entire* chain is known without holding every block.
 //!
-//! The set is fixed at each open. An open adopts a configured entry above the
-//! stored floor, then prunes every fork that does not carry the highest entry
-//! and every initial-chain header below it that is not an entry. A submission
-//! never extends the set. The **checkpoint floor** is the highest stored entry;
-//! a new fork at or below it is refused.
+//! The set is fixed at each open. An open adopts matching configured entries at
+//! or below the tip and leaves the stored rows in place. A submission never
+//! extends the set. The **checkpoint floor** is the highest stored entry; a new
+//! fork at or below it is refused.
 //!
 //! The **Bitcoin final block** is a stored block identity with teeth. A
 //! submission that carries a clock advances it, and [`Core::trust_best_chain`]
 //! advances it without one; those two are the only writers after open. A
-//! submission whose chain does not contain the block is refused. A move trims
-//! the forks that exclude the block, at their first divergence from the
-//! canonical chain. The bar that a submission must meet is in
+//! submission whose chain does not contain the block is refused. A move leaves
+//! stored forks in place; the fork gate makes a chain that excludes the block
+//! unwinnable. The bar that a submission must meet is in
 //! [`crate::btc::finality`].
 //!
 //! Deliberate simplifications, stated explicitly so they are easy to revisit:
@@ -59,9 +58,9 @@ use self::finality::{
     bar, depth_target, effective_clock, highest_stored_at_or_below, is_above_mark, work_meets,
 };
 
-pub mod checkpoints;
-pub mod finality;
-pub mod validation;
+pub(crate) mod checkpoints;
+pub(crate) mod finality;
+pub(crate) mod validation;
 
 /// A canonical coinbase transaction and the partial merkle tree that proves it
 /// belongs to the block at `height`.
@@ -205,11 +204,6 @@ impl Iterator for CoinbaseTags {
 pub struct SubmitBitcoinOutcome {
     /// Headers newly accepted and stored (across whatever fork they landed on).
     pub accepted: usize,
-    /// The best fork before this batch. Always `Some` on a successful
-    /// submission; the `Option` only mirrors a store that has no chain.
-    pub prev_best_fork: Option<u64>,
-    /// The chain that is best after this batch.
-    pub best_fork: Option<u64>,
     /// Canonical tip height after this batch.
     pub tip_height: u64,
 }
@@ -220,8 +214,7 @@ pub struct SubmitBitcoinOutcome {
 pub struct BtcFinalBlock {
     pub height: u64,
     pub hash: BlockHash,
-    /// The stored header's time, in unix seconds. Zero when the block is not
-    /// stored.
+    /// The stored header's time, in unix seconds.
     pub time: u64,
 }
 
@@ -295,7 +288,7 @@ impl<M: ClockMode> Core<M> {
         let entries = self.config.resolve_checkpoints()?;
 
         // One write transaction for the whole open: the reads that decide the
-        // prune and the writes that apply it see the same store. A refused
+        // adoption and the writes that apply it see the same store. A refused
         // open drops the transaction and changes nothing.
         let txn = self.store.write()?;
 
@@ -331,84 +324,58 @@ impl<M: ClockMode> Core<M> {
         }
 
         if has_chain {
-            // The chain the open validates must be the chain the prune keeps.
-            // `prune_to_floor` removes every fork and row that cannot affect
-            // the highest stored entry. If the best fork does not carry that
-            // entry, the prune would discard the chain every check below
-            // validated.
-            let keeper = txn
+            // No pruning: the open adopts matching entries, checks the stored
+            // floor and raises the mark. Rows and forks are left in place. A
+            // dead fork stays stored but the floor and finality gates make it
+            // unwinnable and unextendable.
+            let best = txn
                 .best_fork()?
                 .ok_or_else(|| Error::Internal("the store has a chain but no best fork".into()))?;
-            let keeper_tip = txn.fork_tip(keeper)?.map_or(0, |(height, _)| height);
+            let tip = txn.fork_tip(best)?.map_or(0, |(height, _)| height);
 
-            check_configured_entries(&txn, keeper, keeper_tip, &entries)?;
+            check_configured_entries(&txn, best, tip, &entries)?;
 
             // Adopt every matching entry at or below the tip. The comparison
             // above proved each one matches the stored header, so rewriting an
             // entry the store already holds is a no-op.
             let adopted: Vec<(u64, BitcoinHeader)> = entries
                 .iter()
-                .filter(|(height, _)| *height <= keeper_tip)
+                .filter(|(height, _)| *height <= tip)
                 .copied()
                 .collect();
             if !adopted.is_empty() {
                 txn.put_checkpoint_rows(&adopted)?;
             }
 
-            // The stored floor is the prune target. It must be on the keeper
-            // before anything is deleted; otherwise the prune would change the
-            // best chain after the configured entries were validated above.
+            // The highest stored entry is the finality floor: the mark is
+            // raised to it, and a new fork may not start at or below it. It
+            // must be on the best chain, or the store is inconsistent.
             let floor = txn.checkpoint_floor()?;
             if let Some(floor) = floor {
                 let entry = txn.checkpoint_at(floor)?.ok_or_else(|| {
                     Error::Internal(format!("no stored checkpoint at the floor {floor}"))
                 })?;
-                if floor > keeper_tip {
+                if floor > tip {
                     return Err(Error::Internal(format!(
-                        "the checkpoint floor {floor} is above the best tip {keeper_tip}"
+                        "the checkpoint floor {floor} is above the best tip {tip}"
                     )));
                 }
-                let on_keeper = txn.header_at(keeper, floor)?;
-                if on_keeper.map(|header| header.block_hash()) != Some(entry.block_hash()) {
+                let on_best = txn.header_at(best, floor)?;
+                if on_best.map(|header| header.block_hash()) != Some(entry.block_hash()) {
                     return Err(Error::Internal(format!(
-                        "the checkpoint floor {floor} is not on the best chain before the prune"
+                        "the checkpoint floor {floor} is not on the best chain"
                     )));
                 }
             }
 
-            // The prune calls `set_best_fork`, which refreshes the canonical
-            // index. Materialize it before the prune so a legacy store has a
-            // prefix for that refresh to compare against.
-            txn.ensure_canonical(keeper)?;
-
-            txn.prune_to_floor()?;
-
-            // The keeper carries the floor and was already the heaviest chain,
-            // so it survives the prune and remains the best. A different
-            // result means the prune is not safe for the chain just validated.
-            let best = txn
-                .best_fork()?
-                .ok_or_else(|| Error::Internal("the checkpoint prune left no best fork".into()))?;
-            if best != keeper {
-                return Err(Error::Internal(format!(
-                    "the checkpoint prune changed the best fork from {keeper} to {best}"
-                )));
-            }
-
-            let best_tip = txn.fork_tip(best)?.map_or(0, |(height, _)| height);
-            // Materialize the canonical index. A store written before the index
-            // existed is rebuilt from the chain the open just kept.
+            // Materialize the canonical index. A store written before the
+            // index existed is rebuilt from the best chain.
             txn.ensure_canonical(best)?;
-            // Defense: the configured entries must still be on the chain that
-            // survived the prune.
-            check_configured_entries(&txn, best, best_tip, &entries)?;
 
             // Raise the mark to the highest checkpoint the store holds at or
-            // below the best tip. The keeper check above proved that entry is
-            // on the best chain.
-            if let Some(floor) = floor
-                && floor <= best_tip
-            {
+            // below the best tip. The floor check above proved it is on the
+            // best chain.
+            if let Some(floor) = floor {
                 let entry = txn.checkpoint_at(floor)?.ok_or_else(|| {
                     Error::Internal(format!("no stored checkpoint at the floor {floor}"))
                 })?;
@@ -439,7 +406,8 @@ impl<M: ClockMode> Core<M> {
     }
 
     /// The best (heaviest) chain id, if the store is initialized.
-    pub fn best_fork(&self) -> Result<Option<u64>, Error> {
+    #[cfg(test)]
+    pub(crate) fn best_fork(&self) -> Result<Option<u64>, Error> {
         self.store.read()?.best_fork()
     }
 
@@ -464,7 +432,8 @@ impl<M: ClockMode> Core<M> {
     }
 
     /// Cumulative proof-of-work of the best chain at `height`.
-    pub fn chainwork_at(&self, height: u64) -> Result<Option<Work>, Error> {
+    #[cfg(test)]
+    pub(crate) fn chainwork_at(&self, height: u64) -> Result<Option<Work>, Error> {
         let txn = self.store.read()?;
         let Some(hash) = txn.canonical_at(height)? else {
             return Ok(None);
@@ -495,29 +464,23 @@ impl<M: ClockMode> Core<M> {
         Ok(Some(BtcFinalBlock { height, hash, time }))
     }
 
-    /// The Bitcoin final block height. It may be any height, monotone, and
-    /// `None` before the store is initialized.
-    pub fn btc_final_height(&self) -> Result<Option<u64>, Error> {
-        Ok(self.btc_final_block()?.map(|block| block.height))
-    }
-
     /// The newest **Bitcoin period boundary** at or below the mark. This is
     /// what a Rootstock tail starts from: a boundary is a stable period start,
     /// while the mark itself is only a reorg depth.
-    pub fn finalized_checkpoint(&self) -> Result<Option<u64>, Error> {
+    pub(crate) fn finalized_checkpoint(&self) -> Result<Option<u64>, Error> {
         Ok(self
-            .btc_final_height()?
-            .map(|mark| (mark / DIFFICULTY_PERIOD) * DIFFICULTY_PERIOD))
+            .btc_final_block()?
+            .map(|block| (block.height / DIFFICULTY_PERIOD) * DIFFICULTY_PERIOD))
     }
 
     /// The **Bitcoin period boundaries** at or below the finality mark, in
     /// height order (height `0` first).
     ///
-    /// A height is one exactly when it starts a difficulty period
-    /// ([`finality::is_checkpoint`]) *and* the mark has reached it. These are
-    /// the headers safe to treat as irreversible, e.g. to embed as trusted
-    /// checkpoints. The tip's nearest boundary is deliberately **excluded**: the
-    /// mark never reaches into the last [`finality::COINBASE_MATURITY`] blocks.
+    /// A height is one exactly when it starts a difficulty period *and* the
+    /// mark has reached it. These are the headers safe to treat as
+    /// irreversible, e.g. to embed as trusted checkpoints. The tip's nearest
+    /// boundary is deliberately **excluded**: the mark never reaches into the
+    /// last [`crate::COINBASE_MATURITY`] blocks.
     pub fn finalized_checkpoints(&self) -> Result<FinalizedCheckpoints, Error> {
         let txn = self.store.read()?;
         let Some(finalized) = txn.finalized_height()? else {
@@ -534,7 +497,7 @@ impl<M: ClockMode> Core<M> {
     }
 
     /// Height of a known block hash on the canonical chain, if it is canonical.
-    pub fn height_of(&self, hash: &BlockHash) -> Result<Option<u64>, Error> {
+    pub(crate) fn height_of(&self, hash: &BlockHash) -> Result<Option<u64>, Error> {
         let txn = self.store.read()?;
         let Some((_, height)) = txn.locate(hash)? else {
             return Ok(None);
@@ -691,8 +654,7 @@ impl<M: ClockMode> Core<M> {
     /// period below the tip rather than allowing a scan to walk the whole chain.
     ///
     /// The table is **sparse**, not a complete window: the IBD scan fetches only
-    /// the coinbases it reads. This is that scan's retention floor, and
-    /// [`Core::submit_bitcoin_headers`] deletes rows below a newly reached boundary.
+    /// the coinbases it reads. This is that scan's stop floor.
     pub fn coinbase_retention_floor(&self) -> Result<Option<u64>, Error> {
         let Some(tip) = self.tip_height()? else {
             return Ok(None);
@@ -703,31 +665,11 @@ impl<M: ClockMode> Core<M> {
         }))
     }
 
-    /// Apply the coinbase retention policy now: drop rows below the newest
-    /// finalized checkpoint and any row whose block is no longer canonical.
-    /// Returns the number of rows removed.
-    ///
-    /// A submission drops a row whose block stops being canonical when the
-    /// best chain changes. The advance does not prune coinbase rows; this
-    /// method is the maintenance pass that also applies the retention floor.
-    pub(crate) fn prune_coinbases_impl(&self) -> Result<usize, Error> {
-        let txn = self.store.write()?;
-        let mut removed = txn.prune_non_canonical_coinbases()?;
-        if let Some(checkpoint) = txn
-            .finalized_height()?
-            .map(|mark| (mark / DIFFICULTY_PERIOD) * DIFFICULTY_PERIOD)
-        {
-            removed += txn.delete_coinbases_below(checkpoint)?;
-        }
-        txn.commit()?;
-        Ok(removed)
-    }
-
     /// True if `hash` is the canonical block at `height`.
     ///
     /// Test-only: nothing outside the core reads it.
     #[cfg(test)]
-    pub fn is_canonical(&self, height: u64, hash: &BlockHash) -> Result<bool, Error> {
+    pub(crate) fn is_canonical(&self, height: u64, hash: &BlockHash) -> Result<bool, Error> {
         let txn = self.store.read()?;
         let Some(best) = txn.best_fork()? else {
             return Ok(false);
@@ -797,8 +739,6 @@ impl<M: ClockMode> Core<M> {
             };
             return Ok(SubmitBitcoinOutcome {
                 accepted: 0,
-                prev_best_fork: prev_best,
-                best_fork: prev_best,
                 tip_height: tip,
             });
         }
@@ -829,8 +769,6 @@ impl<M: ClockMode> Core<M> {
             };
             return Ok(SubmitBitcoinOutcome {
                 accepted: 0,
-                prev_best_fork: prev_best,
-                best_fork: prev_best,
                 tip_height: tip,
             });
         }
@@ -1045,8 +983,6 @@ impl<M: ClockMode> Core<M> {
 
         Ok(SubmitBitcoinOutcome {
             accepted: headers.len() - start,
-            prev_best_fork: prev_best,
-            best_fork: Some(best),
             tip_height,
         })
     }
@@ -1079,7 +1015,6 @@ impl<M: ClockMode> Core<M> {
         let block = stored_block(&txn, best, target)?
             .ok_or_else(|| Error::Internal(format!("the target {target} is not stored")))?;
         txn.set_finalized(block.height, block.hash)?;
-        txn.prune_to_mark(block.height, block.hash)?;
         txn.validate_open_state()?;
         txn.commit()?;
         Ok(block)
@@ -1113,7 +1048,6 @@ impl<M: ClockMode> Core<M> {
         let next = stored_block(txn, best, target)?
             .ok_or_else(|| Error::Internal(format!("the target {target} is not stored")))?;
         txn.set_finalized(next.height, next.hash)?;
-        txn.prune_to_mark(next.height, next.hash)?;
         Ok(next)
     }
 
@@ -1410,7 +1344,7 @@ mod last_normal_bits_tests {
 /// Compute the `Work` carried by a header (needed by callers that assemble
 /// branches before handing them to [`Core::submit_bitcoin_headers`]).
 #[must_use]
-pub fn header_work(header: &BitcoinHeader) -> Work {
+pub(crate) fn header_work(header: &BitcoinHeader) -> Work {
     header.target().to_work()
 }
 
@@ -1510,14 +1444,6 @@ impl<M: ClockMode> Core<M> {
         match self.apply(crate::Action::SetCoinbaseTag { height, tag })? {
             crate::Outcome::CoinbaseTagUpdated(updated) => Ok(updated),
             other => Err(unexpected("set_coinbase_tag", other)),
-        }
-    }
-
-    /// Drop coinbases below the retention floor.
-    pub fn prune_coinbases(&self) -> Result<usize, Error> {
-        match self.apply(crate::Action::PruneCoinbases)? {
-            crate::Outcome::CoinbasesPruned(pruned) => Ok(pruned),
-            other => Err(unexpected("prune_coinbases", other)),
         }
     }
 }
@@ -1713,13 +1639,13 @@ mod tests {
     fn initializes_and_extends() -> anyhow::Result<()> {
         let chain = initialized();
         assert_eq!(chain.tip_height()?, Some(0));
-        assert_eq!(chain.btc_final_height()?, Some(0));
+        assert_eq!(chain.btc_final_block()?.map(|b| b.height), Some(0));
         assert_eq!(chain.best_fork()?, Some(0));
 
         let run = easy_chain(&canonical(&chain, 0), 5, 1);
         let out = chain.submit_bitcoin_headers(&run, NOW)?;
         assert_eq!(out.accepted, 5);
-        assert_eq!(out.best_fork, Some(0));
+        assert_eq!(chain.best_fork()?, Some(0));
         assert_eq!(out.tip_height, 5);
 
         let h3 = canonical_hash(&chain, 3);
@@ -1805,7 +1731,7 @@ mod tests {
         let fork = easy_chain(&main[2], 2, 1000);
         let out = chain.submit_bitcoin_headers(&fork, NOW)?;
         assert_eq!(out.accepted, 2);
-        assert_eq!(out.best_fork, Some(0), "best chain must stay the root");
+        assert_eq!(chain.best_fork()?, Some(0), "best chain must stay the root");
 
         // The fork survives in the tree and its headers are locatable.
         assert_eq!(chain.store.read()?.fork_count()?, 2);
@@ -1881,7 +1807,7 @@ mod tests {
         assert_eq!(out.tip_height, 8);
         let best = chain.best_fork()?.unwrap();
         assert_ne!(best, 0, "fork must become best");
-        assert_eq!(out.best_fork, Some(best));
+        assert_eq!(chain.best_fork()?, Some(best));
 
         // Fork tip is canonical; old branch tip is not.
         assert!(chain.is_canonical(8, &fork[4].block_hash())?);
@@ -1899,14 +1825,14 @@ mod tests {
         let genesis = canonical(&chain, 0);
 
         chain.submit_bitcoin_headers(&easy_chain(&genesis, 4_132, 1), NOW)?;
-        assert_eq!(chain.btc_final_height()?, Some(4_032));
+        assert_eq!(chain.btc_final_block()?.map(|b| b.height), Some(4_032));
 
         // A heavier fork from height 4_100, above the block.
         let fork = easy_chain(&canonical(&chain, 4_100), 3_000, 2_000);
         chain.submit_bitcoin_headers(&fork, NOW)?;
         assert_ne!(chain.best_fork()?, Some(0), "the heavier fork is best");
         // The block moved with the best chain, to the depth below its new tip.
-        assert_eq!(chain.btc_final_height()?, Some(7_000));
+        assert_eq!(chain.btc_final_block()?.map(|b| b.height), Some(7_000));
         assert!(chain.is_canonical(7_000, &fork[2_899].block_hash())?);
 
         // A fork below the block is refused.
@@ -1982,7 +1908,7 @@ mod tests {
         chain.submit_bitcoin_headers(&run, NOW)?;
         assert_eq!(chain.tip_height()?, Some(2 * DIFFICULTY_PERIOD + 100));
         assert_eq!(
-            chain.btc_final_height()?,
+            chain.btc_final_block()?.map(|b| b.height),
             Some(2 * DIFFICULTY_PERIOD),
             "the depth names the block at tip - 100"
         );
@@ -1995,12 +1921,18 @@ mod tests {
         let more = easy_chain(&canonical(&chain, 2 * DIFFICULTY_PERIOD + 100), 1, 1);
         chain.submit_clockless(&more)?;
         assert_eq!(chain.tip_height()?, Some(2 * DIFFICULTY_PERIOD + 101));
-        assert_eq!(chain.btc_final_height()?, Some(2 * DIFFICULTY_PERIOD));
+        assert_eq!(
+            chain.btc_final_block()?.map(|b| b.height),
+            Some(2 * DIFFICULTY_PERIOD)
+        );
 
         // A clocked submission at the new tip moves it by one more block.
         let more = easy_chain(&canonical(&chain, 2 * DIFFICULTY_PERIOD + 101), 1, 1);
         chain.submit_bitcoin_headers(&more, NOW)?;
-        assert_eq!(chain.btc_final_height()?, Some(2 * DIFFICULTY_PERIOD + 2));
+        assert_eq!(
+            chain.btc_final_block()?.map(|b| b.height),
+            Some(2 * DIFFICULTY_PERIOD + 2)
+        );
         Ok(())
     }
 
@@ -2013,7 +1945,10 @@ mod tests {
         let run = easy_chain(&parent, 2 * DIFFICULTY_PERIOD as usize + 100, 1);
         chain.submit_bitcoin_headers(&run, NOW)?;
 
-        let finalized = chain.btc_final_height()?.expect("a Bitcoin final block");
+        let finalized = chain
+            .btc_final_block()?
+            .map(|b| b.height)
+            .expect("a Bitcoin final block");
         assert_eq!(finalized, 2 * DIFFICULTY_PERIOD);
         let cps: Vec<_> = chain.finalized_checkpoints()?.collect::<Result<_, _>>()?;
 
@@ -2031,7 +1966,7 @@ mod tests {
     }
 
     #[test]
-    fn trusted_checkpoints_survive_pruning() -> anyhow::Result<()> {
+    fn trusted_checkpoints_survive_an_advance() -> anyhow::Result<()> {
         let chain = initialized();
         let run = easy_chain(
             &canonical(&chain, 0),
@@ -2111,14 +2046,14 @@ mod tests {
         let run1 = easy_chain(&canonical(&chain, 0), checkpoint, 1);
         chain.submit_bitcoin_headers(&run1, NOW)?;
         assert_eq!(
-            chain.btc_final_height()?,
+            chain.btc_final_block()?.map(|b| b.height),
             Some(checkpoint as u64 - finality::COINBASE_MATURITY)
         );
 
         let run2 = easy_chain(&canonical(&chain, checkpoint as u64), checkpoint + 100, 1);
         chain.submit_bitcoin_headers(&run2, NOW)?;
         assert_eq!(
-            chain.btc_final_height()?,
+            chain.btc_final_block()?.map(|b| b.height),
             Some((2 * checkpoint + 100) as u64 - finality::COINBASE_MATURITY)
         );
         Ok(())
@@ -2136,7 +2071,7 @@ mod tests {
         chain.submit_bitcoin_headers(&easy_chain(&genesis, 90, 1), NOW)?;
         let block = chain.trust_best_chain()?;
         assert_eq!(block.height, 0);
-        assert_eq!(chain.btc_final_height()?, Some(0));
+        assert_eq!(chain.btc_final_block()?.map(|b| b.height), Some(0));
 
         // 101 blocks: one above the window, so the mark moves to height 1.
         let run = easy_chain(&canonical(&chain, 90), 11, 1);
@@ -2144,7 +2079,7 @@ mod tests {
         assert_eq!(chain.tip_height()?, Some(101));
         let block = chain.trust_best_chain()?;
         assert_eq!(block.height, 1);
-        assert_eq!(chain.btc_final_height()?, Some(1));
+        assert_eq!(chain.btc_final_block()?.map(|b| b.height), Some(1));
         Ok(())
     }
 
@@ -2510,10 +2445,10 @@ mod tests {
         Ok(())
     }
 
-    /// A fork of a fork that excludes the mark is trimmed with its parent, so
-    /// no orphaned rows survive.
+    /// A mark move keeps dead forks. It no longer trims them; the fork gate
+    /// makes a chain below the mark unwinnable and unextendable.
     #[test]
-    fn prune_to_mark_removes_a_fork_of_a_fork() -> anyhow::Result<()> {
+    fn a_mark_move_keeps_dead_forks() -> anyhow::Result<()> {
         let chain = Core::try_new(
             crate::Config::in_memory(Network::Regtest)
                 .with_final_confirmations(0)
@@ -2532,13 +2467,21 @@ mod tests {
         chain.submit_clockless(&b)?;
 
         // A submission with a clock advances the block along the canonical root
-        // chain, which trims both forks.
+        // chain. The forks are left in place.
         let more = easy_chain(&root[9], 1, 1);
         chain.submit_bitcoin_headers(&more, NOW)?;
-        assert_eq!(chain.btc_final_height()?, Some(11));
-        assert!(chain.locate(&a[0].block_hash())?.is_none());
-        assert!(chain.locate(&b[0].block_hash())?.is_none());
-        assert_eq!(chain.store.read()?.fork_count()?, 1);
+        assert_eq!(chain.btc_final_block()?.map(|b| b.height), Some(11));
+        assert!(chain.locate(&a[0].block_hash())?.is_some());
+        assert!(chain.locate(&b[0].block_hash())?.is_some());
+        assert_eq!(chain.store.read()?.fork_count()?, 3);
+
+        // Extending a fork whose tip is below the mark is refused.
+        let dead_child = easy_chain(&b[1], 1, 60);
+        let err = chain.submit_bitcoin_headers(&dead_child, NOW).unwrap_err();
+        assert!(
+            matches!(err, Error::ForkBelowFinalized { .. }),
+            "got {err:?}"
+        );
         Ok(())
     }
 
@@ -2559,29 +2502,14 @@ mod tests {
             1,
         );
         chain.submit_bitcoin_headers(&run2, NOW)?;
-        assert_eq!(chain.btc_final_height()?, Some(2 * DIFFICULTY_PERIOD));
+        assert_eq!(
+            chain.btc_final_block()?.map(|b| b.height),
+            Some(2 * DIFFICULTY_PERIOD)
+        );
         assert!(
             chain.coinbase_at(0)?.is_some(),
             "the block move must keep the row"
         );
-
-        // The separate prune reads the mark as its retention floor.
-        assert_eq!(chain.prune_coinbases()?, 1);
-        assert!(chain.coinbase_at(0)?.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn prune_drops_coinbases_below_the_finalized_checkpoint() -> anyhow::Result<()> {
-        let (header, coinbase, proof) = coinbase_fixture(BlockHash::all_zeros(), BASE_TIME);
-        let next = mine_child(&header, EASY_BITS, 1);
-        // Two period boundaries: the mark is the second, so height 0 is a
-        // superseded full difficulty period.
-        let chain = initialized_with(Network::Regtest, &[(0, header), (DIFFICULTY_PERIOD, next)]);
-        chain.store_coinbase(0, header.block_hash(), &coinbase, &proof)?;
-        assert!(chain.coinbase_at(0)?.is_some());
-        assert_eq!(chain.prune_coinbases()?, 1);
-        assert!(chain.coinbase_at(0)?.is_none());
         Ok(())
     }
 }

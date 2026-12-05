@@ -138,7 +138,7 @@ impl<M: ClockMode> Core<M> {
     /// trust tail (see [`checkpoint::in_tail`]). A candidate that fails is
     /// refused, so a tree is only ever rooted at a block tied to Bitcoin.
     pub(crate) fn propose_checkpoint_impl(&self, entry: &RskEntry) -> Result<B256, Error> {
-        let Some(btc_mark) = self.btc_final_height()? else {
+        let Some(btc_mark) = self.btc_final_block()?.map(|b| b.height) else {
             return Err(Error::NoChain);
         };
         let btc_tail_start = self.finalized_checkpoint()?.unwrap_or(0);
@@ -260,7 +260,8 @@ impl<M: ClockMode> Core<M> {
     /// work (`difficulty + included uncle difficulty`) over `root` and every
     /// descendant.
     #[cfg(test)]
-    pub fn rsk_subtree_work(&self, root: &B256) -> Result<U256, Error> {
+    #[cfg(test)]
+    pub(crate) fn rsk_subtree_work(&self, root: &B256) -> Result<U256, Error> {
         self.store.read()?.rsk_subtree_work(root.as_slice())
     }
 }
@@ -403,10 +404,7 @@ impl MainchainView for TxnAncestors<'_> {
 mod score;
 mod window;
 pub use score::{HeaderRef, RootScore, Scoreboard, oldest_checkpoint, score};
-pub use window::{
-    FIVE_SIGMA_ALPHA, Share, WORK_EQUIVALENT_BLOCKS, min_tags_for_fraud_proof,
-    required_endorsements,
-};
+pub use window::{FIVE_SIGMA_ALPHA, Share, min_tags_for_fraud_proof, required_endorsements};
 
 /// The public Rootstock mutators: thin wrappers over `Core::apply`.
 impl<M: ClockMode> Core<M> {

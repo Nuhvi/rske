@@ -68,6 +68,7 @@
 use alloy_primitives::U256;
 use bitcoin::pow::Work;
 
+#[cfg(test)]
 use crate::store::DIFFICULTY_PERIOD;
 
 /// Bitcoin's coinbase maturity: a coinbase output is spendable this many blocks
@@ -119,7 +120,8 @@ const PRICE_P: f64 = PRICE_N / DBTC_B;
 ///
 /// Whether it is *finalized* is a separate question — see
 /// [`crate::Core::finalized_checkpoints`], which intersects this with the mark.
-pub fn is_checkpoint(height: u64) -> bool {
+#[cfg(test)]
+fn is_checkpoint(height: u64) -> bool {
     height.is_multiple_of(DIFFICULTY_PERIOD)
 }
 
