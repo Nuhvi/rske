@@ -292,7 +292,9 @@ not become best SHALL keep its rows and its metadata, except for that trim.
 After it stores the rows, a submission SHALL make the target fork best only
 when it has strictly more cumulative work than the best fork. Equal work SHALL
 keep the best fork. No stored fork SHALL have more work than the best fork.
-The best fork's chain SHALL be the canonical chain.
+The best fork's chain SHALL be the canonical chain. The store SHALL materialize
+it by height; `header_at` and `height_of` SHALL read that index, so an ancestor
+row above the child forkpoint is not canonical.
 
 #### Scenario: Heavier wins
 - **WHEN** a submission stores headers on a fork with more cumulative work
@@ -336,6 +338,12 @@ The best fork's chain SHALL be the canonical chain.
 - **WHEN** a fork of a fork becomes best
 - **THEN** the canonical chain resolves through both ancestor forks from the
   first entry to its tip
+
+#### Scenario: Stale ancestor row
+- **WHEN** a fork of a fork is best and an ancestor fork still stores a
+  different row above the child's forkpoint
+- **THEN** `height_of` reports the ancestor row as non-canonical
+- **AND** `header_at` names the best chain's block
 
 ### Requirement: [BTC-10] Outcome
 A successful submission SHALL report the number of new headers, the best fork
@@ -396,3 +404,13 @@ transaction.
 #### Scenario: Entry at the tip
 - **WHEN** the open adopts an entry at the stored tip
 - **THEN** the headers below it are pruned and the entry is the canonical tip
+
+### Requirement: [BTC-12] Open keeper
+Before the prune, the highest stored entry SHALL be on the best-fork chain.
+When it is not, the open SHALL fail and change nothing; the open SHALL NOT
+validate one chain and keep another.
+
+#### Scenario: Entry off the best chain
+- **WHEN** the highest stored entry is not on the pre-prune best chain
+- **THEN** the open fails before deleting anything
+- **AND** the store is unchanged

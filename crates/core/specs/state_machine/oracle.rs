@@ -1,5 +1,5 @@
-//! The system-under-test harness for the Bitcoin phase, exact outcome checks
-//! and invariants I1-I14.
+//! The system-under-test harness for the Bitcoin phase,
+//! exact outcome checks and invariants.
 
 use alloy_primitives::U256;
 use bitcoin::block::{BlockHash, Header as BitcoinHeader};
@@ -229,12 +229,15 @@ pub(super) fn assert_outcome(
 /// I13 `height_of` names a stored block as canonical exactly when it is on the
 ///     best chain (BTC-09); the RSK anchor rule reads this
 /// I14 the final block is at or above the checkpoint floor (FIN-01, RIB-01)
+/// I15 the store's own structural invariants pass: contiguous reachable rows,
+///     exact hash locations, increasing work, and the floor/mark on the best
+///     chain (BTC-08, BTC-09, BTC-11)
 ///
 /// The per-step outcome check (`assert_outcome`) is separate: it pins the exact
 /// `Outcome` fields or error variant, and for a no-op or refusal it compares
-/// full store snapshots before and after. I8, I11, I13 and I14 have negative
-/// controls below; add one for every new invariant. An invariant that cannot be
-/// made to fail is a tautology, not evidence.
+/// full store snapshots before and after. I8, I11, I13, I14 and I15 have
+/// negative controls below; add one for every new invariant. An invariant that
+/// cannot be made to fail is a tautology, not evidence.
 pub(super) fn check_chain_invariants(sut: &BitcoinSut, model: &BitcoinChainModel) {
     let state = sut.core.state().expect("state");
 
@@ -366,6 +369,13 @@ pub(super) fn check_chain_invariants(sut: &BitcoinSut, model: &BitcoinChainModel
     // I13, BTC-09: `height_of` is the canonicality read the RSK anchor rule
     // uses. A stale row on an ancestor fork is stored but not canonical.
     check_height_of_invariant(sut, model);
+
+    // I15, BTC-08/BTC-09/BTC-11: the store's own structural invariants pass on
+    // the same snapshot the model checks. This is the safety net for the fork
+    // tree itself, not just for the public reads.
+    sut.core
+        .validate_chain_state()
+        .expect("the store's structural invariants");
 }
 
 /// I13: every stored row's `height_of` result agrees with the model's best
@@ -543,6 +553,145 @@ fn i14_rejects_a_mark_below_the_checkpoint_floor() {
         txn.commit().expect("commit");
     }
     check_finality_floor_invariant(&sut.core.state().expect("state"));
+}
+
+/// I15 must reject a row whose cumulative work does not increase.
+///
+/// The extra root row carries the previous tip's work, so the row itself is
+/// reachable and its tip metadata matches; only the full structural scan sees
+/// the broken work ladder.
+#[test]
+#[should_panic(expected = "work does not increase")]
+fn i15_rejects_a_non_increasing_row_work() {
+    let case = sample_chain_case();
+    let sut = <RskeMachine as StateMachineTest>::init_test(&case);
+    let (root_tip, root_hash) = sut
+        .core
+        .store
+        .read()
+        .expect("read")
+        .fork_tip(0)
+        .expect("read")
+        .expect("root tip");
+    let root_work = stored_work(&sut.core, 0, root_tip).expect("root work");
+    let child = mine(root_hash, CHECKPOINT_TIME + 1_000, 7_000);
+    {
+        let txn = sut.core.store.write().expect("write");
+        txn.put_headers(0, &[(root_tip + 1, &child, root_work)])
+            .expect("row");
+        txn.commit().expect("commit");
+    }
+    sut.core
+        .validate_chain_state()
+        .expect("a non-increasing row work must be refused");
+}
+
+/// I15 must reject a hole in a fork's own height range.
+#[test]
+#[should_panic(expected = "has a hole at height")]
+fn i15_rejects_a_hole_in_a_fork() {
+    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let mut trunk = Vec::new();
+    let mut previous = first;
+    for offset in 0..5u32 {
+        previous = mine(previous.block_hash(), previous.time + 1, 200 + offset);
+        trunk.push(previous);
+    }
+    let case = Case::chain(History::trunk(CHECKPOINT_HEIGHT, first, &trunk));
+    let sut = <RskeMachine as StateMachineTest>::init_test(&case);
+    let (root_tip, root_hash) = sut
+        .core
+        .store
+        .read()
+        .expect("read")
+        .fork_tip(0)
+        .expect("read")
+        .expect("root tip");
+    let root_work = stored_work(&sut.core, 0, root_tip).expect("root work");
+    let skipped = mine(root_hash, CHECKPOINT_TIME + 1_000, 7_001);
+    {
+        let txn = sut.core.store.write().expect("write");
+        txn.put_headers(0, &[(root_tip + 2, &skipped, root_work)])
+            .expect("row");
+        txn.commit().expect("commit");
+    }
+    sut.core
+        .validate_chain_state()
+        .expect("a hole must be refused");
+}
+
+/// I15 must reject a header whose location map points at another row.
+#[test]
+#[should_panic(expected = "but locate says")]
+fn i15_rejects_a_mismatched_hash_location() {
+    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let mut trunk = Vec::new();
+    let mut previous = first;
+    for offset in 0..5u32 {
+        previous = mine(previous.block_hash(), previous.time + 1, 300 + offset);
+        trunk.push(previous);
+    }
+    let case = Case::chain(History::trunk(CHECKPOINT_HEIGHT, first, &trunk));
+    let sut = <RskeMachine as StateMachineTest>::init_test(&case);
+    let (root_tip, _) = sut
+        .core
+        .store
+        .read()
+        .expect("read")
+        .fork_tip(0)
+        .expect("read")
+        .expect("root tip");
+    let root_work = stored_work(&sut.core, 0, root_tip).expect("root work");
+    let tip_header = sut
+        .core
+        .store
+        .read()
+        .expect("read")
+        .header_at(0, root_tip)
+        .expect("read")
+        .expect("tip row");
+    {
+        let txn = sut.core.store.write().expect("write");
+        txn.put_headers(0, &[(root_tip + 1, &tip_header, root_work + root_work)])
+            .expect("row");
+        txn.commit().expect("commit");
+    }
+    sut.core
+        .validate_chain_state()
+        .expect("a mismatched hash location must be refused");
+}
+
+/// I15 must reject a canonical index that names a different block.
+#[test]
+#[should_panic(expected = "canonical index diverges")]
+fn i15_rejects_a_canonical_index_divergence() {
+    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let mut trunk = Vec::new();
+    let mut previous = first;
+    for offset in 0..5u32 {
+        previous = mine(previous.block_hash(), previous.time + 1, 400 + offset);
+        trunk.push(previous);
+    }
+    let case = Case::chain(History::trunk(CHECKPOINT_HEIGHT, first, &trunk));
+    let sut = <RskeMachine as StateMachineTest>::init_test(&case);
+    let (root_tip, _) = sut
+        .core
+        .store
+        .read()
+        .expect("read")
+        .fork_tip(0)
+        .expect("read")
+        .expect("root tip");
+    let wrong = mine(BlockHash::all_zeros(), CHECKPOINT_TIME + 1_000, 9_001);
+    {
+        let txn = sut.core.store.write().expect("write");
+        txn.force_canonical(root_tip, wrong.block_hash())
+            .expect("canonical");
+        txn.commit().expect("commit");
+    }
+    sut.core
+        .validate_chain_state()
+        .expect("a diverged canonical index must be refused");
 }
 
 /// The pre-action work must be captured before each action, not in the

@@ -430,7 +430,6 @@ impl<M: ClockMode> Core<M> {
         let start = txn.fork_meta(0)?.map_or(0, |meta| meta.forkpoint);
         Ok(CanonicalHeaders {
             txn: Some(txn),
-            best,
             next: start,
             tip,
         })
@@ -616,7 +615,6 @@ impl Iterator for StoredHeaders {
 /// yields rows.
 pub struct CanonicalHeaders {
     txn: Option<ReadTxn>,
-    best: u64,
     next: u64,
     tip: u64,
 }
@@ -625,7 +623,6 @@ impl CanonicalHeaders {
     fn empty() -> Self {
         Self {
             txn: None,
-            best: 0,
             next: 0,
             tip: 0,
         }
@@ -642,7 +639,7 @@ impl Iterator for CanonicalHeaders {
             return None;
         }
         let height = self.next;
-        self.next = match txn.header_at(self.best, height + 1) {
+        self.next = match txn.canonical_at(height + 1) {
             Ok(None)
                 if height.is_multiple_of(crate::DIFFICULTY_PERIOD)
                     && txn
@@ -655,7 +652,7 @@ impl Iterator for CanonicalHeaders {
             }
             _ => height + 1,
         };
-        match txn.header_at(self.best, height) {
+        match txn.canonical_header(height) {
             Ok(Some(header)) => Some(Ok(header)),
             Ok(None) => {
                 self.txn = None;

@@ -400,6 +400,22 @@ impl History {
 /// caller-clock mark) and this helper owns the database write. The history is
 /// structural test data; it is not a submission and is not validated.
 pub(super) fn core_from_history(config: Config, history: &History) -> Result<Core, Error> {
+    core_from_history_with(config, history, true)
+}
+
+/// A store written before the canonical index existed.
+pub(super) fn core_from_history_without_canonical(
+    config: Config,
+    history: &History,
+) -> Result<Core, Error> {
+    core_from_history_with(config, history, false)
+}
+
+fn core_from_history_with(
+    config: Config,
+    history: &History,
+    canonical: bool,
+) -> Result<Core, Error> {
     history.assert_valid();
     let store = Store::in_memory()?;
     {
@@ -422,10 +438,14 @@ pub(super) fn core_from_history(config: Config, history: &History) -> Result<Cor
                 .collect();
             txn.put_headers(id, &entries)?;
         }
+        txn.rebuild_canonical(history.best_fork)?;
         txn.set_best_fork(history.best_fork)?;
         txn.set_finalized(history.final_height, history.final_hash)?;
         if let Some(now) = history.caller_clock {
             txn.set_caller_clock_mark(now)?;
+        }
+        if !canonical {
+            txn.clear_canonical()?;
         }
         txn.set_network(config.params.network)?;
         txn.commit()?;

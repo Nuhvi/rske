@@ -122,7 +122,6 @@ pub fn bip34_height(height: u64) -> Vec<u8> {
 /// yields rows.
 pub struct FinalizedCheckpoints {
     txn: Option<ReadTxn>,
-    best: u64,
     next: u64,
     finalized: u64,
 }
@@ -131,7 +130,6 @@ impl FinalizedCheckpoints {
     fn empty() -> Self {
         Self {
             txn: None,
-            best: 0,
             next: 0,
             finalized: 0,
         }
@@ -146,7 +144,7 @@ impl Iterator for FinalizedCheckpoints {
         while self.next <= self.finalized {
             let height = self.next;
             self.next = self.next.saturating_add(DIFFICULTY_PERIOD);
-            match txn.header_at(self.best, height) {
+            match txn.canonical_header(height) {
                 Ok(Some(header)) => return Some(Ok((height, header))),
                 Ok(None) => continue,
                 Err(error) => {
@@ -227,6 +225,58 @@ pub struct BtcFinalBlock {
     pub time: u64,
 }
 
+/// The index of the first header in `headers` that does not name the one
+/// before it, if any.
+///
+/// This is the shape of the submitted slice, independent of what the store
+/// already holds. The stored-prefix skip runs after this check, so a gap
+/// between two stored headers cannot be mistaken for a no-op.
+fn first_link_break(headers: &[BitcoinHeader]) -> Option<usize> {
+    headers
+        .windows(2)
+        .position(|window| window[1].prev_blockhash != window[0].block_hash())
+        .map(|index| index + 1)
+}
+
+/// Compare each configured checkpoint entry at or below `tip` with `best`'s
+/// chain.
+///
+/// A configured entry above the tip is ignored; it is never adopted and never
+/// moved. An entry at or below the tip must name the stored block there, either
+/// as a header row or as a trusted checkpoint row.
+fn check_configured_entries(
+    txn: &WriteTxn,
+    best: u64,
+    tip: u64,
+    entries: &[(u64, BitcoinHeader)],
+) -> Result<(), Error> {
+    for (height, header) in entries {
+        if *height > tip {
+            continue;
+        }
+        let stored = match txn.header_at(best, *height)? {
+            Some(header) => Some(header),
+            None => txn.checkpoint_at(*height)?,
+        };
+        match stored {
+            Some(stored) if stored.block_hash() != header.block_hash() => {
+                return Err(Error::CheckpointMismatch {
+                    height: *height,
+                    stored: stored.block_hash(),
+                    configured: header.block_hash(),
+                });
+            }
+            None => {
+                return Err(Error::Internal(format!(
+                    "no stored header at checkpoint height {height}"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 impl<M: ClockMode> Core<M> {
     /// Apply the configured trusted checkpoints to the store: initialize a
     /// fresh store, or refuse a stored checkpoint that the configuration
@@ -243,139 +293,148 @@ impl<M: ClockMode> Core<M> {
     pub(crate) fn initialize_with_checkpoints(&self) -> Result<(), Error> {
         let mode = M::KIND;
         let entries = self.config.resolve_checkpoints()?;
+
+        // One write transaction for the whole open: the reads that decide the
+        // prune and the writes that apply it see the same store. A refused
+        // open drops the transaction and changes nothing.
+        let txn = self.store.write()?;
+
+        // The network is recorded when the store is initialized. Refuse a
+        // different one before any header is validated against the wrong
+        // parameters.
+        if let Some(stored) = txn.network()?
+            && stored != self.config.params.network
         {
-            let txn = self.store.read()?;
-            // The network is recorded when the store is initialized. Refuse a
-            // different one before any header is validated against the wrong
-            // parameters.
-            if let Some(stored) = txn.network()?
-                && stored != self.config.params.network
-            {
-                return Err(Error::NetworkMismatch {
+            return Err(Error::NetworkMismatch {
+                stored,
+                opened: self.config.params.network,
+            });
+        }
+        let has_chain = txn.fork_meta(0)?.is_some();
+        match txn.clock_mode()? {
+            Some(stored) if stored != mode => {
+                return Err(Error::ClockModeMismatch {
                     stored,
-                    opened: self.config.params.network,
+                    opened: mode,
                 });
             }
-            let has_chain = txn.fork_meta(0)?.is_some();
-            match txn.clock_mode()? {
-                Some(stored) if stored != mode => {
-                    return Err(Error::ClockModeMismatch {
-                        stored,
-                        opened: mode,
-                    });
-                }
-                Some(_) => {}
-                // A store from before the mode was recorded is treated as
-                // clocked; a clockless open cannot claim it.
-                None if has_chain && mode != ClockModeKind::Clocked => {
-                    return Err(Error::ClockModeMismatch {
-                        stored: ClockModeKind::Clocked,
-                        opened: mode,
-                    });
-                }
-                None => {}
+            Some(_) => {}
+            // A store from before the mode was recorded is treated as clocked;
+            // a clockless open cannot claim it.
+            None if has_chain && mode != ClockModeKind::Clocked => {
+                return Err(Error::ClockModeMismatch {
+                    stored: ClockModeKind::Clocked,
+                    opened: mode,
+                });
             }
-            if has_chain {
-                let best = txn.best_fork()?.unwrap_or(0);
-                let tip = txn.fork_tip(best)?.map_or(0, |(height, _)| height);
-                for (height, header) in &entries {
-                    if *height > tip {
-                        continue;
-                    }
-                    let stored = match txn.header_at(best, *height)? {
-                        Some(header) => Some(header),
-                        None => txn.checkpoint_at(*height)?,
-                    };
-                    match stored {
-                        Some(stored) if stored.block_hash() != header.block_hash() => {
-                            return Err(Error::CheckpointMismatch {
-                                height: *height,
-                                stored: stored.block_hash(),
-                                configured: header.block_hash(),
-                            });
-                        }
-                        None => {
-                            return Err(Error::Internal(format!(
-                                "no stored header at checkpoint height {height}"
-                            )));
-                        }
-                        Some(_) => {}
-                    }
-                }
-
-                // Adopt every entry at or below the tip. The comparison above
-                // proved each one matches the stored header, so rewriting an
-                // entry the store already holds is a no-op. Then prune the
-                // forks and headers that the highest entry leaves behind.
-                let txn = self.store.write()?;
-                let adopted: Vec<(u64, BitcoinHeader)> = entries
-                    .iter()
-                    .filter(|(height, _)| *height <= tip)
-                    .copied()
-                    .collect();
-                if !adopted.is_empty() {
-                    txn.put_checkpoint_rows(&adopted)?;
-                }
-                txn.prune_to_floor()?;
-                // Raise the mark to the highest checkpoint the store holds at
-                // or below the best tip. Use the stored floor, not only the
-                // configured entries: a store from the old runtime ladder can
-                // hold a checkpoint above the mark that the configuration no
-                // longer names, and `prune_to_floor` just used it. The prune
-                // keeps that entry on every surviving fork and makes one of
-                // them best, so the floor is on the best chain.
-                if let Some(best) = txn.best_fork()?
-                    && let Some((tip, _)) = txn.fork_tip(best)?
-                    && let Some(floor) = txn.checkpoint_floor()?
-                    && floor <= tip
-                {
-                    let entry = txn.checkpoint_at(floor)?.ok_or_else(|| {
-                        Error::Internal(format!("no stored checkpoint at the floor {floor}"))
-                    })?;
-                    let on_best = txn.header_at(best, floor)?;
-                    if on_best.map(|header| header.block_hash()) != Some(entry.block_hash()) {
-                        return Err(Error::Internal(format!(
-                            "the checkpoint floor {floor} is not on the best chain"
-                        )));
-                    }
-                    if txn.finalized_height()?.is_none_or(|mark| floor > mark) {
-                        txn.set_finalized(floor, entry.block_hash())?;
-                    }
-                }
-                // The prune may have removed the fork that carried the stored
-                // mark: a legacy ladder entry can sit on a dead root branch
-                // while the mark lives on a heavier child branch below it.
-                // Fail closed rather than commit a mark whose block is gone.
-                if let Some((mark_height, mark_hash)) = txn.finalized_mark()? {
-                    let best = txn.best_fork()?.ok_or_else(|| {
-                        Error::Internal("the store has a finality mark but no best fork".into())
-                    })?;
-                    let on_best = txn
-                        .header_at(best, mark_height)?
-                        .map(|header| header.block_hash());
-                    if on_best != Some(mark_hash) {
-                        return Err(Error::Internal(format!(
-                            "the finality mark {mark_hash} at {mark_height} is not on the \
-                             best chain after the checkpoint prune"
-                        )));
-                    }
-                }
-                txn.set_clock_mode(mode)?;
-                txn.commit()?;
-                return Ok(());
-            }
+            None => {}
         }
 
-        if entries.is_empty() {
-            let txn = self.store.write()?;
+        if has_chain {
+            // The chain the open validates must be the chain the prune keeps.
+            // `prune_to_floor` removes every fork and row that cannot affect
+            // the highest stored entry. If the best fork does not carry that
+            // entry, the prune would discard the chain every check below
+            // validated.
+            let keeper = txn
+                .best_fork()?
+                .ok_or_else(|| Error::Internal("the store has a chain but no best fork".into()))?;
+            let keeper_tip = txn.fork_tip(keeper)?.map_or(0, |(height, _)| height);
+
+            check_configured_entries(&txn, keeper, keeper_tip, &entries)?;
+
+            // Adopt every matching entry at or below the tip. The comparison
+            // above proved each one matches the stored header, so rewriting an
+            // entry the store already holds is a no-op.
+            let adopted: Vec<(u64, BitcoinHeader)> = entries
+                .iter()
+                .filter(|(height, _)| *height <= keeper_tip)
+                .copied()
+                .collect();
+            if !adopted.is_empty() {
+                txn.put_checkpoint_rows(&adopted)?;
+            }
+
+            // The stored floor is the prune target. It must be on the keeper
+            // before anything is deleted; otherwise the prune would change the
+            // best chain after the configured entries were validated above.
+            let floor = txn.checkpoint_floor()?;
+            if let Some(floor) = floor {
+                let entry = txn.checkpoint_at(floor)?.ok_or_else(|| {
+                    Error::Internal(format!("no stored checkpoint at the floor {floor}"))
+                })?;
+                if floor > keeper_tip {
+                    return Err(Error::Internal(format!(
+                        "the checkpoint floor {floor} is above the best tip {keeper_tip}"
+                    )));
+                }
+                let on_keeper = txn.header_at(keeper, floor)?;
+                if on_keeper.map(|header| header.block_hash()) != Some(entry.block_hash()) {
+                    return Err(Error::Internal(format!(
+                        "the checkpoint floor {floor} is not on the best chain before the prune"
+                    )));
+                }
+            }
+
+            // The prune calls `set_best_fork`, which refreshes the canonical
+            // index. Materialize it before the prune so a legacy store has a
+            // prefix for that refresh to compare against.
+            txn.ensure_canonical(keeper)?;
+
+            txn.prune_to_floor()?;
+
+            // The keeper carries the floor and was already the heaviest chain,
+            // so it survives the prune and remains the best. A different
+            // result means the prune is not safe for the chain just validated.
+            let best = txn
+                .best_fork()?
+                .ok_or_else(|| Error::Internal("the checkpoint prune left no best fork".into()))?;
+            if best != keeper {
+                return Err(Error::Internal(format!(
+                    "the checkpoint prune changed the best fork from {keeper} to {best}"
+                )));
+            }
+
+            let best_tip = txn.fork_tip(best)?.map_or(0, |(height, _)| height);
+            // Materialize the canonical index. A store written before the index
+            // existed is rebuilt from the chain the open just kept.
+            txn.ensure_canonical(best)?;
+            // Defense: the configured entries must still be on the chain that
+            // survived the prune.
+            check_configured_entries(&txn, best, best_tip, &entries)?;
+
+            // Raise the mark to the highest checkpoint the store holds at or
+            // below the best tip. The keeper check above proved that entry is
+            // on the best chain.
+            if let Some(floor) = floor
+                && floor <= best_tip
+            {
+                let entry = txn.checkpoint_at(floor)?.ok_or_else(|| {
+                    Error::Internal(format!("no stored checkpoint at the floor {floor}"))
+                })?;
+                if txn.finalized_height()?.is_none_or(|mark| floor > mark) {
+                    txn.set_finalized(floor, entry.block_hash())?;
+                }
+            }
+            #[cfg(test)]
+            txn.validate_chain_state()?;
+
+            txn.validate_open_state()?;
             txn.set_clock_mode(mode)?;
             txn.commit()?;
             return Ok(());
         }
-        let txn = self.store.write()?;
+
+        if entries.is_empty() {
+            txn.validate_open_state()?;
+            txn.set_clock_mode(mode)?;
+            txn.commit()?;
+            return Ok(());
+        }
         txn.put_checkpoints(&entries)?;
         txn.set_network(self.config.params.network)?;
         txn.set_clock_mode(mode)?;
+        txn.validate_open_state()?;
         txn.commit()
     }
 
@@ -407,10 +466,15 @@ impl<M: ClockMode> Core<M> {
     /// Cumulative proof-of-work of the best chain at `height`.
     pub fn chainwork_at(&self, height: u64) -> Result<Option<Work>, Error> {
         let txn = self.store.read()?;
-        let Some(best) = txn.best_fork()? else {
+        let Some(hash) = txn.canonical_at(height)? else {
             return Ok(None);
         };
-        txn.work_at(best, height)
+        let Some((fork, stored_height)) = txn.locate(&hash)? else {
+            return Err(Error::Internal(format!(
+                "the canonical block {hash} at {height} has no stored row"
+            )));
+        };
+        txn.work_at(fork, stored_height)
     }
 
     /// The **Bitcoin final block** as a stored block identity: height, hash and
@@ -459,12 +523,11 @@ impl<M: ClockMode> Core<M> {
         let Some(finalized) = txn.finalized_height()? else {
             return Ok(FinalizedCheckpoints::empty());
         };
-        let Some(best) = txn.best_fork()? else {
+        if txn.best_fork()?.is_none() {
             return Ok(FinalizedCheckpoints::empty());
-        };
+        }
         Ok(FinalizedCheckpoints {
             txn: Some(txn),
-            best,
             next: 0,
             finalized,
         })
@@ -473,19 +536,15 @@ impl<M: ClockMode> Core<M> {
     /// Height of a known block hash on the canonical chain, if it is canonical.
     pub fn height_of(&self, hash: &BlockHash) -> Result<Option<u64>, Error> {
         let txn = self.store.read()?;
-        let Some((fork, height)) = txn.locate(hash)? else {
+        let Some((_, height)) = txn.locate(hash)? else {
             return Ok(None);
         };
-        Ok(is_canonical_at(&txn, fork, height)?.then_some(height))
+        Ok((txn.canonical_at(height)? == Some(*hash)).then_some(height))
     }
 
     /// The header at `height` on the canonical chain, if stored.
     pub fn header_at(&self, height: u64) -> Result<Option<BitcoinHeader>, Error> {
-        let txn = self.store.read()?;
-        let Some(best) = txn.best_fork()? else {
-            return Ok(None);
-        };
-        txn.header_at(best, height)
+        self.store.read()?.canonical_header(height)
     }
 
     /// The stored canonical coinbase at `height`, if it is present and still
@@ -744,17 +803,24 @@ impl<M: ClockMode> Core<M> {
             });
         }
 
-        // Skip the longest leading run of stored headers that links to itself
-        // (reconnects). A stored header that does not name the one before it is
-        // not part of the run: it stays in the new run, so the contiguity check
-        // below reports the broken link instead of treating the batch as a
-        // no-op.
+        // The submitted slice must be one contiguous run. Validate its shape
+        // once, independent of what the store holds: a gap between two stored
+        // headers is a broken run, not a no-op.
+        let broken = first_link_break(headers);
+
+        // Skip the longest leading run of stored headers (reconnects). The
+        // shape check above, not this scan, decides whether the run is valid.
         let mut start = 0usize;
-        while start < headers.len()
-            && txn.locate(&headers[start].block_hash())?.is_some()
-            && (start == 0 || headers[start].prev_blockhash == headers[start - 1].block_hash())
-        {
+        while start < headers.len() && txn.locate(&headers[start].block_hash())?.is_some() {
             start += 1;
+        }
+        // A break inside the stored prefix makes the header after it the first
+        // new header, exactly as the linked scan used to. The parent and the
+        // fork gates then see the same chain the linked scan would have used.
+        if let Some(index) = broken
+            && index < start
+        {
+            start = index;
         }
         if start == headers.len() {
             let tip = match prev_best {
@@ -810,6 +876,16 @@ impl<M: ClockMode> Core<M> {
                     finalized: mark_height,
                 });
             }
+        }
+
+        // The submitted run must link. Report the first break at the height
+        // the next header must occupy on the target chain. The shape check
+        // above guarantees `index >= start`.
+        if let Some(index) = broken {
+            return Err(Error::LinkBreak {
+                height: forkpoint + (index - start) as u64,
+                expected: headers[index - 1].block_hash(),
+            });
         }
 
         let target_fork = if new_fork {
@@ -940,9 +1016,11 @@ impl<M: ClockMode> Core<M> {
         if target_fork != best && target_work > best_work {
             // The checkpoint floor is the only reorg limit. A fork above it
             // wins on work alone; the Bitcoin final block has no say here.
-            txn.set_best_fork(target_fork)?;
             best = target_fork;
         }
+        // The best fork's tip may have grown even when the fork id did not, so
+        // refresh the canonical index from the chosen best every time.
+        txn.set_best_fork(best)?;
 
         let tip_height = match prev_best {
             Some(_) => txn.fork_tip(best)?.unwrap_or((0, BlockHash::all_zeros())).0,
@@ -962,6 +1040,7 @@ impl<M: ClockMode> Core<M> {
             self.advance_mark_in(&txn, now)?;
         }
 
+        txn.validate_open_state()?;
         txn.commit()?;
 
         Ok(SubmitBitcoinOutcome {
@@ -1001,6 +1080,7 @@ impl<M: ClockMode> Core<M> {
             .ok_or_else(|| Error::Internal(format!("the target {target} is not stored")))?;
         txn.set_finalized(block.height, block.hash)?;
         txn.prune_to_mark(block.height, block.hash)?;
+        txn.validate_open_state()?;
         txn.commit()?;
         Ok(block)
     }
@@ -1227,36 +1307,6 @@ fn verify_coinbase(
     Ok(())
 }
 
-/// Whether a stored `(fork, height)` block lies on the canonical chain.
-fn is_canonical_at(txn: &ReadTxn, fork: u64, height: u64) -> Result<bool, Error> {
-    let Some(best) = txn.best_fork()? else {
-        return Ok(false);
-    };
-    if fork == best {
-        return Ok(true);
-    }
-    // Walk from the best fork down to `fork`. A block on an ancestor fork is
-    // canonical only below the forkpoint of the child on that path: at and
-    // above the child's forkpoint the best chain follows the child, and the
-    // ancestor's rows there are a dead branch. Comparing against the ancestor's
-    // own forkpoint would accept those stale rows as canonical.
-    let mut f = best;
-    let mut child_forkpoint = None;
-    loop {
-        let Some(meta) = txn.fork_meta(f)? else {
-            return Ok(false);
-        };
-        if fork == f {
-            return Ok(child_forkpoint.is_none_or(|divergence| height < divergence));
-        }
-        let Some(parent) = meta.parent else {
-            return Ok(false);
-        };
-        child_forkpoint = Some(meta.forkpoint);
-        f = parent;
-    }
-}
-
 // ── validation helpers ──────────────────────────────────────────────────────
 
 /// The bits of the last block in the current period that does not carry the
@@ -1413,6 +1463,14 @@ impl Core<Clocked> {
     /// path is [`Core<Clockless>::submit_bitcoin_headers`].
     fn submit_clockless(&self, headers: &[BitcoinHeader]) -> Result<SubmitBitcoinOutcome, Error> {
         self.submit_bitcoin_headers_with_clock(headers, None)
+    }
+}
+
+#[cfg(test)]
+impl<M: ClockMode> Core<M> {
+    /// The full structural invariant check over the current store snapshot.
+    pub(crate) fn validate_chain_state(&self) -> Result<(), Error> {
+        self.store.read()?.validate_chain_state()
     }
 }
 

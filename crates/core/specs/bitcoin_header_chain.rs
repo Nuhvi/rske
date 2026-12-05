@@ -26,13 +26,13 @@ use bitcoin::pow::Work;
 
 use super::support::{
     CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EASY_BITS, History, NOW, canonical_chain, chain_config,
-    core_from_history, expect_accepted, expect_err, mine, mine_bad, mine_with_bits, submit,
-    synthetic_core,
+    core_from_history, core_from_history_without_canonical, expect_accepted, expect_err, mine,
+    mine_bad, mine_with_bits, submit, synthetic_core,
 };
 use crate::{Config, Core, DIFFICULTY_PERIOD, Error, Outcome, SubmitBitcoinOutcome, header_work};
 
 // ══════════════════════════════════════════════════════════════════════════════
-// Scenario tests (BTC-00 to BTC-11)
+// Scenario tests (BTC-00 to BTC-12)
 //
 // Each test seeds only the history it needs and asserts the concrete contract.
 // The `// Scenario:` comments name the spec scenario each block proves. The
@@ -1175,6 +1175,55 @@ fn btc_09_height_of_rejects_a_stale_ancestor_row() {
     );
 }
 
+/// BTC-09: an open rebuilds a store written before the canonical index.
+///
+/// The legacy store has the same rows, best fork and mark, but no canonical
+/// index. The open must materialize it from the kept chain before any reader
+/// uses it.
+#[test]
+fn btc_09_an_open_rebuilds_a_missing_canonical_index() {
+    let checkpoint = initial_checkpoint();
+    let trunk = seeded_contiguous(checkpoint, 10, 0);
+    let history = History::trunk(CHECKPOINT_HEIGHT, checkpoint, &trunk);
+    let core =
+        core_from_history_without_canonical(chain_config(), &history).expect("legacy seeded core");
+
+    assert!(
+        core.store
+            .read()
+            .expect("read")
+            .canonical_tip()
+            .expect("read")
+            .is_none(),
+        "the legacy store has no canonical index"
+    );
+    // The read that depends on the index has nothing to name yet.
+    assert_eq!(core.header_at(CHECKPOINT_HEIGHT + 10).expect("read"), None);
+
+    let config = chain_config().with_checkpoints(&[(CHECKPOINT_HEIGHT, checkpoint)]);
+    let (core, result) = core.reopen_with(config);
+    result.expect("the open rebuilds the canonical index");
+
+    assert_eq!(
+        core.tip_height().expect("read"),
+        Some(CHECKPOINT_HEIGHT + 10)
+    );
+    assert_eq!(
+        core.header_at(CHECKPOINT_HEIGHT + 10)
+            .expect("read")
+            .map(|header| header.block_hash()),
+        Some(trunk[9].block_hash())
+    );
+    let canonical_tip = core
+        .store
+        .read()
+        .expect("read")
+        .canonical_tip()
+        .expect("read")
+        .expect("the index is built");
+    assert_eq!(canonical_tip.0, CHECKPOINT_HEIGHT + 10);
+}
+
 /// BTC-10: the four chain outcome fields.
 ///
 /// Covers an extension, a best-fork switch, a no-op and a losing fork, checking
@@ -1444,4 +1493,78 @@ fn btc_11_legacy_floor_below_the_mark_on_a_dead_branch() {
     assert_eq!(block.hash, mark);
     assert_ne!(block.time, 0, "the mark block is still stored");
     assert_eq!(core.height_of(&mark).expect("read"), Some(mark_height));
+}
+
+/// BTC-02/BTC-11/FIN-01: a stored legacy floor cannot make the open delete a
+/// configured checkpoint's block.
+///
+/// The configured entries are valid on the pre-prune best `B`. The stored
+/// legacy floor `F` is the root chain's header, so `prune_to_floor` would keep
+/// the root and remove `B`; `B` carries the configured `L` block. The open
+/// validates one chain and keeps another, deleting the trusted block. It must
+/// refuse before deleting anything.
+#[test]
+fn btc_11_a_legacy_floor_cannot_prune_a_configured_checkpoint() {
+    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let l_height = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
+    let f_height = CHECKPOINT_HEIGHT + 2 * DIFFICULTY_PERIOD;
+
+    // The root chain crosses `F`; the old runtime ladder recorded root_at_F.
+    let root_run = seeded_contiguous(first, 2 * DIFFICULTY_PERIOD as usize + 10, 0);
+    let root_at_l = root_run[(DIFFICULTY_PERIOD - 1) as usize];
+    let root_at_f = root_run[(2 * DIFFICULTY_PERIOD - 1) as usize];
+
+    // `B` forks below `L`, carries the configured `L` block, and is longer
+    // than the root, so it is the stored best.
+    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, first)]);
+    history.push_trunk(&root_run);
+    let b = seeded_contiguous(root_run[99], 2 * DIFFICULTY_PERIOD as usize + 40, 900);
+    let b_id = history.add_fork(0, CHECKPOINT_HEIGHT + 100, &b);
+    history.set_best_heaviest();
+    assert_eq!(history.best_fork, b_id, "B is the heavier chain");
+
+    let l_block = b[(l_height - (CHECKPOINT_HEIGHT + 101)) as usize];
+    assert_ne!(
+        l_block.block_hash(),
+        root_at_l.block_hash(),
+        "the two chains disagree at the configured checkpoint"
+    );
+
+    let core = core_from_history(chain_config(), &history).expect("seeded core");
+    // The old runtime ladder wrote the root-chain boundary into the checkpoint
+    // table even when the root was not the best chain.
+    {
+        let txn = core.store.write().expect("write");
+        txn.put_checkpoint_rows(&[(f_height, root_at_f)])
+            .expect("ladder row");
+        txn.commit().expect("commit");
+    }
+
+    let config =
+        chain_config().with_checkpoints(&[(CHECKPOINT_HEIGHT, first), (l_height, l_block)]);
+    let (core, result) = core.reopen_with(config);
+    assert!(
+        result.is_err(),
+        "the open must not delete the configured checkpoint: {result:?}"
+    );
+
+    // A refused open changes nothing. In particular the best chain still
+    // carries the configured L block and the mark is still on the best chain.
+    let state = core.state().expect("state");
+    assert_eq!(state.best_fork, Some(b_id), "the best fork changed");
+    assert_eq!(state.checkpoint_floor, Some(f_height), "the floor changed");
+    let mark = core.btc_final_block().expect("read").expect("a mark");
+    assert_eq!(mark.height, CHECKPOINT_HEIGHT);
+    assert_eq!(mark.hash, first.block_hash());
+    assert_eq!(
+        core.header_at(l_height)
+            .expect("read")
+            .map(|header| header.block_hash()),
+        Some(l_block.block_hash()),
+        "the canonical block at L changed"
+    );
+    assert!(
+        core.locate(&l_block.block_hash()).expect("read").is_some(),
+        "the configured checkpoint block was pruned"
+    );
 }

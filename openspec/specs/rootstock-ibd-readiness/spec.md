@@ -34,11 +34,9 @@ The Core SHALL store the mark as a height and hash. The header time SHALL come
 from the stored header. On open, the mark SHALL be the greater of the stored
 mark and the highest checkpoint at or below the tip. A checkpoint above the
 mark SHALL be on the mark's chain, or the open SHALL fail with
-`CheckpointMismatch`. The mark's block SHALL remain on the best chain after the
-open; when the prune to the highest stored checkpoint would remove its fork,
-the open SHALL fail and change nothing. The mark SHALL be monotone in height.
-After open, only the readiness calls SHALL move it. A move SHALL NOT delete the
-canonical headers or coinbases.
+`CheckpointMismatch`. The mark SHALL be monotone in height. After open, only
+the readiness calls SHALL move it. A move SHALL NOT delete the canonical
+headers or coinbases.
 
 #### Scenario: Fresh store
 - **WHEN** the Core opens an empty store with a trusted checkpoint set
@@ -66,12 +64,6 @@ canonical headers or coinbases.
 - **WHEN** a trusted checkpoint above the stored mark is not on the mark's
   chain
 - **THEN** the open fails with `CheckpointMismatch`
-- **AND** the store is unchanged
-
-#### Scenario: Mark block on a pruned fork
-- **WHEN** the highest stored checkpoint is below the mark but not on the
-  mark's chain, so the prune would remove the mark's fork
-- **THEN** the open fails
 - **AND** the store is unchanged
 
 #### Scenario: Canonical headers and coinbases stay

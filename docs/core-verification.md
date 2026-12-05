@@ -240,6 +240,12 @@ the fork and checkpoint rules; the live cases own the finality bar, the fork
 gate and the dead-fork trim. The deterministic scenarios own the exact
 boundaries.
 
+The chain machine also checks the store's own structural invariants after every
+step (I15), with one negative control per observation. The same rule applies to
+the open and to canonical reads: decide which chain is authoritative, validate
+against it before mutating or reading, and let the validator prove the result
+instead of relying on a post-hoc guard.
+
 Two fixture strategies are worth reusing. The finality fixture's anchor is an
 easy target, so the production bar scale truncates to zero; `with_bar_scale`
 moves the unrounded product instead, and a test computes the scale from the

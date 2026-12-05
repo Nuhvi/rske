@@ -5,6 +5,8 @@
 //! write them all live here, so every Bitcoin persistence detail is in one
 //! place.
 
+#[cfg(test)]
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use bitcoin::Network;
@@ -31,6 +33,10 @@ const BTC_FORKS: TableDefinition<u64, ForkMeta> = TableDefinition::new("btc_fork
 /// header per difficulty period. A submission never grows it; an open adopts a
 /// higher configured entry and prunes what that entry leaves behind.
 const BTC_CHECKPOINTS: TableDefinition<u64, BtcHeader> = TableDefinition::new("btc_checkpoints");
+/// The canonical chain: the block hash the best fork holds at each height.
+/// This is the single source of truth for `header_at`/`height_of`; forks are
+/// divergent suffixes, not an implicit overlay resolved at read time.
+const BTC_CANONICAL: TableDefinition<u64, CanonicalHash> = TableDefinition::new("btc_canonical");
 /// Canonical coinbase transactions and their BIP37 merkle proofs, keyed by
 /// height. The row carries the block hash so a reorg can be detected.
 const BTC_COINBASES: TableDefinition<u64, CoinbaseRow> = TableDefinition::new("btc_coinbases");
@@ -53,6 +59,10 @@ const META_NETWORK: &str = "network";
 /// The clock mode the store was initialized with. Missing on stores written
 /// before the mode was recorded; those are treated as clocked.
 const META_CLOCK_MODE: &str = "clock_mode";
+/// The store layout version. Version 2 adds the materialized canonical index;
+/// a store without it is rebuilt from the best fork at open.
+const META_SCHEMA_VERSION: &str = "schema_version";
+pub(crate) const SCHEMA_VERSION: u64 = 2;
 
 /// Open every Bitcoin table (once, when the store is created).
 pub(super) fn open_tables(txn: &WriteTransaction) -> Result<(), Error> {
@@ -60,6 +70,7 @@ pub(super) fn open_tables(txn: &WriteTransaction) -> Result<(), Error> {
     txn.open_table(BTC_HASH_LOC)?;
     txn.open_table(BTC_FORKS)?;
     txn.open_table(BTC_CHECKPOINTS)?;
+    txn.open_table(BTC_CANONICAL)?;
     txn.open_table(BTC_COINBASES)?;
     txn.open_table(BTC_META)?;
     Ok(())
@@ -171,6 +182,39 @@ impl Value for BtcHeader {
 
     fn type_name() -> TypeName {
         TypeName::new("rsk_core::BtcHeader")
+    }
+}
+
+/// One canonical-chain entry: the block hash the best chain holds at a height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CanonicalHash(pub BlockHash);
+
+impl Value for CanonicalHash {
+    type SelfType<'a> = CanonicalHash;
+    type AsBytes<'a> = [u8; 32];
+
+    fn fixed_width() -> Option<usize> {
+        Some(32)
+    }
+
+    fn from_bytes<'a>(data: &'a [u8]) -> CanonicalHash
+    where
+        Self: 'a,
+    {
+        CanonicalHash(BlockHash::from_byte_array(
+            data[..32].try_into().expect("32-byte hash"),
+        ))
+    }
+
+    fn as_bytes<'a, 'b: 'a>(value: &'a CanonicalHash) -> [u8; 32]
+    where
+        Self: 'b,
+    {
+        value.0.to_byte_array()
+    }
+
+    fn type_name() -> TypeName {
+        TypeName::new("rsk_core::CanonicalHash")
     }
 }
 
@@ -457,6 +501,45 @@ macro_rules! btc_read_methods {
             Ok(self.finalized_mark()?.map(|(height, _)| height))
         }
 
+        /// The best-chain block hash at `height`, if the canonical index holds
+        /// one. A gap below the highest checkpoint is not an error: the store
+        /// is sparse there by design.
+        pub(crate) fn canonical_at(&self, height: u64) -> Result<Option<BlockHash>, Error> {
+            let table = self.txn.open_table(BTC_CANONICAL)?;
+            Ok(table.get(height)?.map(|value| value.value().0))
+        }
+
+        /// The highest height the canonical index holds, and its hash.
+        pub(crate) fn canonical_tip(&self) -> Result<Option<(u64, BlockHash)>, Error> {
+            let table = self.txn.open_table(BTC_CANONICAL)?;
+            Ok(table
+                .last()?
+                .map(|(height, value)| (height.value(), value.value().0)))
+        }
+
+        /// The header the canonical index names at `height`.
+        ///
+        /// A canonical hash with no stored row is a broken store, not a gap:
+        /// return an internal error so a reader cannot silently invent a hole.
+        #[allow(dead_code)] // available on both transaction types; the writer uses it in tests
+        pub(crate) fn canonical_header(&self, height: u64) -> Result<Option<BitcoinHeader>, Error> {
+            let Some(hash) = self.canonical_at(height)? else {
+                return Ok(None);
+            };
+            let Some((fork, stored_height)) = self.locate(&hash)? else {
+                return Err(Error::Internal(format!(
+                    "the canonical block {hash} at {height} has no stored row"
+                )));
+            };
+            self.header_at(fork, stored_height)
+        }
+
+        /// The store layout version, if recorded.
+        #[allow(dead_code)] // available on both transaction types; only the writer uses it
+        pub(crate) fn schema_version(&self) -> Result<Option<u64>, Error> {
+            self.meta_u64(META_SCHEMA_VERSION)
+        }
+
         /// The greatest caller clock seen, if any.
         pub(crate) fn caller_clock_mark(&self) -> Result<Option<u64>, Error> {
             self.meta_u64(META_CALLER_CLOCK_MARK)
@@ -502,6 +585,299 @@ macro_rules! btc_read_methods {
                 .and_then(|value| value.value().as_text().and_then(ClockModeKind::parse)))
         }
 
+        /// The cheap, always-on structural check: best fork, floor and mark.
+        ///
+        /// This is O(forks), not O(rows), so the open can run it before every
+        /// commit. The full row scan is [`validate_chain_state`], which is
+        /// test/debug-only.
+        #[allow(dead_code)] // available on both transaction types; the read side is test-only
+        pub(crate) fn validate_open_state(&self) -> Result<(), Error> {
+            let Some(best) = self.best_fork()? else {
+                return Ok(());
+            };
+            let best_meta = self
+                .fork_meta(best)?
+                .ok_or_else(|| Error::Internal(format!("the best fork {best} has no metadata")))?;
+            let tip_height = best_meta.tip_height;
+            let tip_header = self.header_at(best, tip_height)?.ok_or_else(|| {
+                Error::Internal(format!(
+                    "the best fork {best} has no row at its tip {tip_height}"
+                ))
+            })?;
+            if tip_header.block_hash() != best_meta.tip_hash {
+                return Err(Error::Internal(format!(
+                    "the best fork {best} tip hash does not match its metadata"
+                )));
+            }
+            let tip_work = self.work_at(best, tip_height)?.ok_or_else(|| {
+                Error::Internal(format!("the best fork {best} has no work at its tip"))
+            })?;
+            if tip_work != best_meta.tip_work {
+                return Err(Error::Internal(format!(
+                    "the best fork {best} tip work does not match its metadata"
+                )));
+            }
+
+            let zero = || Work::from_be_bytes([0; 32]);
+            let best_work = self.fork_chainwork(best)?.unwrap_or_else(zero);
+            for (fork, _) in self.all_forks()? {
+                if self.fork_chainwork(fork)?.unwrap_or_else(zero) > best_work {
+                    return Err(Error::Internal(format!(
+                        "fork {fork} carries more work than the best fork {best}"
+                    )));
+                }
+            }
+
+            let floor = self.checkpoint_floor()?;
+            if let Some(floor) = floor {
+                if floor > tip_height {
+                    return Err(Error::Internal(format!(
+                        "the checkpoint floor {floor} is above the best tip {tip_height}"
+                    )));
+                }
+                let entry = self.checkpoint_at(floor)?.ok_or_else(|| {
+                    Error::Internal(format!("no stored checkpoint at the floor {floor}"))
+                })?;
+                let on_best = self.header_at(best, floor)?;
+                if on_best.map(|header| header.block_hash()) != Some(entry.block_hash()) {
+                    return Err(Error::Internal(format!(
+                        "the checkpoint floor {floor} is not on the best chain"
+                    )));
+                }
+            }
+
+            if let Some((mark_height, mark_hash)) = self.finalized_mark()? {
+                if mark_height > tip_height {
+                    return Err(Error::Internal(format!(
+                        "the finality mark {mark_height} is above the best tip {tip_height}"
+                    )));
+                }
+                let on_best = self.header_at(best, mark_height)?;
+                if on_best.map(|header| header.block_hash()) != Some(mark_hash) {
+                    return Err(Error::Internal(format!(
+                        "the finality mark {mark_hash} at {mark_height} is not on the best chain"
+                    )));
+                }
+                if let Some(floor) = floor
+                    && mark_height < floor
+                {
+                    return Err(Error::Internal(format!(
+                        "the finality mark {mark_height} is below the checkpoint floor {floor}"
+                    )));
+                }
+            }
+
+            if self.canonical_at(tip_height)? != Some(best_meta.tip_hash) {
+                return Err(Error::Internal(format!(
+                    "the canonical index does not name the best tip {tip_height}"
+                )));
+            }
+            if let Some(floor) = floor
+                && floor <= tip_height
+            {
+                let entry = self.checkpoint_at(floor)?.ok_or_else(|| {
+                    Error::Internal(format!("no stored checkpoint at the floor {floor}"))
+                })?;
+                if self.canonical_at(floor)? != Some(entry.block_hash()) {
+                    return Err(Error::Internal(format!(
+                        "the canonical index does not name the floor {floor}"
+                    )));
+                }
+            }
+            if let Some((canonical_tip, _)) = self.canonical_tip()?
+                && canonical_tip > tip_height
+            {
+                return Err(Error::Internal(format!(
+                    "the canonical index reaches {canonical_tip}, above the best tip {tip_height}"
+                )));
+            }
+
+            Ok(())
+        }
+
+        /// The full structural check.
+        ///
+        /// O(rows), so it runs in tests rather than on every open. It proves
+        /// the properties the cheap check cannot afford to scan: every fork's
+        /// rows are contiguous and reachable, every hash has the right
+        /// location, work increases, and the tip metadata matches its row.
+        #[cfg(test)]
+        pub(crate) fn validate_chain_state(&self) -> Result<(), Error> {
+            let floor = self.checkpoint_floor()?.unwrap_or(0);
+            let Some(best) = self.best_fork()? else {
+                if let Some((fork, _)) = self.all_forks()?.into_iter().next() {
+                    return Err(Error::Internal(format!(
+                        "the store has fork {fork} but no best fork"
+                    )));
+                }
+                if self.finalized_mark()?.is_some() {
+                    return Err(Error::Internal(
+                        "the store has a finality mark but no best fork".into(),
+                    ));
+                }
+                return Ok(());
+            };
+
+            let best_meta = self
+                .fork_meta(best)?
+                .ok_or_else(|| Error::Internal(format!("the best fork {best} has no metadata")))?;
+            let zero = || Work::from_be_bytes([0; 32]);
+            let best_work = self.fork_chainwork(best)?.unwrap_or_else(zero);
+
+            for (fork, meta) in self.all_forks()? {
+                let work = self.fork_chainwork(fork)?.unwrap_or_else(zero);
+                if work > best_work {
+                    return Err(Error::Internal(format!(
+                        "fork {fork} carries more work than the best fork {best}"
+                    )));
+                }
+                if meta.tip_height < meta.forkpoint {
+                    return Err(Error::Internal(format!(
+                        "fork {fork} has an empty header range"
+                    )));
+                }
+                let tip_header = self.header_at(fork, meta.tip_height)?.ok_or_else(|| {
+                    Error::Internal(format!(
+                        "fork {fork} has no row at its tip {}",
+                        meta.tip_height
+                    ))
+                })?;
+                if tip_header.block_hash() != meta.tip_hash {
+                    return Err(Error::Internal(format!(
+                        "fork {fork} tip hash does not match its metadata"
+                    )));
+                }
+                let tip_work = self.work_at(fork, meta.tip_height)?.ok_or_else(|| {
+                    Error::Internal(format!(
+                        "fork {fork} has no work at its tip {}",
+                        meta.tip_height
+                    ))
+                })?;
+                if tip_work != meta.tip_work {
+                    return Err(Error::Internal(format!(
+                        "fork {fork} tip work does not match its metadata"
+                    )));
+                }
+
+                for height in meta.forkpoint..=meta.tip_height {
+                    if self.header_at(fork, height)?.is_none() {
+                        // The root chain may be sparse below the floor: only
+                        // the trusted checkpoint heights are retained there.
+                        let sparse_below_floor =
+                            fork == 0 && height < floor && self.checkpoint_at(height)?.is_none();
+                        if !sparse_below_floor {
+                            return Err(Error::Internal(format!(
+                                "fork {fork} has a hole at height {height}"
+                            )));
+                        }
+                    }
+                }
+                // Above the floor every surviving fork must resolve every
+                // height.
+                for height in floor..=meta.tip_height {
+                    if self.header_at(fork, height)?.is_none() {
+                        return Err(Error::Internal(format!(
+                            "fork {fork} cannot resolve height {height} above the floor"
+                        )));
+                    }
+                }
+            }
+
+            let mut previous_work: HashMap<u64, Work> = HashMap::new();
+            let mut seen: HashSet<BlockHash> = HashSet::new();
+            {
+                let headers = self.txn.open_table(BTC_HEADERS)?;
+                for item in headers.iter()? {
+                    let (key, row) = item?;
+                    let (fork, height) = key.value();
+                    let row = row.value();
+                    let hash = row.header.block_hash();
+                    if !seen.insert(hash) {
+                        return Err(Error::Internal(format!("header {hash} is stored twice")));
+                    }
+                    let located = self.locate(&hash)?.ok_or_else(|| {
+                        Error::Internal(format!("header {hash} has no hash location"))
+                    })?;
+                    if located != (fork, height) {
+                        return Err(Error::Internal(format!(
+                            "header {hash} is at ({fork}, {height}) but locate says {located:?}"
+                        )));
+                    }
+                    if let Some(previous) = previous_work.get(&fork)
+                        && row.work <= *previous
+                    {
+                        return Err(Error::Internal(format!(
+                            "fork {fork} work does not increase at height {height}"
+                        )));
+                    }
+                    previous_work.insert(fork, row.work);
+                }
+            }
+
+            let root = self
+                .fork_meta(0)?
+                .map_or(best_meta.forkpoint, |root| root.forkpoint);
+            for height in root..=best_meta.tip_height {
+                let canonical = self.canonical_at(height)?;
+                let best_header = self.header_at(best, height)?;
+                if canonical != best_header.map(|header| header.block_hash()) {
+                    return Err(Error::Internal(format!(
+                        "the canonical index diverges at height {height}"
+                    )));
+                }
+            }
+            if let Some((canonical_tip, _)) = self.canonical_tip()?
+                && canonical_tip > best_meta.tip_height
+            {
+                return Err(Error::Internal(format!(
+                    "the canonical index reaches {canonical_tip}, above the best tip {}",
+                    best_meta.tip_height
+                )));
+            }
+
+            if let Some(floor) = self.checkpoint_floor()? {
+                if floor > best_meta.tip_height {
+                    return Err(Error::Internal(format!(
+                        "the checkpoint floor {floor} is above the best tip {}",
+                        best_meta.tip_height
+                    )));
+                }
+                let entry = self.checkpoint_at(floor)?.ok_or_else(|| {
+                    Error::Internal(format!("no stored checkpoint at the floor {floor}"))
+                })?;
+                let on_best = self.header_at(best, floor)?;
+                if on_best.map(|header| header.block_hash()) != Some(entry.block_hash()) {
+                    return Err(Error::Internal(format!(
+                        "the checkpoint floor {floor} is not on the best chain"
+                    )));
+                }
+            }
+
+            if let Some((mark_height, mark_hash)) = self.finalized_mark()? {
+                if mark_height > best_meta.tip_height {
+                    return Err(Error::Internal(format!(
+                        "the finality mark {mark_height} is above the best tip {}",
+                        best_meta.tip_height
+                    )));
+                }
+                let on_best = self.header_at(best, mark_height)?;
+                if on_best.map(|header| header.block_hash()) != Some(mark_hash) {
+                    return Err(Error::Internal(format!(
+                        "the finality mark {mark_hash} at {mark_height} is not on the best chain"
+                    )));
+                }
+                if let Some(floor) = self.checkpoint_floor()?
+                    && mark_height < floor
+                {
+                    return Err(Error::Internal(format!(
+                        "the finality mark {mark_height} is below the checkpoint floor {floor}"
+                    )));
+                }
+            }
+
+            Ok(())
+        }
+
         fn meta_u64(&self, key: &str) -> Result<Option<u64>, Error> {
             let table = self.txn.open_table(BTC_META)?;
             Ok(table.get(key)?.and_then(|v| v.value().as_u64()))
@@ -518,6 +894,7 @@ impl super::Store {
         txn.txn.delete_table(BTC_HASH_LOC)?;
         txn.txn.delete_table(BTC_FORKS)?;
         txn.txn.delete_table(BTC_CHECKPOINTS)?;
+        txn.txn.delete_table(BTC_CANONICAL)?;
         txn.txn.delete_table(BTC_COINBASES)?;
         txn.txn.delete_table(BTC_META)?;
         // Recreate them empty: redb only creates tables in write transactions,
@@ -526,6 +903,7 @@ impl super::Store {
         txn.txn.open_table(BTC_HASH_LOC)?;
         txn.txn.open_table(BTC_FORKS)?;
         txn.txn.open_table(BTC_CHECKPOINTS)?;
+        txn.txn.open_table(BTC_CANONICAL)?;
         txn.txn.open_table(BTC_COINBASES)?;
         txn.txn.open_table(BTC_META)?;
         txn.commit()
@@ -618,55 +996,58 @@ impl WriteTxn {
             )));
         }
 
-        let mut headers = self.txn.open_table(BTC_HEADERS)?;
-        let mut hash_loc = self.txn.open_table(BTC_HASH_LOC)?;
-        let mut forks = self.txn.open_table(BTC_FORKS)?;
-        let mut checkpoints = self.txn.open_table(BTC_CHECKPOINTS)?;
-        let mut meta = self.txn.open_table(BTC_META)?;
-        let mut cum = Work::from_be_bytes([0; 32]);
-        let mut prev_w = Work::from_be_bytes([0; 32]);
-        for (i, (height, header)) in sorted.iter().enumerate() {
-            let w = header.target().to_work();
-            cum = if i == 0 {
-                w // just the boundary block itself
-            } else {
-                // Period (i-1) had `DIFFICULTY_PERIOD` blocks at `prev_w`;
-                // the boundary block `prev_w` was already counted, so add
-                // the remaining `DIFFICULTY_PERIOD - 1` plus this block.
-                cum + work_scaled(prev_w, DIFFICULTY_PERIOD - 1) + w
+        {
+            let mut headers = self.txn.open_table(BTC_HEADERS)?;
+            let mut hash_loc = self.txn.open_table(BTC_HASH_LOC)?;
+            let mut forks = self.txn.open_table(BTC_FORKS)?;
+            let mut checkpoints = self.txn.open_table(BTC_CHECKPOINTS)?;
+            let mut meta = self.txn.open_table(BTC_META)?;
+            let mut cum = Work::from_be_bytes([0; 32]);
+            let mut prev_w = Work::from_be_bytes([0; 32]);
+            for (i, (height, header)) in sorted.iter().enumerate() {
+                let w = header.target().to_work();
+                cum = if i == 0 {
+                    w // just the boundary block itself
+                } else {
+                    // Period (i-1) had `DIFFICULTY_PERIOD` blocks at `prev_w`;
+                    // the boundary block `prev_w` was already counted, so add
+                    // the remaining `DIFFICULTY_PERIOD - 1` plus this block.
+                    cum + work_scaled(prev_w, DIFFICULTY_PERIOD - 1) + w
+                };
+                prev_w = w;
+                checkpoints.insert(*height, BtcHeader(*header))?;
+                hash_loc.insert(header.block_hash().as_byte_array().as_slice(), (0, *height))?;
+                // The checkpoint table doubles as the root chain's headers at
+                // these heights, with cumulative work.
+                headers.insert(
+                    (0, *height),
+                    BtcRow {
+                        header: *header,
+                        work: cum,
+                    },
+                )?;
+            }
+            let last = sorted.last().expect("checked non-empty above").0;
+            let last_hash = sorted
+                .last()
+                .expect("checked non-empty above")
+                .1
+                .block_hash();
+            let root = ForkMeta {
+                forkpoint: sorted[0].0,
+                parent: None,
+                forkpoint_hash: sorted[0].1.block_hash(),
+                tip_height: last,
+                tip_hash: last_hash,
+                tip_work: cum,
             };
-            prev_w = w;
-            checkpoints.insert(*height, BtcHeader(*header))?;
-            hash_loc.insert(header.block_hash().as_byte_array().as_slice(), (0, *height))?;
-            // The checkpoint table doubles as the root chain's headers at
-            // these heights, with cumulative work.
-            headers.insert(
-                (0, *height),
-                BtcRow {
-                    header: *header,
-                    work: cum,
-                },
-            )?;
+            forks.insert(0, root)?;
+            meta.insert(META_FINALIZED, Meta::U64(last))?;
+            meta.insert(META_FINALIZED_HASH, Meta::Text(last_hash.to_string()))?;
+            meta.insert(META_BEST_FORK, Meta::U64(0))?;
+            meta.insert(META_NEXT_FORK, Meta::U64(1))?;
         }
-        let last = sorted.last().expect("checked non-empty above").0;
-        let last_hash = sorted
-            .last()
-            .expect("checked non-empty above")
-            .1
-            .block_hash();
-        let root = ForkMeta {
-            forkpoint: sorted[0].0,
-            parent: None,
-            forkpoint_hash: sorted[0].1.block_hash(),
-            tip_height: last,
-            tip_hash: last_hash,
-            tip_work: cum,
-        };
-        forks.insert(0, root)?;
-        meta.insert(META_FINALIZED, Meta::U64(last))?;
-        meta.insert(META_FINALIZED_HASH, Meta::Text(last_hash.to_string()))?;
-        meta.insert(META_BEST_FORK, Meta::U64(0))?;
-        meta.insert(META_NEXT_FORK, Meta::U64(1))?;
+        self.ensure_canonical(0)?;
         Ok(())
     }
 
@@ -802,6 +1183,12 @@ impl WriteTxn {
         };
         for (height, hash) in stale {
             self.remove_header_row(0, height, hash)?;
+            // The canonical index is a projection of the best chain. A stale
+            // root row below the floor can be the current canonical entry;
+            // drop it with the row.
+            if self.canonical_at(height)? == Some(hash) {
+                self.remove_canonical(height)?;
+            }
         }
 
         // The prune can remove the initial chain's tip. Move the tip down to
@@ -1041,8 +1428,172 @@ impl WriteTxn {
         Ok(stale.len())
     }
 
-    /// Mark `fork_id` as the best (heaviest) chain.
+    /// Write one canonical-chain entry.
+    fn put_canonical(&self, height: u64, hash: BlockHash) -> Result<(), Error> {
+        let mut table = self.txn.open_table(BTC_CANONICAL)?;
+        table.insert(height, CanonicalHash(hash))?;
+        Ok(())
+    }
+
+    /// Remove one canonical-chain entry.
+    fn remove_canonical(&self, height: u64) -> Result<(), Error> {
+        let mut table = self.txn.open_table(BTC_CANONICAL)?;
+        table.remove(height)?;
+        Ok(())
+    }
+
+    /// Rebuild the canonical index from `best`'s chain, then stamp the schema
+    /// version. Used on a fresh store and to migrate a store written before
+    /// the canonical index existed.
+    pub(crate) fn rebuild_canonical(&self, best: u64) -> Result<(), Error> {
+        let meta = self.fork_meta(best)?.ok_or_else(|| {
+            Error::Internal(format!(
+                "cannot rebuild the canonical index for fork {best}"
+            ))
+        })?;
+        let root = self
+            .fork_meta(0)?
+            .map_or(meta.forkpoint, |root| root.forkpoint);
+
+        let keys: Vec<u64> = {
+            let table = self.txn.open_table(BTC_CANONICAL)?;
+            let mut keys = Vec::new();
+            for item in table.iter()? {
+                let (height, _) = item?;
+                keys.push(height.value());
+            }
+            keys
+        };
+        {
+            let mut table = self.txn.open_table(BTC_CANONICAL)?;
+            for height in keys {
+                table.remove(height)?;
+            }
+        }
+
+        let mut rows = Vec::new();
+        for height in root..=meta.tip_height {
+            if let Some(header) = self.header_at(best, height)? {
+                rows.push((height, header.block_hash()));
+            }
+        }
+        {
+            let mut table = self.txn.open_table(BTC_CANONICAL)?;
+            for (height, hash) in rows {
+                table.insert(height, CanonicalHash(hash))?;
+            }
+        }
+        let mut meta_table = self.txn.open_table(BTC_META)?;
+        meta_table.insert(META_SCHEMA_VERSION, Meta::U64(SCHEMA_VERSION))?;
+        Ok(())
+    }
+
+    /// Rewrite the canonical suffix when the best fork changes.
+    ///
+    /// Forks only diverge, so the old and new chains share a prefix. Walk down
+    /// from the lower tip until the new chain meets the old canonical index,
+    /// then replace the old suffix with the new one.
+    fn update_canonical(&self, old_best: Option<u64>, new_best: u64) -> Result<(), Error> {
+        let new_meta = self.fork_meta(new_best)?.ok_or_else(|| {
+            Error::Internal(format!("the new best fork {new_best} has no metadata"))
+        })?;
+        let Some(old_best) = old_best else {
+            return self.rebuild_canonical(new_best);
+        };
+        let Some((old_tip, _)) = self.fork_tip(old_best)? else {
+            return self.rebuild_canonical(new_best);
+        };
+
+        let root = self
+            .fork_meta(0)?
+            .map_or(new_meta.forkpoint, |root| root.forkpoint);
+        let start = old_tip.min(new_meta.tip_height);
+        let mut divergence = None;
+        let mut height = start;
+        loop {
+            let canonical = self.canonical_at(height)?;
+            let new = self
+                .header_at(new_best, height)?
+                .map(|header| header.block_hash());
+            if canonical == new {
+                divergence = Some(height.saturating_add(1));
+                break;
+            }
+            if height <= root {
+                break;
+            }
+            height -= 1;
+        }
+        let divergence = divergence.ok_or_else(|| {
+            Error::Internal("the old and new best chains do not share a prefix".into())
+        })?;
+
+        for height in divergence..=old_tip {
+            self.remove_canonical(height)?;
+        }
+        for height in divergence..=new_meta.tip_height {
+            let header = self.header_at(new_best, height)?.ok_or_else(|| {
+                Error::Internal(format!(
+                    "the new best chain {new_best} has no header at {height}"
+                ))
+            })?;
+            self.put_canonical(height, header.block_hash())?;
+        }
+        Ok(())
+    }
+
+    /// Ensure the canonical index exists. A store written before the index is
+    /// rebuilt from the best chain; a fresh store is stamped by
+    /// `put_checkpoints`.
+    pub(crate) fn ensure_canonical(&self, best: u64) -> Result<(), Error> {
+        let needs = self
+            .schema_version()?
+            .is_none_or(|version| version < SCHEMA_VERSION)
+            || self.canonical_tip()?.is_none();
+        if needs {
+            self.rebuild_canonical(best)?;
+        }
+        Ok(())
+    }
+
+    /// Test-only: overwrite one canonical entry, to prove the validator
+    /// catches a diverged index.
+    #[cfg(test)]
+    pub(crate) fn force_canonical(&self, height: u64, hash: BlockHash) -> Result<(), Error> {
+        self.put_canonical(height, hash)
+    }
+
+    /// Test-only: remove the canonical index and its schema stamp, to build a
+    /// store written before the index existed.
+    #[cfg(test)]
+    pub(crate) fn clear_canonical(&self) -> Result<(), Error> {
+        let keys: Vec<u64> = {
+            let table = self.txn.open_table(BTC_CANONICAL)?;
+            let mut keys = Vec::new();
+            for item in table.iter()? {
+                let (height, _) = item?;
+                keys.push(height.value());
+            }
+            keys
+        };
+        {
+            let mut table = self.txn.open_table(BTC_CANONICAL)?;
+            for height in keys {
+                table.remove(height)?;
+            }
+        }
+        let mut meta = self.txn.open_table(BTC_META)?;
+        meta.remove(META_SCHEMA_VERSION)?;
+        Ok(())
+    }
+
+    /// Mark `fork_id` as the best (heaviest) chain, rewriting the canonical
+    /// suffix when the choice changes.
     pub(crate) fn set_best_fork(&self, fork_id: u64) -> Result<(), Error> {
+        let old = self.best_fork()?;
+        // Always refresh: the fork id can stay the same while its tip grows or
+        // is trimmed. `update_canonical` is idempotent when nothing moved.
+        self.update_canonical(old, fork_id)?;
         let mut meta = self.txn.open_table(BTC_META)?;
         meta.insert(META_BEST_FORK, Meta::U64(fork_id))?;
         Ok(())
