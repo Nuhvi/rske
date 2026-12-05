@@ -370,25 +370,32 @@ mod tests {
 
     /// A temp store initialized with the embedded trusted checkpoints. The temp
     /// dir must outlive the store.
-    fn initialized() -> (tempfile::TempDir, Core) {
-        let dir = tempfile::tempdir().unwrap();
-        let core = Core::open(&dir.path().join("chain.redb"), Network::Bitcoin).unwrap();
-        (dir, core)
+    fn initialized() -> anyhow::Result<(tempfile::TempDir, Core)> {
+        let dir = tempfile::tempdir()?;
+        let core = Core::open(&dir.path().join("chain.redb"), Network::Bitcoin)?;
+        Ok((dir, core))
     }
 
     #[test]
-    fn locator_is_the_tip_then_genesis() {
-        let (_dir, core) = initialized();
-        let checkpoints = rsk_core::btc::checkpoints::parse().unwrap();
+    fn locator_is_the_tip_then_genesis() -> anyhow::Result<()> {
+        let (_dir, core) = initialized()?;
+        let checkpoints = rsk_core::btc::checkpoints::parse()?;
 
         // Only the tip boundary is within the last ten heights; genesis is
         // always appended as the fallback.
-        let loc = locator(&core).unwrap();
+        let loc = locator(&core)?;
         assert_eq!(
             loc.first(),
-            Some(&checkpoints.last().unwrap().1.block_hash())
+            Some(
+                &checkpoints
+                    .last()
+                    .expect("embedded checkpoints")
+                    .1
+                    .block_hash()
+            )
         );
         assert_eq!(loc.last(), Some(&checkpoints[0].1.block_hash()));
         assert_eq!(loc.len(), 2);
+        Ok(())
     }
 }

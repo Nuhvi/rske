@@ -154,7 +154,7 @@ mod tests {
     fn anchor_resolves_to_the_bitcoin_parent_height() {
         let h0 = mine(BlockHash::all_zeros(), 0);
         let h2016 = mine(h0.block_hash(), 1);
-        let chain = Core::new(
+        let chain = Core::try_new(
             crate::Config::in_memory(Network::Regtest).with_checkpoints(&[(0, h0), (2016, h2016)]),
         )
         .unwrap();

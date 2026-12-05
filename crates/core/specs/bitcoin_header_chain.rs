@@ -51,7 +51,7 @@ fn btc_00_trusted_checkpoints() {
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
     let second = mine(first.block_hash(), CHECKPOINT_TIME + 1, 1);
     let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
-    let core = Core::new(
+    let core = Core::try_new(
         Config::in_memory(Network::Bitcoin)
             .with_checkpoints(&[(CHECKPOINT_HEIGHT, first), (high, second)]),
     )
@@ -97,14 +97,14 @@ fn btc_00_trusted_checkpoints() {
     // Scenario: Malformed checkpoint set
     // A start that is not a period boundary and a gap that is not one period
     // are both refused before a store is initialized.
-    let not_a_boundary = Core::new(
+    let not_a_boundary = Core::try_new(
         Config::in_memory(Network::Bitcoin).with_checkpoints(&[(CHECKPOINT_HEIGHT + 1, first)]),
     );
     assert!(
         matches!(not_a_boundary, Err(Error::Internal(_))),
         "a non-boundary start must be refused"
     );
-    let uneven = Core::new(
+    let uneven = Core::try_new(
         Config::in_memory(Network::Bitcoin)
             .with_checkpoints(&[(CHECKPOINT_HEIGHT, first), (high + 1, second)]),
     );
@@ -124,24 +124,26 @@ fn btc_01_checkpoint_validity() {
 
     // Scenario: A genesis-only set opens
     // The public positional path accepts the real genesis and sets the floor.
-    let core = Core::new(Config::in_memory(Network::Bitcoin).with_trusted_checkpoints(&[genesis]))
-        .expect("a genesis-only set opens");
+    let core =
+        Core::try_new(Config::in_memory(Network::Bitcoin).with_trusted_checkpoints(&[genesis]))
+            .expect("a genesis-only set opens");
     assert_eq!(core.state().expect("state").checkpoint_floor, Some(0));
 
     // Scenario: First entry is not genesis
     let bad = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
-    let err = match Core::new(Config::in_memory(Network::Bitcoin).with_trusted_checkpoints(&[bad]))
-    {
-        Ok(_) => panic!("a non-genesis first entry must be refused"),
-        Err(err) => err,
-    };
+    let err =
+        match Core::try_new(Config::in_memory(Network::Bitcoin).with_trusted_checkpoints(&[bad])) {
+            Ok(_) => panic!("a non-genesis first entry must be refused"),
+            Err(err) => err,
+        };
     assert!(
         matches!(err, Error::CheckpointFormat { line: 0, .. }),
         "got {err:?}"
     );
 
     // Scenario: Empty set
-    let err = match Core::new(Config::in_memory(Network::Bitcoin).with_trusted_checkpoints(&[])) {
+    let err = match Core::try_new(Config::in_memory(Network::Bitcoin).with_trusted_checkpoints(&[]))
+    {
         Ok(_) => panic!("an empty set must be refused"),
         Err(err) => err,
     };

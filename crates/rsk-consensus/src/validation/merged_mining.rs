@@ -85,6 +85,7 @@ impl Tag {
     }
 
     /// The 32-byte wire payload: prefix (20) + CPV (7) + uncle count (1) + BN (4).
+    #[must_use]
     pub fn to_payload(self) -> [u8; TAG_PAYLOAD_SIZE] {
         let mut payload = [0u8; TAG_PAYLOAD_SIZE];
         payload[..HASH_FOR_MERGED_MINING_PREFIX_LENGTH].copy_from_slice(&self.prefix);
@@ -293,21 +294,25 @@ pub fn find_last_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 ///   trimmed[28..32] = H6 (big-endian u32)
 ///   trimmed[32..36] = H7 (big-endian u32)
 ///   trimmed[36..40] = H8 (big-endian u32)
+///
+/// # Panics
+///
+/// Panics if `compressed` is shorter than [`MIDSTATE_SIZE_TRIMMED`].
 pub fn compute_coinbase_hash(compressed: &[u8]) -> [u8; 32] {
     let trimmed = &compressed[..MIDSTATE_SIZE_TRIMMED];
     let tail = &compressed[MIDSTATE_SIZE_TRIMMED..];
 
-    let byte_count = u64::from_be_bytes(trimmed[0..8].try_into().unwrap());
+    let byte_count = u64::from_be_bytes(trimmed[0..8].try_into().expect("8-byte byte count"));
 
     let state: [u32; 8] = [
-        u32::from_be_bytes(trimmed[8..12].try_into().unwrap()),
-        u32::from_be_bytes(trimmed[12..16].try_into().unwrap()),
-        u32::from_be_bytes(trimmed[16..20].try_into().unwrap()),
-        u32::from_be_bytes(trimmed[20..24].try_into().unwrap()),
-        u32::from_be_bytes(trimmed[24..28].try_into().unwrap()),
-        u32::from_be_bytes(trimmed[28..32].try_into().unwrap()),
-        u32::from_be_bytes(trimmed[32..36].try_into().unwrap()),
-        u32::from_be_bytes(trimmed[36..40].try_into().unwrap()),
+        u32::from_be_bytes(trimmed[8..12].try_into().expect("4-byte state word")),
+        u32::from_be_bytes(trimmed[12..16].try_into().expect("4-byte state word")),
+        u32::from_be_bytes(trimmed[16..20].try_into().expect("4-byte state word")),
+        u32::from_be_bytes(trimmed[20..24].try_into().expect("4-byte state word")),
+        u32::from_be_bytes(trimmed[24..28].try_into().expect("4-byte state word")),
+        u32::from_be_bytes(trimmed[28..32].try_into().expect("4-byte state word")),
+        u32::from_be_bytes(trimmed[32..36].try_into().expect("4-byte state word")),
+        u32::from_be_bytes(trimmed[36..40].try_into().expect("4-byte state word")),
     ];
 
     let one_round = sha256_from_midstate(state, byte_count, tail);
@@ -324,7 +329,8 @@ pub fn compute_coinbase_hash(compressed: &[u8]) -> [u8; 32] {
 
 /// Why a coinbase cannot be compressed: the constraints
 /// [`MergedMiningRule`] enforces, stated from the producing side.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CoinbaseCompressionError {
     #[error("coinbase carries no {} tag", String::from_utf8_lossy(RSK_TAG))]
     TagNotFound,
@@ -340,6 +346,16 @@ pub enum CoinbaseCompressionError {
     TooMuchTrailingData { trailing: usize, max: usize },
 }
 
+/// Which `RSKBLOCK:` tag to compress around when a coinbase carries several
+/// (a miner merge-mining more than one RSK fork).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagOccurrence {
+    /// The first tag in the coinbase.
+    First,
+    /// The last tag in the coinbase.
+    Last,
+}
+
 /// The inverse of [`compute_coinbase_hash`]: turn a whole Bitcoin coinbase
 /// transaction into the compressed form an RSK header carries.
 ///
@@ -350,19 +366,18 @@ pub enum CoinbaseCompressionError {
 /// were dropped -- which is the point, since a coinbase can be large and every
 /// RSK header would otherwise have to carry all of it.
 ///
-/// `last_occurrence` picks which `RSKBLOCK:` tag to compress around when a
-/// coinbase carries several (a miner merge-mining more than one RSK fork).
-/// The verifier insists the tag it matched is the last one in the tail, so
-/// production uses `true`; `false` exists to build the coinbase a
-/// two-tag rejection test needs.
+/// [`TagOccurrence`] picks which tag to compress around when a coinbase
+/// carries several (a miner merge-mining more than one RSK fork). The verifier
+/// insists the tag it matched is the last one in the tail, so production uses
+/// [`TagOccurrence::Last`]; [`TagOccurrence::First`] exists to build the
+/// coinbase a two-tag rejection test needs.
 pub fn compress_coinbase(
     coinbase: &[u8],
-    last_occurrence: bool,
+    occurrence: TagOccurrence,
 ) -> Result<Vec<u8>, CoinbaseCompressionError> {
-    let tag_position = if last_occurrence {
-        find_last_subsequence(coinbase, RSK_TAG)
-    } else {
-        find_first_subsequence(coinbase, RSK_TAG)
+    let tag_position = match occurrence {
+        TagOccurrence::First => find_first_subsequence(coinbase, RSK_TAG),
+        TagOccurrence::Last => find_last_subsequence(coinbase, RSK_TAG),
     }
     .ok_or(CoinbaseCompressionError::TagNotFound)?;
 
@@ -505,7 +520,11 @@ const K256: [u32; 64] = [
 pub fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
     for i in 0..16 {
-        w[i] = u32::from_be_bytes(block[i * 4..(i + 1) * 4].try_into().unwrap());
+        w[i] = u32::from_be_bytes(
+            block[i * 4..(i + 1) * 4]
+                .try_into()
+                .expect("4-byte SHA-256 word"),
+        );
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -580,7 +599,7 @@ mod tests {
         for tag_offset in [0, 1, 63, 64, 65, 127, 128, 129, 200, 511, 512] {
             for trailing in [0, 1, 128] {
                 let coinbase = coinbase_with_tag_at(tag_offset, trailing);
-                let compressed = compress_coinbase(&coinbase, true)
+                let compressed = compress_coinbase(&coinbase, TagOccurrence::Last)
                     .unwrap_or_else(|e| panic!("offset {tag_offset}, trailing {trailing}: {e}"));
 
                 assert_eq!(
@@ -599,7 +618,7 @@ mod tests {
     fn compression_leaves_the_tag_inside_the_first_tail_block() {
         for tag_offset in [0, 63, 64, 65, 1000] {
             let coinbase = coinbase_with_tag_at(tag_offset, 0);
-            let compressed = compress_coinbase(&coinbase, true).unwrap();
+            let compressed = compress_coinbase(&coinbase, TagOccurrence::Last).unwrap();
             let tail = &compressed[MIDSTATE_SIZE_TRIMMED..];
             let position = find_last_subsequence(tail, RSK_TAG).expect("tag survives");
             assert!(
@@ -613,7 +632,7 @@ mod tests {
     #[test]
     fn compression_rejects_a_coinbase_without_a_tag() {
         assert_eq!(
-            compress_coinbase(&[0u8; 100], true),
+            compress_coinbase(&[0u8; 100], TagOccurrence::Last),
             Err(CoinbaseCompressionError::TagNotFound)
         );
     }
@@ -624,7 +643,7 @@ mod tests {
         coinbase.extend_from_slice(RSK_TAG);
         coinbase.extend_from_slice(&[0xCD; 31]);
         assert_eq!(
-            compress_coinbase(&coinbase, true),
+            compress_coinbase(&coinbase, TagOccurrence::Last),
             Err(CoinbaseCompressionError::HashTruncated {
                 available: 31,
                 needed: 32
@@ -637,9 +656,9 @@ mod tests {
     /// letting the failure surface as an invalid block.
     #[test]
     fn compression_rejects_too_much_trailing_data() {
-        assert!(compress_coinbase(&coinbase_with_tag_at(10, 128), true).is_ok());
+        assert!(compress_coinbase(&coinbase_with_tag_at(10, 128), TagOccurrence::Last).is_ok());
         assert_eq!(
-            compress_coinbase(&coinbase_with_tag_at(10, 129), true),
+            compress_coinbase(&coinbase_with_tag_at(10, 129), TagOccurrence::Last),
             Err(CoinbaseCompressionError::TooMuchTrailingData {
                 trailing: 129,
                 max: 128
@@ -660,7 +679,7 @@ mod tests {
         coinbase.extend_from_slice(RSK_TAG);
         coinbase.extend_from_slice(&[0x22; BLOCK_HEADER_HASH_SIZE]);
 
-        let last = compress_coinbase(&coinbase, true).unwrap();
+        let last = compress_coinbase(&coinbase, TagOccurrence::Last).unwrap();
         let last_tail = &last[MIDSTATE_SIZE_TRIMMED..];
         let last_position = find_last_subsequence(last_tail, RSK_TAG).unwrap();
         assert_eq!(
@@ -668,7 +687,7 @@ mod tests {
             &[0x22; 32]
         );
 
-        let first = compress_coinbase(&coinbase, false).unwrap();
+        let first = compress_coinbase(&coinbase, TagOccurrence::First).unwrap();
         // Both tags are inside the first block here, so choosing the first one
         // changes only the byte count, not which bytes survive.
         // `(8 / 64) * 64` is the same round-down-to-a-64-byte-block formula as
@@ -698,7 +717,7 @@ mod tests {
     #[test]
     fn exported_midstate_starts_at_a_block_boundary() {
         let coinbase = coinbase_with_tag_at(200, 0);
-        let compressed = compress_coinbase(&coinbase, true).unwrap();
+        let compressed = compress_coinbase(&coinbase, TagOccurrence::Last).unwrap();
         let byte_count = u64::from_be_bytes(compressed[0..8].try_into().unwrap());
         assert_eq!(byte_count % 64, 0);
         assert_eq!(byte_count, 192);

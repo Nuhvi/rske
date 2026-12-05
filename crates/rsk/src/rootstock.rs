@@ -45,14 +45,22 @@ pub enum Chain {
     Testnet,
 }
 
-impl Chain {
-    /// Parse `"mainnet"` or `"testnet"`.
-    pub fn parse(s: &str) -> Result<Self> {
+impl std::str::FromStr for Chain {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "mainnet" => Ok(Chain::Mainnet),
             "testnet" => Ok(Chain::Testnet),
             other => anyhow::bail!("unknown chain {other:?} (mainnet|testnet)"),
         }
+    }
+}
+
+impl Chain {
+    /// Parse `"mainnet"` or `"testnet"`.
+    pub fn parse(s: &str) -> Result<Self> {
+        s.parse()
     }
 
     /// The RSK chain matching a Bitcoin network, if there is one.

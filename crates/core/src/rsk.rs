@@ -32,7 +32,7 @@ pub(crate) fn chain_config(network: Network) -> std::sync::Arc<rsk_consensus::co
     std::sync::Arc::new(match network {
         Network::Bitcoin => ChainConfig::mainnet(),
         Network::Testnet => ChainConfig::testnet(),
-        // `Core::new` refuses these networks. Keep a total match so `Config`
+        // `Core::try_new` refuses these networks. Keep a total match so `Config`
         // construction stays infallible.
         Network::Testnet4 | Network::Signet => ChainConfig::testnet(),
         Network::Regtest => ChainConfig::regtest(),
@@ -232,6 +232,8 @@ impl<M: ClockMode> Core<M> {
     }
 
     /// The newest RSK header the last IBD pass committed, if recorded.
+    ///
+    /// Returns `(hash, number)`.
     pub fn rsk_sync_tip(&self) -> Result<Option<(B256, u64)>, Error> {
         Ok(self
             .store
@@ -478,7 +480,7 @@ mod tests {
     }
 
     fn core() -> Core<Clocked> {
-        Core::in_memory(Network::Regtest).unwrap()
+        Core::try_in_memory(Network::Regtest).unwrap()
     }
 
     /// Store an unvalidated entry straight into the tree (bypassing consensus).
@@ -519,7 +521,7 @@ mod tests {
     fn btc_with_tail() -> Core<Clocked> {
         let g0 = mine(BlockHash::all_zeros(), 1_600_000_000);
         let g2016 = mine(g0.block_hash(), 1_600_000_001);
-        let core = Core::new(
+        let core = Core::try_new(
             crate::Config::in_memory(Network::Regtest).with_checkpoints(&[(0, g0), (2016, g2016)]),
         )
         .unwrap();
@@ -657,7 +659,7 @@ mod tests {
 
     #[test]
     fn connect_without_uncles_stages_the_header() {
-        let core = Core::in_memory(Network::Bitcoin).unwrap();
+        let core = Core::try_in_memory(Network::Bitcoin).unwrap();
         let root = put(&core, &entry(0, B256::ZERO, 100, 0));
         let mut child = entry(1, root, 7_000_000_000_000_000, 0);
         // The header claims an uncle; the plain header response cannot carry it.

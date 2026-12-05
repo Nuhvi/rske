@@ -36,7 +36,7 @@ use crate::{Config, Core, DIFFICULTY_PERIOD, Error};
 fn hdr_00_supported_networks() {
     // Scenario: Supported network
     for network in [Network::Bitcoin, Network::Testnet, Network::Regtest] {
-        if let Err(err) = Core::in_memory(network) {
+        if let Err(err) = Core::try_in_memory(network) {
             panic!("{network} must open: {err:?}");
         }
     }
@@ -51,7 +51,7 @@ fn hdr_00_supported_networks() {
             network
         ));
         let _ = std::fs::remove_file(&path);
-        let err = match Core::new(
+        let err = match Core::try_new(
             Config::open(path.clone(), network).with_checkpoints(&[(0, checkpoint)]),
         ) {
             Ok(_) => panic!("{network} must be refused"),
@@ -112,7 +112,7 @@ fn hdr_02_target_range() {
 
     // Real mainnet proof-of-work limit (0x1d00_ffff): the next step up
     // (0x1d01_0000) is above the network limit.
-    let real_mainnet = Core::new(
+    let real_mainnet = Core::try_new(
         Config::in_memory(Network::Bitcoin).with_checkpoints(&[(CHECKPOINT_HEIGHT, genesis)]),
     )
     .expect("in-memory store");
@@ -289,7 +289,7 @@ fn hdr_05_minimum_difficulty_networks() {
     // Extra coverage: a long gap on regtest also takes the limit bits. The
     // HDR-05 requirement names both testnet3 and regtest.
     let regtest_checkpoint = mine_with_bits(BlockHash::all_zeros(), CHECKPOINT_TIME, 11, EASY_BITS);
-    let regtest_core = Core::new(
+    let regtest_core = Core::try_new(
         Config::in_memory(Network::Regtest)
             .with_checkpoints(&[(DIFFICULTY_PERIOD, regtest_checkpoint)]),
     )
@@ -764,7 +764,7 @@ fn hdr_10_network_parameters() {
     // boundary there. This crate uses 2016, so the minimum-difficulty rule
     // applies at 288 and the header carries the limit bits.
     let genesis = mine_with_bits(BlockHash::all_zeros(), CHECKPOINT_TIME, 0, 0x207f_fffe);
-    let core = Core::new(Config::in_memory(Network::Regtest).with_checkpoints(&[(0, genesis)]))
+    let core = Core::try_new(Config::in_memory(Network::Regtest).with_checkpoints(&[(0, genesis)]))
         .expect("in-memory store");
     let mut parent = genesis;
     let mut chain = Vec::with_capacity(287);

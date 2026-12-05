@@ -32,12 +32,11 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      # The vendored crates are reported, not fatal.
-      - name: Clippy (workspace)
-        run: cargo clippy --workspace --all-targets
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Clippy (deny warnings on our crates)
-        run: cargo clippy -p rsk-core -p rsk --all-targets -- -D warnings
+      - name: Docs
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   test:
     timeout-minutes: 30

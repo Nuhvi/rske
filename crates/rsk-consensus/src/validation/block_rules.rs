@@ -149,6 +149,7 @@ pub struct PrevMinGasPriceRule;
 impl PrevMinGasPriceRule {
     /// The inclusive `[lower, upper]` band a child's minimum gas price may
     /// occupy, given the parent's.
+    #[must_use]
     pub fn range(parent_min_gas_price: U256) -> (U256, U256) {
         let center = parent_min_gas_price;
         let mut delta = center / U256::from(100u64);

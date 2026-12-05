@@ -23,6 +23,7 @@ impl Share {
         (value.is_finite() && value > 0.0 && value < 1.0).then_some(Self(value))
     }
 
+    #[must_use]
     pub fn get(self) -> f64 {
         self.0
     }
@@ -39,6 +40,7 @@ pub const WORK_EQUIVALENT_BLOCKS: u64 = 100;
 /// This is the larger of the statistical bar `(1 − H)·N` (rounded up) and
 /// [`WORK_EQUIVALENT_BLOCKS`]. The floor keeps "FINAL" tied to Bitcoin work even
 /// when `H` is high enough that the statistical sample alone would be tiny.
+#[must_use]
 pub fn required_endorsements(honest: Share, needed: u64) -> u64 {
     let statistical = ((1.0 - honest.get()) * needed as f64).ceil();
     let statistical = if statistical.is_finite() {
@@ -63,6 +65,7 @@ pub const FIVE_SIGMA_ALPHA: Share = Share(2.87e-7);
 /// `honest = 0.33` that is 38 tags; at `honest = 0.10`, 143.
 ///
 /// The inputs are shares in `(0, 1)`; the result is at least 1.
+#[must_use]
 pub fn min_tags_for_fraud_proof(honest: Share, alpha: Share) -> u64 {
     let n = (alpha.get().ln() / (1.0 - honest.get()).ln()).ceil();
     if n.is_finite() { n.max(1.0) as u64 } else { 1 }

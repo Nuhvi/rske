@@ -11,5 +11,5 @@ rsk = { path = "../rsk" }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 
-[lints.clippy]
-unwrap_used = "deny"
+[lints]
+workspace = true

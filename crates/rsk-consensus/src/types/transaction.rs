@@ -5,7 +5,7 @@ use sha3::{Digest, Keccak256};
 
 use crate::rlp_compat::{decode_u256_lenient, decode_u64_lenient};
 
-#[derive(Clone, Debug, Serialize, Deserialize, RlpEncodable)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, RlpEncodable)]
 pub struct Transaction {
     pub nonce: u64,
     pub gas_price: U256,
@@ -40,23 +40,6 @@ impl PartialEq for Transaction {
 }
 
 impl Eq for Transaction {}
-
-impl Default for Transaction {
-    fn default() -> Self {
-        Self {
-            nonce: 0,
-            gas_price: U256::ZERO,
-            gas_limit: U256::ZERO,
-            to: Bytes::new(),
-            value: U256::ZERO,
-            input: Bytes::new(),
-            v: 0,
-            r: U256::ZERO,
-            s: U256::ZERO,
-            cached_rlp: None,
-        }
-    }
-}
 
 impl Decodable for Transaction {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {

@@ -180,44 +180,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn opening_a_fresh_mainnet_store_trusts_the_embedded_checkpoints() {
-        let dir = tempfile::tempdir().unwrap();
+    fn opening_a_fresh_mainnet_store_trusts_the_embedded_checkpoints() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let node = Node::open(Config {
             data_dir: dir.path().to_path_buf(),
             ..Config::default()
-        })
-        .unwrap();
-        let checkpoints = rsk_core::btc::checkpoints::parse().unwrap();
+        })?;
+        let checkpoints = rsk_core::btc::checkpoints::parse()?;
         assert_eq!(
-            node.core().tip_height().unwrap(),
-            Some(checkpoints.last().unwrap().0)
+            node.core().tip_height()?,
+            Some(checkpoints.last().expect("embedded checkpoints").0)
         );
+        Ok(())
     }
 
     #[test]
-    fn opening_a_fresh_non_mainnet_store_starts_from_genesis() {
-        let dir = tempfile::tempdir().unwrap();
+    fn opening_a_fresh_non_mainnet_store_starts_from_genesis() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let node = Node::open(Config {
             data_dir: dir.path().to_path_buf(),
             network: Network::Regtest,
             ..Config::default()
-        })
-        .unwrap();
-        assert_eq!(node.core().tip_height().unwrap(), Some(0));
+        })?;
+        assert_eq!(node.core().tip_height()?, Some(0));
+        Ok(())
     }
 
     #[test]
-    fn reopening_an_initialized_store_keeps_its_tip() {
-        let dir = tempfile::tempdir().unwrap();
+    fn reopening_an_initialized_store_keeps_its_tip() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let config = Config {
             data_dir: dir.path().to_path_buf(),
             ..Config::default()
         };
         let tip = {
-            let node = Node::open(config.clone()).unwrap();
-            node.core().tip_height().unwrap().unwrap()
+            let node = Node::open(config.clone())?;
+            node.core()
+                .tip_height()?
+                .expect("the opened store is initialized")
         };
-        let node = Node::open(config).unwrap();
-        assert_eq!(node.core().tip_height().unwrap(), Some(tip));
+        let node = Node::open(config)?;
+        assert_eq!(node.core().tip_height()?, Some(tip));
+        Ok(())
     }
 }

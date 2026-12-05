@@ -2,7 +2,8 @@ use crate::types::header::Header;
 use alloy_primitives::{B256, U256};
 use thiserror::Error;
 
-#[derive(Error, Debug, PartialEq, Eq)]
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ValidationError {
     #[error("Block number is invalid: expected {expected}, got {got}")]
     InvalidBlockNumber { expected: u64, got: u64 },
@@ -282,7 +283,7 @@ pub use header_rules::{
     BlockNumberRule, BlockParentGasLimitRule, GasLimitBoundsRule, GasUsedRule, ParentHashRule,
     TimestampRule,
 };
-pub use merged_mining::{MergedMiningRule, Tag};
+pub use merged_mining::{MergedMiningRule, Tag, TagOccurrence};
 
 #[cfg(test)]
 mod tests;

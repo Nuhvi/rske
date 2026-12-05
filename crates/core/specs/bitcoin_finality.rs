@@ -143,7 +143,7 @@ fn core_at_depth(depth: u64) -> Core {
 
 /// A mainnet core with an explicit bar scale.
 fn core_at_depth_with(depth: u64, scale: f64) -> Core {
-    Core::new(
+    Core::try_new(
         mainnet_spec_config()
             .with_bar_scale(scale)
             .with_final_confirmations(depth)
@@ -159,7 +159,7 @@ fn zero_bar_core(depth: u64) -> Core {
 
 /// A testnet core for the two network-specific scenarios.
 fn testnet_core(depth: u64) -> Core {
-    Core::new(
+    Core::try_new(
         testnet_spec_config()
             .with_final_confirmations(depth)
             .with_checkpoints(&[(CHECKPOINT_HEIGHT, checkpoint())]),
@@ -919,7 +919,7 @@ fn fin_05_a_second_advance_at_the_same_tip_is_a_no_op() {
 #[test]
 fn fin_05_a_bar_failure_keeps_the_coinbase_row() {
     let (genesis, coinbase, proof) = coinbase_fixture(BlockHash::all_zeros(), CHECKPOINT_TIME);
-    let core = Core::new(
+    let core = Core::try_new(
         mainnet_spec_config()
             .with_bar_scale(BAR_SCALE)
             .with_final_confirmations(2)
@@ -1030,7 +1030,7 @@ fn fin_06_a_future_mark_does_not_zero_the_bar() {
     let first_now = u64::from(anchor.time) + 301;
     let received_first = 301 * block_work_u64();
     let scale = scale_for_header(&anchor, first_now, received_first);
-    let core = Core::new(
+    let core = Core::try_new(
         mainnet_spec_config()
             .with_bar_scale(scale)
             .with_final_confirmations(100)
@@ -1477,7 +1477,7 @@ fn fin_10_a_long_chain_advances_to_the_depth_target() {
 /// still advance it.
 #[test]
 fn fin_10_no_clock_does_not_advance() {
-    let core = Core::<Clockless>::new_clockless(
+    let core = Core::<Clockless>::try_new_clockless(
         mainnet_spec_config()
             .with_bar_scale(0.0)
             .with_final_confirmations(2)

@@ -94,18 +94,18 @@ impl PeerCache {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, CachedPeers> {
-        self.peers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.peers.lock().expect("peer cache mutex poisoned")
     }
 
     fn save(&self, peers: &CachedPeers) {
+        use std::fmt::Write as _;
+
         let mut text = String::new();
         for addr in &peers.btc {
-            text.push_str(&format!("btc {addr}\n"));
+            writeln!(text, "btc {addr}").expect("writing to a String is infallible");
         }
         for peer in &peers.rsk {
-            text.push_str(&format!("rsk {peer}\n"));
+            writeln!(text, "rsk {peer}").expect("writing to a String is infallible");
         }
         let tmp = self.path.with_extension("txt.tmp");
         if let Err(e) = fs::write(&tmp, text) {
@@ -171,11 +171,11 @@ pub(crate) struct Pool<'a> {
 }
 
 impl<'a> Pool<'a> {
-    pub(crate) fn new(user_agent: impl Into<String>, cache: Option<&'a PeerCache>) -> Self {
+    pub(crate) fn new(user_agent: String, cache: Option<&'a PeerCache>) -> Self {
         Self {
             peers: Vec::new(),
             attempts: 0,
-            user_agent: user_agent.into(),
+            user_agent,
             cache,
         }
     }
@@ -246,40 +246,42 @@ mod tests {
     use super::PeerCache;
 
     #[test]
-    fn peer_cache_round_trips_btc_and_rsk() {
-        let dir = tempfile::tempdir().unwrap();
+    fn peer_cache_round_trips_btc_and_rsk() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let cache = PeerCache::load(dir.path());
-        let addr: SocketAddr = "1.2.3.4:8333".parse().unwrap();
+        let addr: SocketAddr = "1.2.3.4:8333".parse()?;
         cache.record_btc(addr);
         cache.record_rsk("bootstrap04.rsk.co:5050");
 
         let loaded = PeerCache::load(dir.path());
         assert_eq!(loaded.btc(), vec![addr]);
         assert_eq!(loaded.rsk(), vec!["bootstrap04.rsk.co:5050".to_string()]);
+        Ok(())
     }
 
     #[test]
-    fn recording_the_same_peer_moves_it_to_the_front() {
-        let dir = tempfile::tempdir().unwrap();
+    fn recording_the_same_peer_moves_it_to_the_front() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let cache = PeerCache::load(dir.path());
-        let a: SocketAddr = "1.1.1.1:8333".parse().unwrap();
-        let b: SocketAddr = "2.2.2.2:8333".parse().unwrap();
+        let a: SocketAddr = "1.1.1.1:8333".parse()?;
+        let b: SocketAddr = "2.2.2.2:8333".parse()?;
         cache.record_btc(a);
         cache.record_btc(b);
         cache.record_btc(a);
         assert_eq!(cache.btc(), vec![a, b]);
+        Ok(())
     }
 
     #[test]
-    fn malformed_lines_are_ignored() {
-        let dir = tempfile::tempdir().unwrap();
+    fn malformed_lines_are_ignored() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         std::fs::write(
             dir.path().join("peers.txt"),
             "btc not-an-address\nrsk good.example:5050\nnonsense\n",
-        )
-        .unwrap();
+        )?;
         let cache = PeerCache::load(dir.path());
         assert!(cache.btc().is_empty());
         assert_eq!(cache.rsk(), vec!["good.example:5050".to_string()]);
+        Ok(())
     }
 }

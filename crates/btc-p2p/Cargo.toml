@@ -8,5 +8,5 @@ description = "Bitcoin P2P protocol client: framed transport, version/verack han
 bitcoin = "0.32.8"
 thiserror = "2.0.18"
 
-[lints.clippy]
-unwrap_used = "deny"
+[lints]
+workspace = true

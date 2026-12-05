@@ -92,6 +92,7 @@ pub(crate) enum CheckpointSource {
 
 impl Config {
     /// A file-backed store at `path`, with the network defaults.
+    #[must_use]
     pub fn open(path: impl Into<PathBuf>, network: Network) -> Self {
         Self {
             store: StoreConfig::File(path.into()),
@@ -105,6 +106,7 @@ impl Config {
     }
 
     /// An in-memory store, with the network defaults.
+    #[must_use]
     pub fn in_memory(network: Network) -> Self {
         Self {
             store: StoreConfig::Memory,
@@ -157,6 +159,7 @@ impl Config {
     /// Entry `k` sits at height `k * DIFFICULTY_PERIOD`; entry zero must be the
     /// network genesis. The open adopts the entries that a shorter set left
     /// behind, and a submission never extends the set.
+    #[must_use]
     pub fn with_trusted_checkpoints(mut self, headers: &[BitcoinHeader]) -> Self {
         let period = crate::DIFFICULTY_PERIOD;
         self.checkpoints = CheckpointSource::List(
@@ -202,6 +205,7 @@ impl Config {
     }
 
     /// Set the confirmation depth of the advance target, in blocks.
+    #[must_use]
     pub fn with_final_confirmations(mut self, depth: u64) -> Self {
         self.final_confirmations = depth;
         self
@@ -433,6 +437,8 @@ impl<M: ClockMode> Core<M> {
     }
 
     /// Where a stored block lives, canonical or not.
+    ///
+    /// Returns `(fork_id, height)` for the fork that stores the block.
     pub fn locate(&self, hash: &BlockHash) -> Result<Option<(u64, u64)>, Error> {
         self.store.read()?.locate(hash)
     }
@@ -444,7 +450,7 @@ impl Core<Clocked> {
     /// The store is initialized before the handle is returned: a fresh store
     /// gets the configured trusted checkpoints and records this core's clock
     /// mode, and an existing store must agree with both.
-    pub fn new(config: Config) -> Result<Self, Error> {
+    pub fn try_new(config: Config) -> Result<Self, Error> {
         Self::build(config)
     }
 
@@ -457,7 +463,7 @@ impl Core<Clocked> {
     }
 
     /// Open an in-memory store (no disk I/O) for the given network.
-    pub fn in_memory(network: Network) -> Result<Self, Error> {
+    pub fn try_in_memory(network: Network) -> Result<Self, Error> {
         Self::build(Config::in_memory(network))
     }
 }
@@ -467,7 +473,7 @@ impl Core<Clockless> {
     ///
     /// The store records the clockless mode; a later clocked open of the same
     /// store is refused.
-    pub fn new_clockless(config: Config) -> Result<Self, Error> {
+    pub fn try_new_clockless(config: Config) -> Result<Self, Error> {
         Self::build(config)
     }
 
@@ -477,7 +483,7 @@ impl Core<Clockless> {
     }
 
     /// Open a clockless in-memory store (no disk I/O) for the given network.
-    pub fn in_memory_clockless(network: Network) -> Result<Self, Error> {
+    pub fn try_in_memory_clockless(network: Network) -> Result<Self, Error> {
         Self::build(Config::in_memory(network))
     }
 }

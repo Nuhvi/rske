@@ -5,6 +5,7 @@ use thiserror::Error;
 /// Everything that can go wrong talking to a peer. Every variant is
 /// deterministic given the bytes on the wire and the connection state.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),

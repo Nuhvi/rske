@@ -190,8 +190,9 @@ impl<'a> Scanner<'a> {
 
     /// Visit the next height, fetching its coinbase if needed.
     ///
-    /// Returns `None` once the scan floor or block cap is reached. The tag is
-    /// `None` when the coinbase is untagged or could not be fetched.
+    /// Returns `None` once the scan floor or block cap is reached. The tuple is
+    /// `(height, tag)`; the tag is `None` when the coinbase is untagged or
+    /// could not be fetched.
     pub fn next(&mut self, core: &Core) -> Result<Option<(u64, Option<Tag>)>> {
         let Some(height) = self.next else {
             return Ok(None);
@@ -614,12 +615,12 @@ mod tests {
     }
 
     #[test]
-    fn scan_reads_a_cached_op_return_tag_without_peers() {
-        let dir = tempfile::tempdir().unwrap();
-        let core = Core::open(&dir.path().join("chain.redb"), Network::Regtest).unwrap();
+    fn scan_reads_a_cached_op_return_tag_without_peers() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = Core::open(&dir.path().join("chain.redb"), Network::Regtest)?;
 
         // A non-mainnet store starts from the network genesis.
-        let genesis = core.header_at(0).unwrap().expect("regtest genesis");
+        let genesis = core.header_at(0)?.expect("regtest genesis");
 
         let coinbase = coinbase_with_tag(7);
         let mut header = BitcoinHeader {
@@ -641,8 +642,7 @@ mod tests {
             }
             header.nonce = header.nonce.wrapping_add(1);
         }
-        core.submit_bitcoin_headers(&[header], genesis.time as u64 + 100)
-            .unwrap();
+        core.submit_bitcoin_headers(&[header], genesis.time as u64 + 100)?;
 
         let block = Block {
             header,
@@ -650,15 +650,15 @@ mod tests {
         };
         let proof =
             MerkleBlock::from_block_with_predicate(&block, |txid| *txid == coinbase.compute_txid());
-        core.store_coinbase(1, header.block_hash(), &coinbase, &proof)
-            .unwrap();
+        core.store_coinbase(1, header.block_hash(), &coinbase, &proof)?;
 
-        let scan = scan_for_tags(&core, &Config::default(), 1, 4).unwrap();
+        let scan = scan_for_tags(&core, &Config::default(), 1, 4)?;
         assert_eq!(scan.blocks, 1);
         assert_eq!(scan.tags.len(), 1);
         assert_eq!(scan.tags[0].bn, 7);
         assert_eq!(scan.report.cached, 1);
         assert_eq!(scan.report.stored, 0);
         assert_eq!(scan.report.failed, 0);
+        Ok(())
     }
 }

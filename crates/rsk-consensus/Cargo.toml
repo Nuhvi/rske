@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT"
 description = "Rootstock consensus types and header validation, vendored from rustock-core (MIT)"
 
+[lints]
+workspace = true
+
 [dependencies]
 alloy-primitives = { version = "1.5.4", features = ["serde", "rlp"] }
 alloy-rlp = { version = "0.3.13", features = ["derive"] }

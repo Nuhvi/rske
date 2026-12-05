@@ -134,9 +134,20 @@ pub(super) fn assert_outcome(
             Ok(Outcome::BitcoinSubmitted(result)),
         ) => {
             assert_eq!(result.accepted, 0, "model expected a no-op");
-            assert_eq!(result.prev_best_fork, Some(*best_fork));
-            assert_eq!(result.best_fork, Some(*best_fork));
-            assert_eq!(result.tip_height, *tip_height);
+            assert_eq!(
+                result.prev_best_fork,
+                Some(*best_fork),
+                "a no-op changed prev_best_fork"
+            );
+            assert_eq!(
+                result.best_fork,
+                Some(*best_fork),
+                "a no-op changed best_fork"
+            );
+            assert_eq!(
+                result.tip_height, *tip_height,
+                "a no-op changed the tip height"
+            );
             assert_eq!(before, after, "a no-op changed the store");
         }
         (
@@ -174,7 +185,11 @@ pub(super) fn assert_outcome(
                 checkpoint: got_checkpoint,
             }),
         ) => {
-            assert_eq!((*fork, *checkpoint), (*got_fork, *got_checkpoint));
+            assert_eq!(
+                (*fork, *checkpoint),
+                (*got_fork, *got_checkpoint),
+                "the fork/checkpoint pair in the refusal diverged"
+            );
             assert_eq!(before, after, "a rejected fork changed the store");
         }
         (
@@ -184,7 +199,11 @@ pub(super) fn assert_outcome(
                 finalized: got_finalized,
             }),
         ) => {
-            assert_eq!((*fork, *finalized), (*got_fork, *got_finalized));
+            assert_eq!(
+                (*fork, *finalized),
+                (*got_fork, *got_finalized),
+                "the fork/finalized pair in the refusal diverged"
+            );
             assert_eq!(before, after, "a rejected fork changed the store");
         }
         (expected, other) => panic!("model expected {expected:?}, core returned {other:?}"),

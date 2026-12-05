@@ -531,7 +531,7 @@ pub(super) fn synthetic_core(network: Network, checkpoints: &[(u64, BitcoinHeade
         .with_max_attainable_target(easy_target())
         .with_bar_scale(BAR_SCALE)
         .with_checkpoints(checkpoints);
-    Core::new(config).expect("in-memory store")
+    Core::try_new(config).expect("in-memory store")
 }
 
 /// An in-memory core with explicit consensus parameters.
@@ -546,7 +546,7 @@ pub(super) fn synthetic_core_from_params(
         .with_params(params)
         .with_bar_scale(BAR_SCALE)
         .with_checkpoints(checkpoints);
-    Core::new(config).expect("in-memory store")
+    Core::try_new(config).expect("in-memory store")
 }
 
 pub(super) fn mainnet_core(checkpoints: &[(u64, BitcoinHeader)]) -> Core {
@@ -579,7 +579,7 @@ pub(super) fn mainnet_zero_bar_core(checkpoints: &[(u64, BitcoinHeader)], depth:
         .with_final_confirmations(depth)
         .with_bar_scale(0.0)
         .with_checkpoints(checkpoints);
-    Core::new(config).expect("in-memory store")
+    Core::try_new(config).expect("in-memory store")
 }
 
 /// The config the chain machine and its scenarios open with.

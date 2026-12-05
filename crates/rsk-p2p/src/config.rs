@@ -6,7 +6,7 @@ use alloy_primitives::{B256, B512, U256};
 /// dial a peer, run the RLPx/devp2p/`rsk` handshake and announce its own tip.
 /// The fields that only a full node uses (peer limits, discovery, data dir)
 /// are kept so the vendored handshake code compiles unchanged.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct NodeConfig {
     pub client_id: String,
     pub listen_port: u16,

@@ -79,6 +79,7 @@ pub struct Scoreboard {
 
 impl Scoreboard {
     /// Build the parent index for `headers`; no tags scored yet.
+    #[must_use]
     pub fn new(headers: Vec<HeaderRef>) -> Self {
         let mut by_hash: HashMap<[u8; 32], usize> = HashMap::with_capacity(headers.len());
         let mut by_number: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -143,6 +144,7 @@ impl Scoreboard {
     }
 
     /// Build a scoreboard and score every tag in order.
+    #[must_use]
     pub fn with_tags(headers: Vec<HeaderRef>, tags: &[Tag]) -> Self {
         let mut board = Self::new(headers);
         for tag in tags {
@@ -164,6 +166,7 @@ impl Scoreboard {
     }
 
     /// The per-root scores, best endorsement first.
+    #[must_use]
     pub fn roots(&self) -> Vec<RootScore> {
         let mut out: Vec<RootScore> = self
             .roots
@@ -179,6 +182,7 @@ impl Scoreboard {
 }
 
 /// Score every root in `headers` against `tags`.
+#[must_use]
 pub fn score(headers: &[HeaderRef], tags: &[Tag]) -> Vec<RootScore> {
     Scoreboard::with_tags(headers.to_vec(), tags).roots()
 }

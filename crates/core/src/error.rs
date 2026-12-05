@@ -1,3 +1,5 @@
+//! Errors from the side-effect-free core.
+
 use bitcoin::Network;
 use bitcoin::block::BlockHash;
 use thiserror::Error;
@@ -10,6 +12,7 @@ use crate::clock::ClockModeKind;
 /// there is no network, no internal clock, no concurrency and no hidden I/O behind any
 /// of these.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("database error: {0}")]
     Database(#[from] redb::DatabaseError),

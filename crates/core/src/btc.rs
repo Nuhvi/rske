@@ -100,6 +100,7 @@ pub enum CoinbaseTag {
 /// `OP_0..OP_16` opcodes, which are not data pushes, so a bloom filter cannot
 /// match the height. Callers in that range must fetch the full block; RSK never
 /// asks for them.
+#[must_use]
 pub fn bip34_height(height: u64) -> Vec<u8> {
     if height <= 16 {
         return Vec::new();
@@ -1358,6 +1359,7 @@ mod last_normal_bits_tests {
 
 /// Compute the `Work` carried by a header (needed by callers that assemble
 /// branches before handing them to [`Core::submit_bitcoin_headers`]).
+#[must_use]
 pub fn header_work(header: &BitcoinHeader) -> Work {
     header.target().to_work()
 }
@@ -1613,7 +1615,7 @@ mod tests {
     /// A fresh in-memory chain initialized with `entries`, with the network
     /// defaults.
     fn initialized_with(network: Network, entries: &[(u64, BitcoinHeader)]) -> Core {
-        Core::new(crate::Config::in_memory(network).with_checkpoints(entries))
+        Core::try_new(crate::Config::in_memory(network).with_checkpoints(entries))
             .expect("in-memory store")
     }
 
@@ -1650,7 +1652,7 @@ mod tests {
     }
 
     #[test]
-    fn initializes_and_extends() -> eyre::Result<()> {
+    fn initializes_and_extends() -> anyhow::Result<()> {
         let chain = initialized();
         assert_eq!(chain.tip_height()?, Some(0));
         assert_eq!(chain.btc_final_height()?, Some(0));
@@ -1669,14 +1671,14 @@ mod tests {
     }
 
     #[test]
-    fn a_conflicting_checkpoint_is_refused_and_leaves_the_chain_intact() -> eyre::Result<()> {
+    fn a_conflicting_checkpoint_is_refused_and_leaves_the_chain_intact() -> anyhow::Result<()> {
         let chain = initialized();
         let run = easy_chain(&canonical(&chain, 0), 5, 1);
         chain.submit_bitcoin_headers(&run, NOW)?;
         let tip = chain.tip_height()?;
         let work = chain.chainwork()?;
 
-        // The same store opened against a different genesis: `Core::new` runs
+        // The same store opened against a different genesis: `Core::try_new` runs
         // this exact check, and the store wins.
         let Core {
             store,
@@ -1700,7 +1702,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_pow() -> eyre::Result<()> {
+    fn rejects_bad_pow() -> anyhow::Result<()> {
         let chain = initialized();
         let mut bad = easy_chain(&canonical(&chain, 0), 1, 1);
         // Keep the expected bits and break only the proof of work.
@@ -1713,7 +1715,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_ancestor() -> eyre::Result<()> {
+    fn rejects_unknown_ancestor() -> anyhow::Result<()> {
         let chain = initialized();
         let run = [mine_at(BlockHash::all_zeros(), BASE_TIME + 1, EASY_BITS)]; // links to nothing stored
         let err = chain.submit_bitcoin_headers(&run, NOW).unwrap_err();
@@ -1722,7 +1724,7 @@ mod tests {
     }
 
     #[test]
-    fn single_header_connects() -> eyre::Result<()> {
+    fn single_header_connects() -> anyhow::Result<()> {
         let chain = initialized();
         let h = mine_child(&canonical(&chain, 0), EASY_BITS, 1);
         let out = chain.submit_bitcoin_header(&h, NOW)?;
@@ -1733,7 +1735,7 @@ mod tests {
     }
 
     #[test]
-    fn lighter_fork_is_kept_not_rejected() -> eyre::Result<()> {
+    fn lighter_fork_is_kept_not_rejected() -> anyhow::Result<()> {
         let chain = initialized();
         let main = easy_chain(&canonical(&chain, 0), 5, 1);
         chain.submit_bitcoin_headers(&main, NOW)?;
@@ -1761,7 +1763,7 @@ mod tests {
     /// `chainwork_at` must resolve through them rather than read the fork's own
     /// (absent) rows.
     #[test]
-    fn chainwork_at_resolves_the_ancestor_fork() -> eyre::Result<()> {
+    fn chainwork_at_resolves_the_ancestor_fork() -> anyhow::Result<()> {
         let chain = initialized();
         let main = easy_chain(&canonical(&chain, 0), 5, 1);
         chain.submit_bitcoin_headers(&main, NOW)?;
@@ -1783,7 +1785,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_batch_leaves_no_partial_state() -> eyre::Result<()> {
+    fn failed_batch_leaves_no_partial_state() -> anyhow::Result<()> {
         // A batch whose parent is not a chain tip starts a new fork; if a later
         // header in the same batch fails validation, the fork must be rolled
         // back too — the whole read/validate/write/advance runs in one txn.
@@ -1809,7 +1811,7 @@ mod tests {
     }
 
     #[test]
-    fn heavier_fork_wins() -> eyre::Result<()> {
+    fn heavier_fork_wins() -> anyhow::Result<()> {
         let chain = initialized();
         let main = easy_chain(&canonical(&chain, 0), 5, 1);
         chain.submit_bitcoin_headers(&main, NOW)?;
@@ -1834,7 +1836,7 @@ mod tests {
     /// The block follows the best chain. A heavier fork that forked above the
     /// block becomes best, and the block moves with it.
     #[test]
-    fn the_block_follows_the_best_chain() -> eyre::Result<()> {
+    fn the_block_follows_the_best_chain() -> anyhow::Result<()> {
         let chain = initialized();
         let genesis = canonical(&chain, 0);
 
@@ -1862,7 +1864,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_below_checkpoint_is_refused() -> eyre::Result<()> {
+    fn fork_below_checkpoint_is_refused() -> anyhow::Result<()> {
         let genesis = mine_genesis(0);
         let high = DIFFICULTY_PERIOD;
         let second = mine_at(genesis.block_hash(), genesis.time + 1, EASY_BITS);
@@ -1879,7 +1881,7 @@ mod tests {
     }
 
     #[test]
-    fn lighter_fork_then_extends_to_win() -> eyre::Result<()> {
+    fn lighter_fork_then_extends_to_win() -> anyhow::Result<()> {
         // Electrum's grace: a fork is kept even while lighter, so it can win
         // later when more of its headers arrive.
         let chain = initialized();
@@ -1910,7 +1912,7 @@ mod tests {
     }
 
     #[test]
-    fn a_clocked_submission_advances_the_block() -> eyre::Result<()> {
+    fn a_clocked_submission_advances_the_block() -> anyhow::Result<()> {
         let chain = initialized();
         let run = easy_chain(
             &canonical(&chain, 0),
@@ -1945,7 +1947,7 @@ mod tests {
     }
 
     #[test]
-    fn finalized_checkpoints_stop_at_the_floor() -> eyre::Result<()> {
+    fn finalized_checkpoints_stop_at_the_floor() -> anyhow::Result<()> {
         let chain = initialized();
         // Two full periods plus a bit: the mark is 4,032, which happens to be a
         // boundary, and the next boundary (6,048) is above it.
@@ -1971,7 +1973,7 @@ mod tests {
     }
 
     #[test]
-    fn trusted_checkpoints_survive_pruning() -> eyre::Result<()> {
+    fn trusted_checkpoints_survive_pruning() -> anyhow::Result<()> {
         let chain = initialized();
         let run = easy_chain(
             &canonical(&chain, 0),
@@ -1993,7 +1995,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_table_work_scales_by_full_periods() -> eyre::Result<()> {
+    fn checkpoint_table_work_scales_by_full_periods() -> anyhow::Result<()> {
         // Two trusted checkpoints, each an easy-target header with per-block
         // work `w`. The checkpoint table must report cumulative work as if every
         // one of the
@@ -2021,7 +2023,7 @@ mod tests {
     }
 
     #[test]
-    fn real_genesis_is_a_valid_pow_checkpoint() -> eyre::Result<()> {
+    fn real_genesis_is_a_valid_pow_checkpoint() -> anyhow::Result<()> {
         let genesis = real_genesis();
         // The real mainnet genesis satisfies the difficulty-1 target.
         genesis
@@ -2044,7 +2046,7 @@ mod tests {
     }
 
     #[test]
-    fn a_submission_targets_the_reorg_depth() -> eyre::Result<()> {
+    fn a_submission_targets_the_reorg_depth() -> anyhow::Result<()> {
         let chain = initialized();
         let checkpoint = DIFFICULTY_PERIOD as usize;
 
@@ -2067,7 +2069,7 @@ mod tests {
     /// The depth gates the trusted call: below it nothing advances, above it the
     /// mark moves to `tip - final_confirmations`.
     #[test]
-    fn the_depth_gates_the_advance() -> eyre::Result<()> {
+    fn the_depth_gates_the_advance() -> anyhow::Result<()> {
         let chain = initialized();
         let genesis = canonical(&chain, 0);
 
@@ -2091,8 +2093,8 @@ mod tests {
     /// A clocked submission stores its clock as the caller-clock mark, and a
     /// clockless submission writes none.
     #[test]
-    fn a_clocked_submission_stores_the_caller_clock_mark() -> eyre::Result<()> {
-        let chain = Core::new(
+    fn a_clocked_submission_stores_the_caller_clock_mark() -> anyhow::Result<()> {
+        let chain = Core::try_new(
             crate::Config::in_memory(Network::Regtest)
                 .with_final_confirmations(0)
                 .with_checkpoints(&[(0, mine_genesis(0))]),
@@ -2123,9 +2125,9 @@ mod tests {
     /// A caller clock behind the chain time still becomes the caller-clock mark.
     /// The chain time floors the bar for that call only; it is not persisted.
     #[test]
-    fn a_clocked_submission_below_the_chain_time_stores_the_caller_clock_mark() -> eyre::Result<()>
+    fn a_clocked_submission_below_the_chain_time_stores_the_caller_clock_mark() -> anyhow::Result<()>
     {
-        let chain = Core::new(
+        let chain = Core::try_new(
             crate::Config::in_memory(Network::Regtest)
                 .with_final_confirmations(0)
                 .with_checkpoints(&[(0, mine_genesis(0))]),
@@ -2146,7 +2148,7 @@ mod tests {
     /// An explicit clock is the only basis for HDR-08: a stale one rejects a
     /// header that the chain itself would allow.
     #[test]
-    fn a_stale_clock_fails_the_future_time_check() -> eyre::Result<()> {
+    fn a_stale_clock_fails_the_future_time_check() -> anyhow::Result<()> {
         let chain = initialized();
         let genesis = canonical(&chain, 0);
         let anchor_time = genesis.time as u64;
@@ -2164,7 +2166,7 @@ mod tests {
     /// A clockless submission runs on the chain's own time and skips HDR-08:
     /// with no clock there is no frame of reference for the future-time check.
     #[test]
-    fn a_clockless_connect_skips_the_future_time_check() -> eyre::Result<()> {
+    fn a_clockless_connect_skips_the_future_time_check() -> anyhow::Result<()> {
         let chain = initialized();
         let genesis = canonical(&chain, 0);
         let anchor_time = genesis.time as u64;
@@ -2185,7 +2187,7 @@ mod tests {
     /// The chain clock is the median of the last 11 header times, not the tip's
     /// own time: one miner's timestamp cannot move it.
     #[test]
-    fn the_chain_clock_is_the_median_time_past() -> eyre::Result<()> {
+    fn the_chain_clock_is_the_median_time_past() -> anyhow::Result<()> {
         let chain = initialized();
         let genesis = canonical(&chain, 0);
         let anchor_time = genesis.time as u64;
@@ -2205,7 +2207,7 @@ mod tests {
     /// Each trusted call re-anchors: the next target is measured from the new
     /// mark, not from the initialized tip.
     #[test]
-    fn the_anchor_follows_the_mark() -> eyre::Result<()> {
+    fn the_anchor_follows_the_mark() -> anyhow::Result<()> {
         let g0 = mine_genesis(0);
         let g2016 = mine_child(&g0, EASY_BITS, 1);
         let chain = initialized_with(Network::Regtest, &[(0, g0), (DIFFICULTY_PERIOD, g2016)]);
@@ -2227,7 +2229,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_timestamp_at_or_below_median_time_past() -> eyre::Result<()> {
+    fn rejects_timestamp_at_or_below_median_time_past() -> anyhow::Result<()> {
         let chain = initialized();
         // 11 headers so a 12th has a full median-time-past window.
         let run = easy_chain(&canonical(&chain, 0), 11, 1);
@@ -2250,7 +2252,7 @@ mod tests {
     /// quarter of the target timespan must compute a fourfold harder target, and
     /// the header at the boundary must carry it.
     #[test]
-    fn the_boundary_retarget_is_enforced() -> eyre::Result<()> {
+    fn the_boundary_retarget_is_enforced() -> anyhow::Result<()> {
         const PERIOD_BITS: u32 = 0x200f_ffff;
         const QUARTER_RETARGET_BITS: u32 = 0x2003_ffff;
 
@@ -2259,7 +2261,7 @@ mod tests {
         params.no_pow_retargeting = false;
         params.pow_target_timespan = 4;
         let genesis = mine_at(BlockHash::all_zeros(), BASE_TIME + 2_015, PERIOD_BITS);
-        let chain = Core::new(
+        let chain = Core::try_new(
             crate::Config::in_memory(Network::Regtest)
                 .with_params(params.clone())
                 .with_checkpoints(&[(0, genesis)]),
@@ -2307,7 +2309,7 @@ mod tests {
     }
 
     #[test]
-    fn connecting_with_the_wrong_network_is_refused() -> eyre::Result<()> {
+    fn connecting_with_the_wrong_network_is_refused() -> anyhow::Result<()> {
         let chain = initialized_with(Network::Regtest, &[(0, mine_genesis(0))]);
         assert_eq!(chain.store.read()?.network()?, Some(Network::Regtest));
 
@@ -2345,7 +2347,7 @@ mod tests {
     /// Regtest enforces the expected-bits check: a header that changes the
     /// target inside a period is refused.
     #[test]
-    fn regtest_rejects_a_difficulty_change() -> eyre::Result<()> {
+    fn regtest_rejects_a_difficulty_change() -> anyhow::Result<()> {
         let chain = initialized();
         let mut bad = easy_chain(&canonical(&chain, 0), 1, 1);
         bad[0].bits = CompactTarget::from_consensus(0x1d00_ffff);
@@ -2360,12 +2362,12 @@ mod tests {
     /// Testnet walks back over a minimum-difficulty block: after a gap, the next
     /// normal header carries the last normal bits, not the minimum ones.
     #[test]
-    fn testnet_walks_back_over_a_minimum_difficulty_block() -> eyre::Result<()> {
+    fn testnet_walks_back_over_a_minimum_difficulty_block() -> anyhow::Result<()> {
         let mut params = Params::new(Network::Testnet);
         params.max_attainable_target =
             bitcoin::pow::Target::from_compact(CompactTarget::from_consensus(EASY_BITS));
         let checkpoint = mine_at(BlockHash::all_zeros(), BASE_TIME, 0x207f_fffe);
-        let chain = Core::new(
+        let chain = Core::try_new(
             crate::Config::in_memory(Network::Testnet)
                 .with_params(params)
                 .with_checkpoints(&[(DIFFICULTY_PERIOD, checkpoint)]),
@@ -2397,7 +2399,7 @@ mod tests {
     }
 
     #[test]
-    fn stores_and_reads_a_canonical_coinbase() -> eyre::Result<()> {
+    fn stores_and_reads_a_canonical_coinbase() -> anyhow::Result<()> {
         let (header, coinbase, proof) = coinbase_fixture(BlockHash::all_zeros(), BASE_TIME);
         let chain = initialized_with(Network::Regtest, &[(0, header)]);
         chain.store_coinbase(0, header.block_hash(), &coinbase, &proof)?;
@@ -2412,7 +2414,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_proof_for_another_block() -> eyre::Result<()> {
+    fn rejects_a_proof_for_another_block() -> anyhow::Result<()> {
         let (header, coinbase, _) = coinbase_fixture(BlockHash::all_zeros(), BASE_TIME);
         let (other, _, other_proof) = coinbase_fixture(BlockHash::all_zeros(), BASE_TIME + 1);
         let chain = initialized_with(Network::Regtest, &[(0, header)]);
@@ -2429,7 +2431,7 @@ mod tests {
     /// The stored mark is a pair: the height and the hash round-trip together,
     /// and the time comes from the stored header.
     #[test]
-    fn the_mark_pair_round_trips() -> eyre::Result<()> {
+    fn the_mark_pair_round_trips() -> anyhow::Result<()> {
         let chain = initialized();
         let run = easy_chain(&canonical(&chain, 0), 5, 1);
         chain.submit_bitcoin_headers(&run, NOW)?;
@@ -2453,8 +2455,8 @@ mod tests {
     /// A fork of a fork that excludes the mark is trimmed with its parent, so
     /// no orphaned rows survive.
     #[test]
-    fn prune_to_mark_removes_a_fork_of_a_fork() -> eyre::Result<()> {
-        let chain = Core::new(
+    fn prune_to_mark_removes_a_fork_of_a_fork() -> anyhow::Result<()> {
+        let chain = Core::try_new(
             crate::Config::in_memory(Network::Regtest)
                 .with_final_confirmations(0)
                 .with_checkpoints(&[(0, mine_genesis(0))]),
@@ -2485,7 +2487,7 @@ mod tests {
     /// A mark move keeps every coinbase row; the separate prune action keeps
     /// the mark as its floor.
     #[test]
-    fn a_mark_move_keeps_coinbases() -> eyre::Result<()> {
+    fn a_mark_move_keeps_coinbases() -> anyhow::Result<()> {
         let (genesis, coinbase, proof) = coinbase_fixture(BlockHash::all_zeros(), BASE_TIME);
         let chain = initialized_with(Network::Regtest, &[(0, genesis)]);
         chain.store_coinbase(0, genesis.block_hash(), &coinbase, &proof)?;
@@ -2512,7 +2514,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_drops_coinbases_below_the_finalized_checkpoint() -> eyre::Result<()> {
+    fn prune_drops_coinbases_below_the_finalized_checkpoint() -> anyhow::Result<()> {
         let (header, coinbase, proof) = coinbase_fixture(BlockHash::all_zeros(), BASE_TIME);
         let next = mine_child(&header, EASY_BITS, 1);
         // Two period boundaries: the mark is the second, so height 0 is a

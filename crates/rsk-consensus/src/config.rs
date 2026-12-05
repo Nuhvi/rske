@@ -154,12 +154,12 @@ impl ChainConfig {
             30 => Some(
                 "0xf88529d4ab262c0f4d042e9d8d3f2472848eaafe1a9b7213f57617eb40a9f9e0"
                     .parse()
-                    .unwrap(),
+                    .expect("valid mainnet genesis hash"),
             ),
             31 => Some(
                 "0xcabb7fbe88cd6d922042a32ffc08ce8b1fbb37d650b9d4e7dbfe2a7469adfa42"
                     .parse()
-                    .unwrap(),
+                    .expect("valid testnet genesis hash"),
             ),
             _ => None,
         }
@@ -170,18 +170,22 @@ impl ChainConfig {
         let empty_list_hash: B256 =
             "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347"
                 .parse()
-                .unwrap();
+                .expect("valid empty-list hash");
         let empty_trie_hash: B256 =
             "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
                 .parse()
-                .unwrap();
+                .expect("valid empty-trie hash");
 
         match self.chain_id {
             30 => Header {
                 parent_hash: B256::ZERO,
                 ommers_hash: empty_list_hash,
-                beneficiary: "0x3333333333333333333333333333333333333333".parse().unwrap(),
-                state_root: "0x9fa70f12726ac738640a86754741bb3f5680520ccc7e6ae9d95ace566a67fe01".parse().unwrap(),
+                beneficiary: "0x3333333333333333333333333333333333333333"
+                    .parse()
+                    .expect("valid mainnet beneficiary"),
+                state_root: "0x9fa70f12726ac738640a86754741bb3f5680520ccc7e6ae9d95ace566a67fe01"
+                    .parse()
+                    .expect("valid mainnet genesis state root"),
                 transactions_root: empty_trie_hash,
                 receipts_root: empty_trie_hash,
                 logs_bloom: Default::default(),
@@ -206,7 +210,9 @@ impl ChainConfig {
                 parent_hash: B256::ZERO,
                 ommers_hash: B256::ZERO,
                 beneficiary: Address::ZERO,
-                state_root: "0x45bce5168430c42b3d568331753f900a32457b4f3748697cbd8375ff4da72641".parse().unwrap(),
+                state_root: "0x45bce5168430c42b3d568331753f900a32457b4f3748697cbd8375ff4da72641"
+                    .parse()
+                    .expect("valid testnet genesis state root"),
                 transactions_root: B256::ZERO,
                 receipts_root: B256::ZERO,
                 logs_bloom: Default::default(),

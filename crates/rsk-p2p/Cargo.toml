@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT"
 description = "Rootstock P2P wire protocol (RLPx + devp2p + rsk subprotocol), vendored+trimmed from rustock-networking (MIT)"
 
+[lints]
+workspace = true
+
 [dependencies]
 alloy-primitives = { version = "1.5.4", features = ["serde", "rlp"] }
 alloy-rlp = { version = "0.3.13", features = ["derive"] }

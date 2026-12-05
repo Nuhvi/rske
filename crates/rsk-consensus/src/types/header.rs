@@ -57,7 +57,10 @@ fn java_signed_bytes(value: &U256) -> Vec<u8> {
         return vec![0];
     }
     let be = value.to_be_bytes::<32>();
-    let start = be.iter().position(|b| *b != 0).unwrap();
+    let start = be
+        .iter()
+        .position(|b| *b != 0)
+        .expect("a non-zero U256 has a non-zero byte");
     let mut out = Vec::with_capacity(33 - start);
     if be[start] & 0x80 != 0 {
         out.push(0);
@@ -343,7 +346,6 @@ impl Header {
             let mm_end = body.len() - cursor.len();
 
             let has_umm_root = header.umm_root.is_some();
-            let is_umm_block = header.umm_root.as_ref().is_some_and(|u| !u.is_empty());
 
             let mm_hash = if has_umm_root {
                 // ummRoot is present in the RLP — include it in the hash payload.
@@ -369,9 +371,8 @@ impl Header {
                 mm_list_h.encode(&mut mm_buf);
                 mm_buf.extend_from_slice(mm_payload);
 
-                if is_umm_block {
+                if let Some(umm_bytes) = header.umm_root.as_ref().filter(|umm| !umm.is_empty()) {
                     // Non-empty ummRoot: apply UMM double-hash
-                    let umm_bytes = header.umm_root.as_ref().unwrap();
                     let base = alloy_primitives::keccak256(&mm_buf);
                     let mut input = Vec::with_capacity(20 + umm_bytes.len());
                     input.extend_from_slice(&base.as_slice()[..20]);
@@ -409,8 +410,6 @@ impl Header {
             return h;
         }
 
-        let is_umm_block = self.umm_root.as_ref().is_some_and(|u| !u.is_empty());
-
         // The same encoder the block hash uses. Encoding difficulty, gas limit
         // and minimum gas price any other way produces a hash no other node
         // agrees with -- and since only a header this node built ever reaches
@@ -431,8 +430,7 @@ impl Header {
 
         let base_hash = alloy_primitives::keccak256(&out);
 
-        if is_umm_block {
-            let umm_bytes = self.umm_root.as_ref().unwrap();
+        if let Some(umm_bytes) = self.umm_root.as_ref().filter(|umm| !umm.is_empty()) {
             let mut input = Vec::with_capacity(20 + umm_bytes.len());
             input.extend_from_slice(&base_hash.as_slice()[..20]);
             input.extend_from_slice(umm_bytes.as_ref());
