@@ -1,8 +1,9 @@
 use crate::types::header::Header;
 use alloy_primitives::{B256, U256};
+use num_bigint::BigUint;
 use thiserror::Error;
 
-#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ValidationError {
     #[error("Block number is invalid: expected {expected}, got {got}")]
@@ -20,26 +21,27 @@ pub enum ValidationError {
     #[error("Failed to read system time")]
     SystemTimeError,
 
+    /// `limit` is the gas limit's low 64 bits, as `ValidGasUsedRule` reads it.
     #[error("Gas used {used} exceeds gas limit {limit}")]
-    GasUsedExceedsLimit { used: u64, limit: u64 },
+    GasUsedExceedsLimit { used: u64, limit: i64 },
 
-    #[error("Gas limit overflows u64")]
-    GasLimitOverflow,
+    #[error("Gas limit {got} is below the minimum {min}")]
+    GasLimitBelowMinimum { min: u64, got: BigUint },
 
-    #[error("Gas limit {got} out of bounds: [{min}, {max}]")]
-    GasLimitOutOfBounds { min: u64, max: u64, got: u64 },
-
+    /// Both read whole, as rskj's BigIntegers.
     #[error("Gas limit {got} is invalid compared to parent {parent}")]
-    GasLimitInvalid { parent: u64, got: u64 },
+    GasLimitInvalid { parent: BigUint, got: BigUint },
 
     #[error("Difficulty mismatch: expected {expected}, got {got}")]
     DifficultyMismatch { expected: U256, got: U256 },
 
-    #[error("Difficulty is zero")]
-    DifficultyZero,
-
     #[error("Failed to decode Bitcoin block header")]
     BitcoinHeaderDecodeError,
+
+    #[error(
+        "RSKIP179: RSK timestamp {rsk} and Bitcoin block time {btc} differ by {max} s or more"
+    )]
+    BitcoinTimestampTooFar { rsk: u64, btc: u64, max: u64 },
 
     #[error("Failed to decode Bitcoin coinbase transaction")]
     BitcoinCoinbaseDecodeError,
@@ -50,6 +52,9 @@ pub enum ValidationError {
     #[error("Bitcoin Proof of Work invalid: hash {hash} exceeds target {target}")]
     BitcoinPowInvalid { hash: B256, target: U256 },
 
+    #[error("Fallback-mined block #{number} is not signed by its fallback-mining key")]
+    FallbackMiningSignatureInvalid { number: u64 },
+
     #[error("Bitcoin Merkle proof invalid")]
     BitcoinMerkleProofInvalid,
 
@@ -59,10 +64,22 @@ pub enum ValidationError {
     #[error("Merged-mining merkle proof is {got} bytes, over the {max}-byte limit")]
     MerkleProofTooLarge { max: usize, got: usize },
 
+    #[error("Merged-mining coinbase is {length} bytes long, must be over 64")]
+    CoinbaseTooShort { length: i64 },
+
+    #[error("Two nodes of the merged-mining merkle proof parse as a 64-byte Bitcoin transaction")]
+    MerkleNodesFormTransaction,
+
+    #[error("Merged-mining partial merkle tree refused: {0}")]
+    PartialMerkleTreeInvalid(crate::partial_merkle_tree::PmtError),
+
+    #[error("UMM root is {len} bytes, must be empty or 20")]
+    UmmRootInvalid { len: usize },
+
     #[error("Tx gas price {tx_gas_price} is below the block minimum {block_minimum}")]
     TxGasPriceBelowMinimum {
         tx_gas_price: U256,
-        block_minimum: U256,
+        block_minimum: BigUint,
     },
 
     #[error("Tx gas price {tx_gas_price} is above the cap {cap}")]
@@ -74,8 +91,32 @@ pub enum ValidationError {
     #[error("Extra data is {got} bytes, over the {max}-byte maximum")]
     ExtraDataTooLarge { max: usize, got: usize },
 
+    #[error("Header version is {got}, but block {number} requires {required}")]
+    HeaderVersionMismatch { number: u64, required: u8, got: u8 },
+
+    /// rskj `BlockValidatorImpl.isValid`: `if (block.isGenesis()) return false`.
+    ///
+    /// Not a statement that the chain's genesis is wrong. It is the validator
+    /// refusing to answer for a block that never arrives through validation --
+    /// genesis is loaded from configuration -- so a height-0 block offered to
+    /// this entry point came from somewhere it should not have.
+    #[error(
+        "Block 0 is not validated: genesis is loaded from configuration, not accepted from a peer"
+    )]
+    GenesisNotValidated,
+
+    /// rskj `BlockUnclesHashValidationRule`, which it runs inside
+    /// `BlockUnclesValidationRule` and therefore in the block rule list.
+    #[error("Ommers hash is {header}, but the uncle list hashes to {computed}")]
+    OmmersHashMismatch { header: B256, computed: B256 },
+
+    /// Read whole, as rskj's `Coin`s.
     #[error("Minimum gas price {got} outside the allowed range [{lower}, {upper}]")]
-    MinGasPriceOutOfRange { lower: U256, upper: U256, got: U256 },
+    MinGasPriceOutOfRange {
+        lower: BigUint,
+        upper: BigUint,
+        got: BigUint,
+    },
 
     #[error("Uncle list has {got} entries, over the limit of {max}")]
     TooManyUncles { max: usize, got: usize },
@@ -103,6 +144,14 @@ pub enum ValidationError {
 
     #[error("Fork detection data could not be read from the coinbase")]
     ForkDetectionDataUnreadable,
+
+    #[error(
+        "The uncle counts of the 32 blocks below sum to {sum} as a Java int, which rskj refuses"
+    )]
+    UncleCountsSumBelowZero { sum: i32 },
+
+    #[error("Invalid transaction execution sublist edges: {reason}")]
+    InvalidSublistEdges { reason: String },
 }
 
 pub trait HeaderValidator: Send + Sync {
@@ -114,59 +163,18 @@ pub trait ParentHeaderValidator: Send + Sync {
         -> Result<(), ValidationError>;
 }
 
-/// A rule that needs the block body — transactions or uncles — and not just
-/// the header. rskj's `BlockValidationRule`.
-pub trait BlockValidator: Send + Sync {
-    fn validate_block(&self, block: &crate::types::block::Block) -> Result<(), ValidationError>;
-}
-
-/// Runs the body-dependent rules. Kept separate from `HeaderVerifier` because
-/// the sync pipeline sees headers before bodies: header rules gate the
-/// download, these gate acceptance.
-pub struct BlockVerifier {
-    rules: Vec<Box<dyn BlockValidator>>,
-}
-
-impl Default for BlockVerifier {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl BlockVerifier {
-    pub fn new() -> Self {
-        Self { rules: Vec::new() }
-    }
-
-    /// The body rules rskj runs on every block, in `RskContext` order.
-    /// Uncle and fork-detection validation need the block store and are wired
-    /// separately by the caller that has it.
-    pub fn default_rsk(config: &crate::config::ChainConfig) -> Self {
-        Self::new()
-            .with_rule(block_rules::TxsMinGasPriceRule)
-            .with_rule(block_rules::BlockTxsMaxGasPriceRule {
-                rskip252_height: config.activation_heights.fingerroot500,
-            })
-            .with_rule(block_rules::RemascValidationRule)
-    }
-
-    pub fn with_rule(mut self, rule: impl BlockValidator + 'static) -> Self {
-        self.rules.push(Box::new(rule));
-        self
-    }
-
-    pub fn verify(&self, block: &crate::types::block::Block) -> Result<(), ValidationError> {
-        for rule in &self.rules {
-            rule.validate_block(block)?;
-        }
-        Ok(())
-    }
-}
-
 /// Orchestrator to run multiple validation rules.
 pub struct HeaderVerifier {
     static_rules: Vec<Box<dyn HeaderValidator>>,
     parent_rules: Vec<Box<dyn ParentHeaderValidator>>,
+    /// The rules an uncle passes, which are not a trunk header's: rskj gives
+    /// its uncle rule lists of its own.
+    uncle_rules: Vec<Box<dyn HeaderValidator>>,
+    uncle_parent_rules: Vec<Box<dyn ParentHeaderValidator>>,
+    /// The rules a block a peer sent whole meets against its parent before
+    /// it is taken and relayed, past a trunk header's: see
+    /// [`Self::verify_for_relay`].
+    relay_parent_rules: Vec<Box<dyn ParentHeaderValidator>>,
 }
 
 impl Default for HeaderVerifier {
@@ -180,49 +188,94 @@ impl HeaderVerifier {
         Self {
             static_rules: Vec::new(),
             parent_rules: Vec::new(),
+            uncle_rules: Vec::new(),
+            uncle_parent_rules: Vec::new(),
+            relay_parent_rules: Vec::new(),
         }
     }
 
-    /// Creates a standard RSK verifier with all consensus rules.
+    /// Creates a standard RSK verifier with all consensus rules, and rskj's
+    /// rules for uncles, [`uncles::rsk_header_rules`] and
+    /// [`uncles::rsk_parent_rules`].
     ///
     /// Note: `ParentHashRule` is intentionally **not** included here because
     /// the sync pipeline looks up the parent by `header.parent_hash`, so
-    /// finding it in the store already proves hash consistency.  Including the
-    /// rule would break for the genesis block, whose canonical hash is derived
-    /// from Java's non-canonical RLP encoding (leading zeros in difficulty)
-    /// and cannot be reproduced by our standard `Header::hash()`.
+    /// finding it in the store already proves hash consistency. A store keys
+    /// a header by the hash it came with, and block 0 is the one header that
+    /// ever read back to another: in a store written before it kept its
+    /// difficulty's bytes as the genesis file writes them, which the node
+    /// writes again when it opens one.
     pub fn default_rsk(config: std::sync::Arc<crate::config::ChainConfig>) -> Self {
-        Self::new()
+        let mut verifier = Self::new()
             .with_static_rule(GasUsedRule)
-            .with_static_rule(GasLimitBoundsRule {
+            .with_static_rule(GasLimitRule {
                 min_gas_limit: config.min_gas_limit,
-                max_gas_limit: config.max_gas_limit,
             })
             .with_static_rule(MergedMiningRule {
                 config: config.clone(),
             })
+            .with_static_rule(BitcoinTimestampRule {
+                config: config.clone(),
+            })
+            // rskj `newBlockMaxSecondsInTheFuture`; zero turns the rule off. On
+            // the header alone, as rskj's `BlockValidatorImpl` and its header
+            // sync run it: a block no later than its parent is one rskj imports.
+            .with_static_rule(TimestampRule::new(config.max_future_block_time))
             .with_static_rule(block_rules::ExtraDataRule::default())
+            // rskj's `BlockHeaderVersionRule`, which `RskContext` puts in both
+            // the block rule list and the snap one. Rustock computed the
+            // required version for *building* a header and nothing checked an
+            // incoming one against it, so a header declaring a version its
+            // height does not call for was accepted here and rejected there.
+            .with_static_rule(HeaderVersionRule {
+                config: config.clone(),
+            })
             .with_parent_rule(BlockNumberRule)
-            .with_parent_rule(TimestampRule::new(15)) // 15s drift
             .with_parent_rule(BlockParentGasLimitRule {
                 config: config.clone(),
             })
             .with_parent_rule(block_rules::PrevMinGasPriceRule)
-            .with_parent_rule(DifficultyRule { config })
+            .with_parent_rule(DifficultyRule {
+                config: config.clone(),
+            });
+        verifier.uncle_rules = uncles::rsk_header_rules(config.clone());
+        verifier.relay_parent_rules =
+            vec![Box::new(TimestampRule::new(config.max_future_block_time))];
+        verifier.uncle_parent_rules = uncles::rsk_parent_rules(config);
+        verifier
     }
 
-    /// The rules that judge a header on its own, proof of work among them.
-    ///
-    /// Exposed so an uncle can be put through exactly the same rules as a
-    /// trunk header. An uncle that is not checked as hard as a trunk block is
-    /// a way to credit work nobody did.
+    /// The rules that judge a trunk header on its own, proof of work among
+    /// them.
     pub fn static_rules(&self) -> &[Box<dyn HeaderValidator>] {
         &self.static_rules
     }
 
-    /// The rules that judge a header against its parent.
+    /// The rules that judge a trunk header against its parent.
     pub fn parent_rules(&self) -> &[Box<dyn ParentHeaderValidator>] {
         &self.parent_rules
+    }
+
+    /// The rules that judge an uncle on its own: rskj's, which are not a
+    /// trunk header's. An uncle checked less hard than rskj checks it is work
+    /// credited that nobody did; one checked harder is work rskj counts and
+    /// this node does not.
+    pub fn uncle_rules(&self) -> &[Box<dyn HeaderValidator>] {
+        &self.uncle_rules
+    }
+
+    /// The rules that judge an uncle against its own parent.
+    pub fn uncle_parent_rules(&self) -> &[Box<dyn ParentHeaderValidator>] {
+        &self.uncle_parent_rules
+    }
+
+    /// Runs the rules an uncle faces on its own, for a caller that does not
+    /// hold its parent.
+    pub fn verify_uncle(&self, uncle: &Header) -> Result<(), ValidationError> {
+        for rule in &self.uncle_rules {
+            rule.validate(uncle)?;
+        }
+        Ok(())
     }
 
     pub fn with_static_rule(mut self, rule: impl HeaderValidator + 'static) -> Self {
@@ -230,9 +283,46 @@ impl HeaderVerifier {
         self
     }
 
+    pub fn with_uncle_rule(mut self, rule: impl HeaderValidator + 'static) -> Self {
+        self.uncle_rules.push(Box::new(rule));
+        self
+    }
+
+    pub fn with_uncle_parent_rule(mut self, rule: impl ParentHeaderValidator + 'static) -> Self {
+        self.uncle_parent_rules.push(Box::new(rule));
+        self
+    }
+
     pub fn with_parent_rule(mut self, rule: impl ParentHeaderValidator + 'static) -> Self {
         self.parent_rules.push(Box::new(rule));
         self
+    }
+
+    pub fn with_relay_parent_rule(mut self, rule: impl ParentHeaderValidator + 'static) -> Self {
+        self.relay_parent_rules.push(Box::new(rule));
+        self
+    }
+
+    /// What rskj's relay validator holds a block to against its parent, past
+    /// the rules every trunk header meets (`RskContext.getBlockRelayValidator`):
+    /// its time later than its parent's, the parent form of
+    /// `BlockTimeStampValidationRule`.
+    ///
+    /// rskj runs that validator on a block a peer sends whole
+    /// (`AsyncNodeBlockProcessor.processBlock`, its default): one that fails
+    /// is an invalid block to it, neither queued to be connected nor relayed.
+    /// `BlockValidatorImpl` doesn't run it, so the same block is still one
+    /// rskj connects, with a descendant that arrives or through its sync, and
+    /// [`Self::verify`] doesn't run it either.
+    pub fn verify_for_relay(
+        &self,
+        header: &Header,
+        parent: &Header,
+    ) -> Result<(), ValidationError> {
+        for rule in &self.relay_parent_rules {
+            rule.validate_with_parent(header, parent)?;
+        }
+        Ok(())
     }
 
     /// Runs only the rules that relate a header to its parent.
@@ -274,16 +364,13 @@ pub mod header_rules;
 pub mod merged_mining;
 pub mod uncles;
 
-pub use block_rules::{
-    BlockTxsMaxGasPriceRule, ExtraDataRule, PrevMinGasPriceRule, RemascValidationRule,
-    TxsMinGasPriceRule,
-};
+pub use block_rules::{ExtraDataRule, PrevMinGasPriceRule};
 pub use difficulty::DifficultyRule;
 pub use header_rules::{
-    BlockNumberRule, BlockParentGasLimitRule, GasLimitBoundsRule, GasUsedRule, ParentHashRule,
-    TimestampRule,
+    BlockNumberRule, BlockParentGasLimitRule, GasLimitRule, GasUsedRule, HeaderVersionRule,
+    ParentHashRule, TimestampRule,
 };
-pub use merged_mining::{MergedMiningRule, Tag, TagOccurrence};
+pub use merged_mining::{BitcoinTimestampRule, MergedMiningRule};
 
 #[cfg(test)]
 mod tests;

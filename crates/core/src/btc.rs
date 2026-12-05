@@ -51,9 +51,9 @@ use bitcoin::transaction::Transaction;
 
 use crate::Core;
 use crate::clock::{ClockMode, ClockModeKind, Clocked, Clockless};
+use crate::coinbase_tag::Tag;
 use crate::error::Error;
 use crate::store::{BtcReads, CoinbaseRow, DIFFICULTY_PERIOD, ReadTxn, WriteTxn};
-use rsk_consensus::validation::merged_mining::Tag;
 
 use self::finality::{
     bar, depth_target, effective_clock, highest_stored_at_or_below, is_above_mark, work_meets,

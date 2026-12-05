@@ -294,7 +294,10 @@ impl FrameCodec {
             (1 + ll, len)
         };
 
-        let list_data = &data[list_start..data.len().min(list_start + list_len)];
+        // A long-form length is any 8 bytes the peer chose, so the end is added
+        // without overflowing, and the list stops where the 13 bytes do.
+        let list_end = list_start.saturating_add(list_len).min(data.len());
+        let list_data = &data[list_start..list_end];
 
         // Decode individual elements from the list
         let mut elems: Vec<usize> = Vec::new();

@@ -33,6 +33,23 @@ pub struct ActivationHeights {
     pub iris300: u64,
     /// Fingerroot500 hardfork – enables RSKIP252 (transaction gas price cap).
     pub fingerroot500: u64,
+    /// Hop400 hardfork – enables RSKIP297, which widens the RSKIP179
+    /// Bitcoin-to-RSK timestamp window on testnet. Mainnet keeps 5 minutes at
+    /// every height.
+    pub hop400: u64,
+    /// Height at which RSKIP97 ("no 10-minute difficulty drop") activates, or
+    /// `None` where it never does. Not the same switch as `orchid`: mainnet
+    /// defaults it to orchid, but testnet and regtest disable it.
+    pub rskip97: Option<u64>,
+    /// Height at which RSKIP290 (testnet's minimum difficulty raised to
+    /// 550,000,000) activates, or `None`. Applies on testnet alone.
+    pub rskip290: Option<u64>,
+    /// Height at which RSKIP-351 (versioned headers) activates, or `None`.
+    /// Mainnet never activates it, so no mainnet header carries a version.
+    pub rskip351: Option<u64>,
+    /// Height at which RSKIP-535 (a versioned header's base event) activates,
+    /// or `None`.
+    pub rskip535: Option<u64>,
 }
 
 /// Process-wide activation heights, consulted by block-hash computation
@@ -59,6 +76,11 @@ impl ActivationHeights {
             papyrus200: 2_392_700,
             iris300: 3_614_800,
             fingerroot500: 5_468_000,
+            hop400: 4_598_500,
+            rskip97: Some(729_000),
+            rskip290: Some(4_598_500),
+            rskip351: None,
+            rskip535: None,
         }
     }
 
@@ -71,6 +93,11 @@ impl ActivationHeights {
             papyrus200: 863_000,
             iris300: 2_060_500,
             fingerroot500: 4_015_800,
+            hop400: 3_103_000,
+            rskip97: None,
+            rskip290: Some(2_581_800),
+            rskip351: Some(7_139_600),
+            rskip535: Some(7_604_200),
         }
     }
 
@@ -81,6 +108,33 @@ impl ActivationHeights {
             papyrus200: u64::MAX,
             iris300: 0,
             fingerroot500: 0,
+            hop400: 0,
+            rskip97: None,
+            rskip290: Some(0),
+            rskip351: Some(1),
+            rskip535: Some(1),
+        }
+    }
+
+    fn reached(height: Option<u64>, number: u64) -> bool {
+        height.is_some_and(|height| number >= height)
+    }
+
+    /// Whether a header at `number` is versioned (RSKIP351).
+    pub fn rskip351_active(&self, number: u64) -> bool {
+        Self::reached(self.rskip351, number)
+    }
+
+    /// rskj `ActivationConfig.getHeaderVersion`: 2 with RSKIP535, 1 without
+    /// it, and 0 before RSKIP351.
+    pub fn header_version(&self, number: u64) -> u8 {
+        match (
+            self.rskip351_active(number),
+            Self::reached(self.rskip535, number),
+        ) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
         }
     }
 }
@@ -92,6 +146,12 @@ pub struct ChainConfig {
     pub duration_limit: u64,
     pub difficulty_divisor: U256,
     pub min_difficulty: U256,
+    /// The difficulty a block falls to when it is far enough behind to count
+    /// as fallback-mined; `0` where that path is off.
+    pub fallback_mining_difficulty: U256,
+    /// rskj's `miner.server.skipPowValidation`, for a regtest chain mined
+    /// without real merged mining.
+    pub skip_pow_validation: bool,
     pub max_future_block_time: u64,
     pub gas_limit_bound_divisor: u64,
     pub min_gas_limit: u64,
@@ -107,9 +167,12 @@ impl ChainConfig {
             duration_limit: 14,
             difficulty_divisor: U256::from(50),
             min_difficulty: U256::from(7_000_000_000_000_000u64), // 7e15, FALLBACK_MINING_DIFFICULTY / 2
-            max_future_block_time: 540,
+            fallback_mining_difficulty: U256::from(14_000_000_000_000_000u64),
+            skip_pow_validation: false,
+            // rskj `Constants.newBlockMaxSecondsInTheFuture` on mainnet.
+            max_future_block_time: 60,
             gas_limit_bound_divisor: 1024,
-            min_gas_limit: 5000,
+            min_gas_limit: 3_000_000,
             max_gas_limit: 1_000_000_000,
             activation_heights: ActivationHeights::mainnet(),
         }
@@ -122,9 +185,11 @@ impl ChainConfig {
             duration_limit: 14,
             difficulty_divisor: U256::from(50),
             min_difficulty: U256::from(131072),
+            fallback_mining_difficulty: U256::from(14_000_000_000_000_000u64),
+            skip_pow_validation: false,
             max_future_block_time: 540,
             gas_limit_bound_divisor: 1024,
-            min_gas_limit: 5000,
+            min_gas_limit: 3_000_000,
             max_gas_limit: 1_000_000_000,
             activation_heights: ActivationHeights::testnet(),
         }
@@ -137,11 +202,24 @@ impl ChainConfig {
             duration_limit: 10,
             difficulty_divisor: U256::from(2048),
             min_difficulty: U256::from(1),
+            fallback_mining_difficulty: U256::ZERO,
+            skip_pow_validation: false,
             max_future_block_time: 0,
             gas_limit_bound_divisor: 1024,
-            min_gas_limit: 1,
+            min_gas_limit: 3_000_000,
             max_gas_limit: 10_000_000,
             activation_heights: ActivationHeights::regtest(),
+        }
+    }
+
+    /// rskj's minimum difficulty at `number`: the chain floor, raised to
+    /// 550,000,000 on testnet from RSKIP290.
+    pub fn min_difficulty_at(&self, number: u64) -> U256 {
+        // rskj's TESTNET_CHAIN_ID and TESTNET2_CHAIN_ID.
+        let testnet = matches!(self.chain_id, 31 | 34);
+        match self.activation_heights.rskip290 {
+            Some(height) if testnet && number >= height => U256::from(550_000_000u64),
+            _ => self.min_difficulty,
         }
     }
 

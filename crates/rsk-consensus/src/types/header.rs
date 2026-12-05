@@ -439,6 +439,36 @@ impl Header {
             base_hash
         }
     }
+
+    /// The gas limit read whole, as rskj's `BigInteger`.
+    ///
+    /// rskj reads the value as an arbitrary-size integer, so a header can
+    /// carry more than 256 bits and the rules compare the whole thing. This
+    /// trimmed type stores it as a [`U256`], which is every value a canonical
+    /// header has; the `BigUint` view keeps the rules' arithmetic identical.
+    pub fn gas_limit_value(&self) -> num_bigint::BigUint {
+        num_bigint::BigUint::from_bytes_be(&self.gas_limit.to_be_bytes::<32>())
+    }
+
+    /// The minimum gas price read whole, as rskj's `BigInteger`.
+    pub fn minimum_gas_price_value(&self) -> num_bigint::BigUint {
+        num_bigint::BigUint::from_bytes_be(&self.minimum_gas_price.to_be_bytes::<32>())
+    }
+
+    /// The gas limit's low 64 bits as a signed `long`, which is how rskj's
+    /// `ValidGasUsedRule` reads it (`new BigInteger(1, bytes).longValue()`).
+    /// A value of 2^63 or more reads negative here, and no gas used fits
+    /// under it.
+    pub fn gas_limit_low_long(&self) -> i64 {
+        self.gas_limit.to::<u64>() as i64
+    }
+
+    /// The header's RSKIP-351 version. This trimmed type models no versioned
+    /// header, so it always reads as version 0, which is every mainnet
+    /// header. See the crate README's known gaps for testnet.
+    pub fn header_version(&self) -> u8 {
+        0
+    }
 }
 
 #[cfg(test)]

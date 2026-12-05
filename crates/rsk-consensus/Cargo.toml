@@ -3,7 +3,7 @@ name = "rsk-consensus"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Rootstock consensus types and header validation, vendored from rustock-core (MIT)"
+description = "Rootstock consensus types and header validation, vendored from Rustock (MIT)"
 
 [lints]
 workspace = true
@@ -15,6 +15,7 @@ anyhow = "1.0.104"
 bitcoin = "0.32.8"
 hex-literal = "0.4.1"
 k256 = { version = "0.13.4", features = ["ecdsa"] }
+num-bigint = "0.4.6"
 serde = { version = "1.0.228", features = ["derive"] }
 sha2 = "0.10.9"
 sha3 = "0.10.8"

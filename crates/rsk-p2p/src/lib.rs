@@ -1,7 +1,7 @@
 //! # rsk-p2p — Rootstock RLPx and devp2p networking
 //!
-//! Vendored from [rustock-networking](https://github.com/SergioDemianLerner/rustock)
-//! (MIT) and trimmed to the pieces a light client needs: RLPx framing and
+//! Vendored from [Rustock](https://github.com/Rustock-dev/Rustock) (MIT) and
+//! trimmed to the pieces a light client needs: RLPx framing and
 //! handshake, devp2p discovery messages, and the `rsk`, `eth`, `snap`, and
 //! `p2p` subprotocol messages.
 //!

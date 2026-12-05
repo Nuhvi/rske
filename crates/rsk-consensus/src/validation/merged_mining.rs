@@ -1,8 +1,8 @@
-use bitcoin::consensus::Encodable;
-use bitcoin::transaction::Transaction;
-
+use super::fork_detection::REQUIRED_BLOCKS;
 use super::{HeaderValidator, ValidationError};
+use crate::btc_block;
 use crate::config::ChainConfig;
+use crate::partial_merkle_tree::{self, PartialMerkleTree};
 use crate::types::header::Header;
 
 /// The marker a merged-mining coinbase carries, immediately followed by the
@@ -28,91 +28,148 @@ pub const MAX_RSK_TAG_POSITION_IN_TAIL: usize = 64;
 /// RSKIP180 (iris300).
 pub const MAX_MERGED_MINING_MERKLE_PROOF_LENGTH: usize = 960;
 
-/// A parsed `RSKBLOCK` tag.
-///
-/// This is the read side of the wire layout `compress_coinbase` produces: the
-/// 20-byte prefix of the RSK block's `hashForMergedMining`, the 7-byte CPV, the
-/// uncle count and the RSK block number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Tag {
-    /// The first 20 bytes of the RSK block's merged-mining hash.
-    pub prefix: [u8; HASH_FOR_MERGED_MINING_PREFIX_LENGTH],
-    /// One byte per CPV checkpoint, newest first.
-    pub cpv: [u8; 7],
-    /// The number of uncles the RSK block included.
-    pub nu: u8,
-    /// The RSK block number.
-    pub bn: u32,
-}
+/// The length of a Bitcoin block header, and from RSKIP98 (orchid) the only
+/// length rskj accepts for the field that carries one, block 0 excepted: rskj
+/// `RskMiningConstants.BTC_HEADER_SIZE`, enforced by `BtcHeaderSizeRule`.
+pub const BTC_HEADER_SIZE: usize = 80;
 
-/// prefix (20) + cpv (7) + nu (1) + bn (4).
-const TAG_PAYLOAD_SIZE: usize = 32;
-
-impl Tag {
-    /// Parse the tag out of a coinbase transaction, if it carries one.
-    ///
-    /// The whole non-witness transaction is scanned for the **last**
-    /// `RSKBLOCK:`, matching rskj's `compress_coinbase`. The trailing-data bound
-    /// applies from the tag and hash to the end of the transaction, not just to
-    /// the script that contains the tag.
-    pub fn parse(coinbase: &Transaction) -> Option<Self> {
-        // The tag lives in the legacy transaction bytes; a witness reserved
-        // value must not be allowed to look like a later tag.
-        let mut legacy = coinbase.clone();
-        for input in &mut legacy.input {
-            input.witness.clear();
-        }
-        let mut bytes = Vec::new();
-        legacy.consensus_encode(&mut bytes).ok()?;
-        Self::from_bytes(&bytes)
-    }
-
-    /// Parse the tag out of a non-witness coinbase serialization.
-    ///
-    /// Returns the last `RSKBLOCK:` whose 32-byte payload is complete and has at
-    /// most [`MAX_BYTES_AFTER_MERGED_MINING_HASH`] bytes after it to the end of
-    /// `bytes`.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let at = find_last_subsequence(bytes, RSK_TAG)?;
-        let after = bytes.get(at + RSK_TAG.len()..)?;
-        if after.len() < TAG_PAYLOAD_SIZE
-            || after.len() - TAG_PAYLOAD_SIZE > MAX_BYTES_AFTER_MERGED_MINING_HASH
-        {
-            return None;
-        }
-        let payload: &[u8; TAG_PAYLOAD_SIZE] = after[..TAG_PAYLOAD_SIZE].try_into().ok()?;
-        Some(Self::from_payload(payload))
-    }
-
-    /// The 32-byte wire payload: prefix (20) + CPV (7) + uncle count (1) + BN (4).
-    #[must_use]
-    pub fn to_payload(self) -> [u8; TAG_PAYLOAD_SIZE] {
-        let mut payload = [0u8; TAG_PAYLOAD_SIZE];
-        payload[..HASH_FOR_MERGED_MINING_PREFIX_LENGTH].copy_from_slice(&self.prefix);
-        payload[HASH_FOR_MERGED_MINING_PREFIX_LENGTH..27].copy_from_slice(&self.cpv);
-        payload[27] = self.nu;
-        payload[28..].copy_from_slice(&self.bn.to_be_bytes());
-        payload
-    }
-
-    /// Decode a 32-byte payload previously produced by [`Self::to_payload`].
-    pub fn from_payload(payload: &[u8; TAG_PAYLOAD_SIZE]) -> Self {
-        let mut prefix = [0u8; HASH_FOR_MERGED_MINING_PREFIX_LENGTH];
-        prefix.copy_from_slice(&payload[..HASH_FOR_MERGED_MINING_PREFIX_LENGTH]);
-        let mut cpv = [0u8; 7];
-        cpv.copy_from_slice(&payload[HASH_FOR_MERGED_MINING_PREFIX_LENGTH..27]);
-
-        Self {
-            prefix,
-            cpv,
-            nu: payload[27],
-            bn: u32::from_be_bytes(payload[28..32].try_into().expect("4-byte bn")),
-        }
-    }
-}
+/// The length of a UMM root when a header has one: rskj
+/// `BlockHeader.UMM_LEAVES_LENGTH`. Any other length but none makes rskj's
+/// `getHashRootForMergedMining` throw, so the header has no merged-mining
+/// hash and its proof of work cannot be checked.
+pub const UMM_ROOT_LENGTH: usize = 20;
 
 pub struct MergedMiningRule {
     pub config: std::sync::Arc<ChainConfig>,
+}
+
+/// rskj `BlockTimeStampValidationRule.isBitcoinTimestampValid` (RSKIP179,
+/// iris300): the Bitcoin block a header was merged-mined in and the header
+/// itself must be timestamped within `max_timestamps_diff` seconds of each
+/// other, strictly. rskj's `Constants.getMaxTimestampsDiffInSecs`: 5 minutes,
+/// or 2 hours on testnet and testnet2 from RSKIP297 (hop400) on.
+///
+/// From the activation on a header without a decodable merged-mining header
+/// is invalid outright, as it is in rskj. The rule does not depend on
+/// `skip_pow_validation`: rskj's `miner.server.skipPowValidation` reaches
+/// `ProofOfWorkRule` only.
+///
+/// It is part of rskj's timestamp rule, and goes with it where the chain's
+/// `max_future_block_time` is zero (regtest): rskj's `isValid` returns
+/// before `isBitcoinTimestampValid` when `validPeriodLength` is zero.
+pub struct BitcoinTimestampRule {
+    pub config: std::sync::Arc<ChainConfig>,
+}
+
+impl BitcoinTimestampRule {
+    /// rskj `Constants.DEFAULT_MAX_TIMESTAMPS_DIFF_IN_SECS`.
+    pub const DEFAULT_MAX_TIMESTAMPS_DIFF_IN_SECS: u64 = 5 * 60;
+    /// rskj `Constants.TESTNET_MAX_TIMESTAMPS_DIFF_IN_SECS`.
+    pub const TESTNET_MAX_TIMESTAMPS_DIFF_IN_SECS: u64 = 120 * 60;
+    /// rskj `Constants.getMaxTimestampsDiffInSecs` for a block at `number`.
+    pub fn max_timestamps_diff(&self, number: u64) -> u64 {
+        // rskj's TESTNET_CHAIN_ID and TESTNET2_CHAIN_ID.
+        let testnet = matches!(self.config.chain_id, 31 | 34);
+        if testnet && number >= self.config.activation_heights.hop400 {
+            Self::TESTNET_MAX_TIMESTAMPS_DIFF_IN_SECS
+        } else {
+            Self::DEFAULT_MAX_TIMESTAMPS_DIFF_IN_SECS
+        }
+    }
+}
+
+impl HeaderValidator for BitcoinTimestampRule {
+    fn validate(&self, header: &Header) -> Result<(), ValidationError> {
+        use bitcoin::block::Header as BtcHeader;
+        use bitcoin::consensus::Decodable;
+
+        if self.config.max_future_block_time == 0
+            || header.number < self.config.activation_heights.iris300
+        {
+            return Ok(());
+        }
+        let btc_header_bytes = header
+            .bitcoin_merged_mining_header
+            .as_ref()
+            .ok_or(ValidationError::BitcoinHeaderDecodeError)?;
+        let mut reader = &btc_header_bytes[..];
+        let btc_header: BtcHeader = Decodable::consensus_decode(&mut reader)
+            .map_err(|_| ValidationError::BitcoinHeaderDecodeError)?;
+
+        let btc = u64::from(btc_header.time);
+        let rsk = header.timestamp;
+        let max = self.max_timestamps_diff(header.number);
+        if rsk.abs_diff(btc) >= max {
+            return Err(ValidationError::BitcoinTimestampTooFar { rsk, btc, max });
+        }
+        Ok(())
+    }
+}
+
+/// rskj `DifficultyUtils.difficultyToTarget`: 2^256 over the difficulty, or
+/// over 3 where the difficulty is 2 or less, so that the target never needs
+/// bit 255. A merge-mining Bitcoin header's hash, read as a number, must not
+/// exceed it.
+///
+/// 2^256 is past a `U256`. floor(2^256 / d) is floor((2^256 - 1) / d) except
+/// where d divides 2^256, a power of two, where it is one more.
+pub fn difficulty_to_target(difficulty: alloy_primitives::U256) -> alloy_primitives::U256 {
+    use alloy_primitives::U256;
+    let divisor = difficulty.max(U256::from(3));
+    let below = U256::MAX / divisor;
+    if divisor.is_power_of_two() {
+        below + U256::from(1)
+    } else {
+        below
+    }
+}
+
+/// rskj `Constants.FALLBACKMINING_PUBKEY_0` and `_1`, uncompressed: the key
+/// that signs a fallback-mined block at an even height, and the one at an
+/// odd height.
+pub const FALLBACK_MINING_PUBKEYS: [[u8; 65]; 2] = [
+    hex_literal::hex!(
+        "041e2b148c024770e19c4f31db2233cac791583df95b4d14a5e9fd4b38dc8254b3"
+        "048f937f169446b19d2eca40db1dd93fab34c0cd8a310afd6e6211f9a89e4bca"
+    ),
+    hex_literal::hex!(
+        "04b55031870df5de88bdb84f65bd1c6f8331c633e759caa5ac7cad3fa4f8a36791"
+        "e995804bba1558ddcf330a67ff5bfa253fa1d8789735f97a97e849686527976e"
+    ),
+];
+
+/// rskj `ProofOfWorkRule.isFallbackMiningPossibleAndBlockSigned`: below
+/// RSKIP98 (orchid), a block with no coinbase and no Merkle proof, of no
+/// greater difficulty than the network's fallback-mining difficulty,
+/// answers for its proof of work with a signature in the Bitcoin-header
+/// field instead. rskj reads an empty coinbase as none, and an empty proof
+/// counts as none.
+pub fn is_fallback_mined(header: &Header, config: &ChainConfig) -> bool {
+    use alloy_primitives::Bytes;
+    let none = |field: &Option<Bytes>| field.as_ref().is_none_or(|f| f.is_empty());
+    header.number < config.activation_heights.orchid
+        && none(&header.bitcoin_merged_mining_coinbase_transaction)
+        && none(&header.bitcoin_merged_mining_merkle_proof)
+        && header.difficulty <= config.fallback_mining_difficulty
+}
+
+/// rskj `ProofOfWorkRule.validFallbackBlockSignature`: the Bitcoin-header
+/// field holds the RLP list `[v, r, s]`, a signature of the header's
+/// merged-mining hash by `keys[0]` at an even height or `keys[1]` at an odd
+/// one.
+///
+/// # Not supported in this trimmed vendor
+///
+/// The real check reads rskj's lenient RLP and recovers the key with
+/// libsecp256k1. Both are outside this crate's trimmed dependency set (it uses
+/// `k256` and alloy's RLP), and fallback mining ended at RSKIP98 (orchid), so
+/// no block this light client sees can take this path: it starts from
+/// checkpoints near the tip, far above every network's orchid height. A header
+/// that *does* claim fallback mining is reported invalid, which is the safe
+/// direction. If that ever needs to change, port `rskj_rlp::decode2` and the
+/// recovery from upstream rather than adding a second crypto library.
+pub fn fallback_signature_is_valid(_header: &Header, _keys: &[[u8; 65]; 2]) -> bool {
+    false
 }
 
 impl HeaderValidator for MergedMiningRule {
@@ -122,28 +179,47 @@ impl HeaderValidator for MergedMiningRule {
         use bitcoin::consensus::Decodable;
         use bitcoin::hashes::Hash;
 
-        if header.number < self.config.activation_heights.orchid {
+        // rskj `ProofOfWorkRule.isValid` asks first whether the block was
+        // mined without Bitcoin, which RSKIP98 (orchid) ended.
+        if is_fallback_mined(header, &self.config) {
+            if fallback_signature_is_valid(header, &FALLBACK_MINING_PUBKEYS) {
+                return Ok(());
+            }
+            return Err(ValidationError::FallbackMiningSignatureInvalid {
+                number: header.number,
+            });
+        }
+        // rskj `ProofOfWorkRule` with `miner.server.skipPowValidation`: the
+        // whole rule passes, merkle proof and coinbase included.
+        if self.config.skip_pow_validation {
             return Ok(());
         }
+        // RSKIP92 and RSKIP98 arrive together, at orchid. Below them the
+        // Bitcoin-header field may carry its block's transactions after the
+        // header, and the merkle proof is a bitcoinj partial merkle tree.
+        let orchid = header.number >= self.config.activation_heights.orchid;
 
         let btc_header_bytes = header
             .bitcoin_merged_mining_header
             .as_ref()
             .ok_or(ValidationError::BitcoinHeaderDecodeError)?;
+        // rskj `BtcHeaderSizeRule`: from RSKIP98, exactly a Bitcoin header,
+        // block 0 excepted. Otherwise any bytes bitcoinj makes a block of,
+        // whose header is their first 80. The decoder below reads those 80 alone.
+        let readable = if orchid && header.number != 0 {
+            btc_header_bytes.len() == BTC_HEADER_SIZE
+        } else {
+            btc_block::bitcoinj_reads(btc_header_bytes)
+        };
+        if !readable {
+            return Err(ValidationError::BitcoinHeaderDecodeError);
+        }
         let mut reader = &btc_header_bytes[..];
         let btc_header: BtcHeader = Decodable::consensus_decode(&mut reader)
             .map_err(|_| ValidationError::BitcoinHeaderDecodeError)?;
 
         // 1. Bitcoin PoW vs RSK difficulty
-        let difficulty = header.difficulty;
-        if difficulty.is_zero() {
-            return Err(ValidationError::DifficultyZero);
-        }
-        let target = if difficulty > U256::MAX {
-            U256::ZERO
-        } else {
-            U256::MAX / difficulty
-        };
+        let target = difficulty_to_target(header.difficulty);
         let btc_hash = btc_header.block_hash();
         let btc_hash_u256 = U256::from_le_slice(btc_hash.as_byte_array());
         if btc_hash_u256 > target {
@@ -165,9 +241,25 @@ impl HeaderValidator for MergedMiningRule {
 
         let tail = &compressed[MIDSTATE_SIZE_TRIMMED..];
 
+        // rskj `BlockHeader.getHashRootForMergedMining`: a UMM root is empty or
+        // exactly 20 bytes, and any other length throws before there is a hash
+        // to look for.
+        if let Some(umm_root) = &header.umm_root {
+            if !umm_root.is_empty() && umm_root.len() != UMM_ROOT_LENGTH {
+                return Err(ValidationError::UmmRootInvalid {
+                    len: umm_root.len(),
+                });
+            }
+        }
         let rsk_hash = header.hash_for_merged_mining();
 
-        let include_fork_detection = header.number >= self.config.activation_heights.wasabi100;
+        // rskj `BlockFactory`: the merged-mining hash carries fork-detection
+        // data from RSKIP110 (wasabi100) on, but never below block 449, where
+        // there is not yet the chain to compute it from. Testnet and regtest
+        // have RSKIP110 from genesis, so there it is the second bound that
+        // decides: their first 449 blocks commit to the whole hash.
+        let include_fork_detection = header.number >= self.config.activation_heights.wasabi100
+            && header.number >= REQUIRED_BLOCKS;
         let expected_tag: Vec<u8> = if include_fork_detection {
             [
                 RSK_TAG,
@@ -199,6 +291,16 @@ impl HeaderValidator for MergedMiningRule {
             return Err(ValidationError::BitcoinCoinbaseTagInvalid);
         }
 
+        // rskj: the whole coinbase -- the bytes the midstate absorbed, a Java
+        // `long` read from its first eight, and the tail -- must run past 64
+        // bytes. 64 bytes is the shape of an inner node of the Bitcoin merkle
+        // tree, which must not pass for a transaction.
+        let absorbed = i64::from_be_bytes(compressed[..8].try_into().expect("eight bytes"));
+        let length = (tail.len() as i64).wrapping_add(absorbed);
+        if length <= 64 {
+            return Err(ValidationError::CoinbaseTooShort { length });
+        }
+
         // 3. Compute coinbase hash from SHA-256 midstate + tail, verify Merkle proof
         let coinbase_hash = compute_coinbase_hash(compressed);
 
@@ -206,6 +308,9 @@ impl HeaderValidator for MergedMiningRule {
             .bitcoin_merged_mining_merkle_proof
             .as_ref()
             .ok_or(ValidationError::BitcoinMerkleProofDecodeError)?;
+        if !orchid {
+            return genesis_merkle_proof(merkle_proof_bytes, &btc_header, &coinbase_hash);
+        }
 
         // RSKIP180 (iris300): rskj `Rskip92MerkleProofValidator` rejects a
         // merged-mining merkle proof longer than
@@ -224,20 +329,43 @@ impl HeaderValidator for MergedMiningRule {
             return Err(ValidationError::BitcoinMerkleProofDecodeError);
         }
 
-        let computed_root = rskip92_merkle_root(&coinbase_hash, merkle_proof_bytes);
-
-        let btc_merkle_root_bytes = btc_header.merkle_root.to_byte_array();
-
-        if computed_root != btc_merkle_root_bytes {
-            let mut reversed = computed_root;
-            reversed.reverse();
-            if reversed != btc_merkle_root_bytes {
-                return Err(ValidationError::BitcoinMerkleProofInvalid);
-            }
+        // rskj compares in bitcoinj's display order, reversed from the wire,
+        // which is the order the computed root is in; the header holds its
+        // root in wire order. Either order matching used to pass, so a proof
+        // folding to the root's byte reversal did too.
+        let mut computed_root = rskip92_merkle_root(&coinbase_hash, merkle_proof_bytes)
+            .ok_or(ValidationError::MerkleNodesFormTransaction)?;
+        computed_root.reverse();
+        if computed_root != btc_header.merkle_root.to_byte_array() {
+            return Err(ValidationError::BitcoinMerkleProofInvalid);
         }
 
         Ok(())
     }
+}
+
+/// rskj `GenesisMerkleProofValidator`, merged mining's proof below RSKIP92: a
+/// bitcoinj partial merkle tree of exactly the size its counts declare, which
+/// walks to the Bitcoin header's merkle root and matches the coinbase, both
+/// compared in bitcoinj's display order.
+fn genesis_merkle_proof(
+    proof: &[u8],
+    btc_header: &bitcoin::block::Header,
+    coinbase_hash: &[u8; 32],
+) -> Result<(), ValidationError> {
+    use bitcoin::hashes::Hash;
+    if !partial_merkle_tree::has_expected_size(proof) {
+        return Err(ValidationError::BitcoinMerkleProofDecodeError);
+    }
+    let (matched, root) = PartialMerkleTree::parse(proof)
+        .and_then(|tree| tree.txn_hashes_and_merkle_root())
+        .map_err(ValidationError::PartialMerkleTreeInvalid)?;
+    let mut header_root = btc_header.merkle_root.to_byte_array();
+    header_root.reverse();
+    if root != header_root || !matched.contains(coinbase_hash) {
+        return Err(ValidationError::BitcoinMerkleProofInvalid);
+    }
+    Ok(())
 }
 
 /// The 12 fork-detection bytes a header commits to, read out of its
@@ -294,10 +422,6 @@ pub fn find_last_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 ///   trimmed[28..32] = H6 (big-endian u32)
 ///   trimmed[32..36] = H7 (big-endian u32)
 ///   trimmed[36..40] = H8 (big-endian u32)
-///
-/// # Panics
-///
-/// Panics if `compressed` is shorter than [`MIDSTATE_SIZE_TRIMMED`].
 pub fn compute_coinbase_hash(compressed: &[u8]) -> [u8; 32] {
     let trimmed = &compressed[..MIDSTATE_SIZE_TRIMMED];
     let tail = &compressed[MIDSTATE_SIZE_TRIMMED..];
@@ -329,8 +453,7 @@ pub fn compute_coinbase_hash(compressed: &[u8]) -> [u8; 32] {
 
 /// Why a coinbase cannot be compressed: the constraints
 /// [`MergedMiningRule`] enforces, stated from the producing side.
-#[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
-#[non_exhaustive]
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CoinbaseCompressionError {
     #[error("coinbase carries no {} tag", String::from_utf8_lossy(RSK_TAG))]
     TagNotFound,
@@ -346,16 +469,6 @@ pub enum CoinbaseCompressionError {
     TooMuchTrailingData { trailing: usize, max: usize },
 }
 
-/// Which `RSKBLOCK:` tag to compress around when a coinbase carries several
-/// (a miner merge-mining more than one RSK fork).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TagOccurrence {
-    /// The first tag in the coinbase.
-    First,
-    /// The last tag in the coinbase.
-    Last,
-}
-
 /// The inverse of [`compute_coinbase_hash`]: turn a whole Bitcoin coinbase
 /// transaction into the compressed form an RSK header carries.
 ///
@@ -366,18 +479,19 @@ pub enum TagOccurrence {
 /// were dropped -- which is the point, since a coinbase can be large and every
 /// RSK header would otherwise have to carry all of it.
 ///
-/// [`TagOccurrence`] picks which tag to compress around when a coinbase
-/// carries several (a miner merge-mining more than one RSK fork). The verifier
-/// insists the tag it matched is the last one in the tail, so production uses
-/// [`TagOccurrence::Last`]; [`TagOccurrence::First`] exists to build the
-/// coinbase a two-tag rejection test needs.
+/// `last_occurrence` picks which `RSKBLOCK:` tag to compress around when a
+/// coinbase carries several (a miner merge-mining more than one RSK fork).
+/// The verifier insists the tag it matched is the last one in the tail, so
+/// production uses `true`; `false` exists to build the coinbase a
+/// two-tag rejection test needs.
 pub fn compress_coinbase(
     coinbase: &[u8],
-    occurrence: TagOccurrence,
+    last_occurrence: bool,
 ) -> Result<Vec<u8>, CoinbaseCompressionError> {
-    let tag_position = match occurrence {
-        TagOccurrence::First => find_first_subsequence(coinbase, RSK_TAG),
-        TagOccurrence::Last => find_last_subsequence(coinbase, RSK_TAG),
+    let tag_position = if last_occurrence {
+        find_last_subsequence(coinbase, RSK_TAG)
+    } else {
+        find_first_subsequence(coinbase, RSK_TAG)
     }
     .ok_or(CoinbaseCompressionError::TagNotFound)?;
 
@@ -435,21 +549,30 @@ pub fn find_first_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Completes a SHA-256 hash from a midstate.
+/// Completes a SHA-256 hash from a midstate, as BouncyCastle's `SHA256Digest`
+/// does when rskj restores one.
+///
+/// Restoring a state starts BouncyCastle's word and block offsets at zero,
+/// so the tail is absorbed from a block boundary whatever the byte count
+/// says; the count only feeds the length in the padding, which is the count
+/// plus the tail's length, times eight, in a Java `long`. For a coinbase
+/// compressed honestly the count is whole blocks and none of this shows. A
+/// count that is not is the miner's to write, and rskj hashes it this way,
+/// so it is hashed this way here too: laying the padding out from the count
+/// instead left the length block short, and `chunks_exact` dropped it.
 pub fn sha256_from_midstate(state: [u32; 8], byte_count: u64, tail: &[u8]) -> [u8; 32] {
     let mut h = state;
-    let total_len = byte_count + tail.len() as u64;
-    let total_bits = total_len * 8;
+    let total_bits = byte_count.wrapping_add(tail.len() as u64).wrapping_mul(8);
 
     let mut padded = tail.to_vec();
     padded.push(0x80);
-    while (byte_count as usize + padded.len()) % 64 != 56 {
+    while padded.len() % 64 != 56 {
         padded.push(0);
     }
     padded.extend_from_slice(&total_bits.to_be_bytes());
 
-    for chunk in padded.as_chunks::<64>().0 {
-        sha256_compress(&mut h, chunk);
+    for block in padded.as_chunks::<64>().0 {
+        sha256_compress(&mut h, block);
     }
 
     let mut output = [0u8; 32];
@@ -463,14 +586,72 @@ pub fn sha256_from_midstate(state: [u32; 8], byte_count: u64, tail: &[u8]) -> [u
 /// hashes. Starting from the coinbase hash, combine left-to-right with each
 /// sibling using Bitcoin's double-SHA256 Merkle tree construction, matching
 /// rskj's `combineLeftRight`.
-pub fn rskip92_merkle_root(coinbase_hash: &[u8; 32], proof_bytes: &[u8]) -> [u8; 32] {
+///
+/// `None` when two nodes it would combine parse as a 64-byte Bitcoin
+/// transaction, where rskj's `combineLeftRight` throws instead.
+pub fn rskip92_merkle_root(coinbase_hash: &[u8; 32], proof_bytes: &[u8]) -> Option<[u8; 32]> {
     let mut current = *coinbase_hash;
 
-    for chunk in proof_bytes.as_chunks::<32>().0 {
-        current = combine_left_right(&current, chunk);
+    for sibling in proof_bytes.as_chunks::<32>().0 {
+        if parses_as_a_64_byte_transaction(&current, sibling) {
+            return None;
+        }
+        current = combine_left_right(&current, sibling);
     }
 
-    current
+    Some(current)
+}
+
+/// The most a single output can carry, in satoshis: 21 million bitcoin.
+const MAX_SATOSHIS: i64 = 21_000_000 * 100_000_000;
+
+/// rskj `MerkleTreeUtils.checkNotAValid64ByteTransaction`, its guard against
+/// the leaf-node weakness of Bitcoin's merkle tree: an inner node is the hash
+/// of 64 bytes, and 64 bytes that also parse as a transaction would let a
+/// proof stop at a node and present it as a leaf.
+///
+/// True when `left || right` passes every test rskj applies -- one input, an
+/// output index of at most a million or the coinbase's `0xffffffff`, one
+/// output worth between one satoshi and 21 million bitcoin, and scripts of
+/// four bytes between them -- which is when rskj throws. It reads the nodes
+/// in the order it holds them, display order, the reverse of the bytes the
+/// tree hashes. That is rskj's rule, so it is this one.
+pub fn parses_as_a_64_byte_transaction(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    let mut tx = [0u8; 64];
+    tx[..32].copy_from_slice(left);
+    tx[32..].copy_from_slice(right);
+
+    // Four bytes of version, then the input count.
+    if tx[4] != 1 {
+        return false;
+    }
+    // The outpoint's 32-byte hash, then its index: an unsigned little-endian
+    // 32-bit integer.
+    let output_index = u32::from_le_bytes(tx[37..41].try_into().expect("4-byte output index"));
+    if output_index > 1_000_000 && output_index != u32::MAX {
+        return false;
+    }
+    // A Java byte: from 0x80 it is negative, refused with the rest over four.
+    let input_script_length = tx[41];
+    if input_script_length > 4 {
+        return false;
+    }
+    // The script, four bytes of sequence, then the output count.
+    let mut at = 42 + usize::from(input_script_length) + 4;
+    if tx[at] != 1 {
+        return false;
+    }
+    at += 1;
+    let value = i64::from_le_bytes(tx[at..at + 8].try_into().expect("8-byte value"));
+    if !(1..=MAX_SATOSHIS).contains(&value) {
+        return false;
+    }
+    at += 8;
+    let output_script_length = tx[at];
+    if output_script_length > 4 {
+        return false;
+    }
+    input_script_length + output_script_length == 4
 }
 
 /// Matches rskj's MerkleTreeUtils.combineLeftRight:
@@ -520,11 +701,7 @@ const K256: [u32; 64] = [
 pub fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
     for i in 0..16 {
-        w[i] = u32::from_be_bytes(
-            block[i * 4..(i + 1) * 4]
-                .try_into()
-                .expect("4-byte SHA-256 word"),
-        );
+        w[i] = u32::from_be_bytes(block[i * 4..(i + 1) * 4].try_into().expect("4-byte word"));
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -570,329 +747,39 @@ pub fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use sha2::{Digest, Sha256};
+mod target_tests {
+    use alloy_primitives::U256;
 
-    /// A coinbase-shaped buffer with the tag at a chosen offset.
-    fn coinbase_with_tag_at(tag_offset: usize, trailing: usize) -> Vec<u8> {
-        let mut out = vec![0xABu8; tag_offset];
-        out.extend_from_slice(RSK_TAG);
-        out.extend_from_slice(&[0xCD; BLOCK_HEADER_HASH_SIZE]);
-        out.extend(std::iter::repeat_n(0xEF, trailing));
-        out
-    }
-
-    fn double_sha256(data: &[u8]) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&Sha256::digest(Sha256::digest(data)));
-        // The verifier works in display order throughout.
-        out.reverse();
-        out
-    }
-
-    /// The single most error-prone piece: compression has to be the exact
-    /// inverse of the hash the verifier computes, for every alignment of the
-    /// tag against the 64-byte block boundary the midstate is taken at.
-    #[test]
-    fn compression_inverts_the_verifier() {
-        for tag_offset in [0, 1, 63, 64, 65, 127, 128, 129, 200, 511, 512] {
-            for trailing in [0, 1, 128] {
-                let coinbase = coinbase_with_tag_at(tag_offset, trailing);
-                let compressed = compress_coinbase(&coinbase, TagOccurrence::Last)
-                    .unwrap_or_else(|e| panic!("offset {tag_offset}, trailing {trailing}: {e}"));
-
-                assert_eq!(
-                    compute_coinbase_hash(&compressed),
-                    double_sha256(&coinbase),
-                    "offset {tag_offset}, trailing {trailing}"
-                );
-            }
-        }
-    }
-
-    /// Compression drops whole 64-byte blocks and no more, so the tag always
-    /// survives into the tail and always lands within its first block --
-    /// which is exactly the bound the verifier enforces.
-    #[test]
-    fn compression_leaves_the_tag_inside_the_first_tail_block() {
-        for tag_offset in [0, 63, 64, 65, 1000] {
-            let coinbase = coinbase_with_tag_at(tag_offset, 0);
-            let compressed = compress_coinbase(&coinbase, TagOccurrence::Last).unwrap();
-            let tail = &compressed[MIDSTATE_SIZE_TRIMMED..];
-            let position = find_last_subsequence(tail, RSK_TAG).expect("tag survives");
-            assert!(
-                position < MAX_RSK_TAG_POSITION_IN_TAIL,
-                "offset {tag_offset} put the tag at tail position {position}"
-            );
-            assert_eq!(position, tag_offset % 64);
-        }
-    }
+    use super::difficulty_to_target;
 
     #[test]
-    fn compression_rejects_a_coinbase_without_a_tag() {
+    fn a_power_of_two_difficulty_gets_the_exact_quotient() {
+        // 2^256 / 2^k = 2^(256-k), which (2^256-1)/d is one below.
         assert_eq!(
-            compress_coinbase(&[0u8; 100], TagOccurrence::Last),
-            Err(CoinbaseCompressionError::TagNotFound)
-        );
-    }
-
-    #[test]
-    fn compression_rejects_a_truncated_hash() {
-        let mut coinbase = vec![0xAB; 10];
-        coinbase.extend_from_slice(RSK_TAG);
-        coinbase.extend_from_slice(&[0xCD; 31]);
-        assert_eq!(
-            compress_coinbase(&coinbase, TagOccurrence::Last),
-            Err(CoinbaseCompressionError::HashTruncated {
-                available: 31,
-                needed: 32
-            })
-        );
-    }
-
-    /// The verifier allows at most 128 bytes after the hash; the compressor
-    /// refuses to build what would be rejected rather than emitting it and
-    /// letting the failure surface as an invalid block.
-    #[test]
-    fn compression_rejects_too_much_trailing_data() {
-        assert!(compress_coinbase(&coinbase_with_tag_at(10, 128), TagOccurrence::Last).is_ok());
-        assert_eq!(
-            compress_coinbase(&coinbase_with_tag_at(10, 129), TagOccurrence::Last),
-            Err(CoinbaseCompressionError::TooMuchTrailingData {
-                trailing: 129,
-                max: 128
-            })
-        );
-    }
-
-    /// With two tags the verifier matches the last one, so that is the one
-    /// compression must keep in range -- and choosing the first, which a
-    /// miner merge-mining two forks might, produces a coinbase this node
-    /// would reject.
-    #[test]
-    fn compression_picks_the_requested_tag_of_two() {
-        let mut coinbase = vec![0xAB; 8];
-        coinbase.extend_from_slice(RSK_TAG);
-        coinbase.extend_from_slice(&[0x11; BLOCK_HEADER_HASH_SIZE]);
-        let second_tag_offset = coinbase.len();
-        coinbase.extend_from_slice(RSK_TAG);
-        coinbase.extend_from_slice(&[0x22; BLOCK_HEADER_HASH_SIZE]);
-
-        let last = compress_coinbase(&coinbase, TagOccurrence::Last).unwrap();
-        let last_tail = &last[MIDSTATE_SIZE_TRIMMED..];
-        let last_position = find_last_subsequence(last_tail, RSK_TAG).unwrap();
-        assert_eq!(
-            &last_tail[last_position + RSK_TAG.len()..last_position + RSK_TAG.len() + 32],
-            &[0x22; 32]
-        );
-
-        let first = compress_coinbase(&coinbase, TagOccurrence::First).unwrap();
-        // Both tags are inside the first block here, so choosing the first one
-        // changes only the byte count, not which bytes survive.
-        // `(8 / 64) * 64` is the same round-down-to-a-64-byte-block formula as
-        // the assertion below, with the first tag's offset of 8 substituted. It
-        // is zero because that tag sits inside the first block -- written out
-        // rather than as `0` so both assertions read as the same rule.
-        // Bound to a local because the attribute does not reach inside the
-        // `assert_eq!` expansion.
-        #[allow(clippy::erasing_op)]
-        let first_tag_block_start: u64 = (8 / 64) * 64;
-        assert_eq!(
-            u64::from_be_bytes(first[0..8].try_into().unwrap()),
-            first_tag_block_start
+            difficulty_to_target(U256::from(1u8) << 9),
+            U256::from(1u8) << (256 - 9)
         );
         assert_eq!(
-            u64::from_be_bytes(last[0..8].try_into().unwrap()),
-            (second_tag_offset as u64 / 64) * 64
+            difficulty_to_target(U256::from(2u8) << 200),
+            U256::from(1u8) << 55
         );
-        // Whichever tag was chosen, the coinbase still hashes to the same thing.
-        assert_eq!(compute_coinbase_hash(&first), compute_coinbase_hash(&last));
-    }
-
-    /// The midstate the compressor exports is BouncyCastle's encoded state
-    /// with its first eight bytes stripped, which is only well defined because
-    /// compression stops on a block boundary: `xBuf` is empty, so the bytes
-    /// that were stripped held nothing.
-    #[test]
-    fn exported_midstate_starts_at_a_block_boundary() {
-        let coinbase = coinbase_with_tag_at(200, 0);
-        let compressed = compress_coinbase(&coinbase, TagOccurrence::Last).unwrap();
-        let byte_count = u64::from_be_bytes(compressed[0..8].try_into().unwrap());
-        assert_eq!(byte_count % 64, 0);
-        assert_eq!(byte_count, 192);
-        assert_eq!(&compressed[MIDSTATE_SIZE_TRIMMED..], &coinbase[192..]);
     }
 
     #[test]
-    fn sha256_compress_produces_correct_hash() {
-        let input = b"hello world";
-        let expected = Sha256::digest(input);
-
-        let state: [u32; 8] = [
-            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-            0x5be0cd19,
-        ];
-        let result = sha256_from_midstate(state, 0, input);
-        assert_eq!(&result[..], &expected[..]);
-    }
-
-    #[test]
-    fn sha256_midstate_continuation() {
-        let data = [0x42u8; 128]; // 2 full blocks
-        let expected = Sha256::digest(data);
-
-        // Process first block normally to get midstate
-        let mut state: [u32; 8] = [
-            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-            0x5be0cd19,
-        ];
-        let block: &[u8; 64] = data[..64].try_into().unwrap();
-        sha256_compress(&mut state, block);
-
-        // Complete from midstate with second block
-        let result = sha256_from_midstate(state, 64, &data[64..]);
-        assert_eq!(&result[..], &expected[..]);
-    }
-}
-
-#[cfg(test)]
-mod tag_tests {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::{OutPoint, Transaction, TxIn, TxOut, Version};
-    use bitcoin::{Amount, Sequence, Witness};
-
-    use super::Tag;
-
-    fn payload() -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out[..20].copy_from_slice(&[0x11; 20]);
-        out[20..27].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7]);
-        out[27] = 9;
-        out[28..].copy_from_slice(&1_234_567u32.to_be_bytes());
-        out
-    }
-
-    fn tag_script(tag: &[u8]) -> Vec<u8> {
-        let mut out = vec![0x03, 0x40, 0x0d, 0x0f]; // a BIP34 height push
-        out.extend_from_slice(b"RSKBLOCK:");
-        out.extend_from_slice(tag);
-        out
-    }
-
-    /// A coinbase with a BIP34 scriptSig and the given output scripts.
-    fn coinbase(script_sig: Vec<u8>, outputs: Vec<Vec<u8>>) -> Transaction {
-        let outputs = outputs
-            .into_iter()
-            .map(|script| TxOut {
-                value: Amount::ZERO,
-                script_pubkey: ScriptBuf::from_bytes(script),
-            })
-            .collect();
-        Transaction {
-            version: Version::ONE,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::null(),
-                script_sig: ScriptBuf::from_bytes(script_sig),
-                sequence: Sequence::MAX,
-                witness: Witness::default(),
-            }],
-            output: outputs,
-        }
-    }
-
-    #[test]
-    fn parses_a_tag_in_the_script_sig() {
-        let tx = coinbase(tag_script(&payload()), Vec::new());
-        let tag = Tag::parse(&tx).expect("tag");
-        assert_eq!(tag.prefix, [0x11; 20]);
-        assert_eq!(tag.cpv, [1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(tag.nu, 9);
-        assert_eq!(tag.bn, 1_234_567);
-    }
-
-    /// The layout real miners use today: the scriptSig carries only BIP34 and
-    /// the pool name, and the tag sits in an `OP_RETURN` output.
-    #[test]
-    fn parses_a_tag_in_an_op_return_output() {
-        let mut op_return = vec![0x6a, 0x29];
-        op_return.extend_from_slice(b"RSKBLOCK:");
-        op_return.extend_from_slice(&payload());
-        let tx = coinbase(
-            vec![0x03, 0xa0, 0xdb, 0x0e, 0x0b, b'M', b'i', b'n', b'e', b'd'],
-            vec![vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed], op_return],
+    fn a_non_power_of_two_difficulty_is_plain_division() {
+        // 3 does not divide 2^256, so floor(2^256 / 3) is (2^256 - 1) / 3.
+        assert_eq!(
+            difficulty_to_target(U256::from(3u8)),
+            U256::MAX / U256::from(3u8)
         );
-        assert_eq!(Tag::parse(&tx), Some(expected()));
     }
 
     #[test]
-    fn the_last_tag_wins() {
-        let mut first = [0u8; 32];
-        first[..20].copy_from_slice(&[0x22; 20]);
-        first[28..].copy_from_slice(&1u32.to_be_bytes());
-
-        let mut op_return = vec![0x6a, 0x29];
-        op_return.extend_from_slice(b"RSKBLOCK:");
-        op_return.extend_from_slice(&first);
-
-        // A scriptSig tag; the output tag after it must displace it.
-        let tx = coinbase(tag_script(&payload()), vec![op_return]);
-        let tag = Tag::parse(&tx).expect("tag");
-        assert_eq!(tag.prefix, [0x22; 20]);
-        assert_eq!(tag.bn, 1);
-    }
-
-    #[test]
-    fn ignores_a_coinbase_without_a_tag() {
-        let tx = coinbase(vec![0x03, 0x40, 0x0d, 0x0f], vec![vec![0x51]]);
-        assert!(Tag::parse(&tx).is_none());
-    }
-
-    /// rskj searches the whole coinbase, not just scriptSig / `OP_RETURN`.
-    #[test]
-    fn reads_a_marker_outside_an_op_return() {
-        let mut script = vec![0x51];
-        script.extend_from_slice(b"RSKBLOCK:");
-        script.extend_from_slice(&payload());
-        let tx = coinbase(vec![0x03, 0x40, 0x0d, 0x0f], vec![script]);
-        assert_eq!(Tag::parse(&tx), Some(expected()));
-    }
-
-    /// The trailing-data bound runs to the end of the transaction: bytes in a
-    /// later output count too.
-    #[test]
-    fn trailing_data_in_a_later_output_is_rejected() {
-        let tx = coinbase(tag_script(&payload()), vec![vec![0x51; 129]]);
-        assert!(Tag::parse(&tx).is_none());
-    }
-
-    #[test]
-    fn ignores_a_truncated_tag() {
-        let full = tag_script(&payload());
-        assert!(Tag::from_bytes(&full[..full.len() - 1]).is_none());
-    }
-
-    #[test]
-    fn ignores_a_tag_with_too_much_trailing_data() {
-        let mut script = tag_script(&payload());
-        script.extend(std::iter::repeat_n(0xEF, 129));
-        assert!(Tag::from_bytes(&script).is_none());
-
-        let mut allowed = tag_script(&payload());
-        allowed.extend(std::iter::repeat_n(0xEF, 128));
-        assert!(Tag::from_bytes(&allowed).is_some());
-    }
-
-    fn expected() -> Tag {
-        let mut prefix = [0u8; 20];
-        prefix.copy_from_slice(&[0x11; 20]);
-        Tag {
-            prefix,
-            cpv: [1, 2, 3, 4, 5, 6, 7],
-            nu: 9,
-            bn: 1_234_567,
-        }
+    fn tiny_difficulties_clamp_to_three() {
+        // RSK never produces these, but a peer can send them.
+        let three = difficulty_to_target(U256::from(3u8));
+        assert_eq!(difficulty_to_target(U256::ZERO), three);
+        assert_eq!(difficulty_to_target(U256::from(1u8)), three);
+        assert_eq!(difficulty_to_target(U256::from(2u8)), three);
     }
 }

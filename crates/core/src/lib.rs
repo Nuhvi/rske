@@ -21,6 +21,7 @@
 
 pub mod btc;
 mod clock;
+pub mod coinbase_tag;
 mod core;
 pub mod error;
 pub mod rsk;
@@ -37,6 +38,7 @@ pub use btc::{
     bip34_height, header_work,
 };
 pub use clock::{ClockMode, ClockModeKind, Clocked, Clockless};
+pub use coinbase_tag::Tag;
 pub(crate) use core::{Action, Outcome};
 pub use core::{
     CanonicalHeaders, Config, Core, CoreState, ForkState, RskState, StoreConfig, StoredHeader,
@@ -48,5 +50,4 @@ pub use rsk::{
     Share, WORK_EQUIVALENT_BLOCKS, min_tags_for_fraud_proof, oldest_checkpoint,
     required_endorsements, score,
 };
-pub use rsk_consensus::validation::merged_mining::Tag;
 pub use store::DIFFICULTY_PERIOD;

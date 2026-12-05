@@ -3,7 +3,7 @@ name = "rsk-p2p"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Rootstock P2P wire protocol (RLPx + devp2p + rsk subprotocol), vendored+trimmed from rustock-networking (MIT)"
+description = "Rootstock P2P wire protocol (RLPx + devp2p + rsk subprotocol), vendored+trimmed from Rustock (MIT)"
 
 [lints]
 workspace = true

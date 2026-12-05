@@ -16,8 +16,10 @@ use bitcoin::Network;
 use rsk_consensus::Header;
 use rsk_consensus::types::block::Block;
 use rsk_consensus::validation::HeaderVerifier;
+use rsk_consensus::validation::fork_detection::MainchainView;
 use rsk_consensus::validation::uncles::{
-    AncestorSource, UNCLE_GENERATION_LIMIT, UNCLE_LIST_LIMIT, UnclesValidationRule,
+    AncestorSource, UNCLE_GENERATION_LIMIT, UNCLE_LIST_LIMIT, UncleForkDetection,
+    UnclesValidationRule,
 };
 
 use crate::Core;
@@ -179,7 +181,12 @@ impl<M: ClockMode> Core<M> {
         let verifier = HeaderVerifier::default_rsk(self.config.rsk_chain.clone());
         let mut accepted = 0usize;
         for entry in entries {
-            validate_entry(&txn, &verifier, entry)?;
+            validate_entry(
+                &txn,
+                &verifier,
+                self.config.rsk_chain.activation_heights.wasabi100,
+                entry,
+            )?;
             txn.rsk_put_entry(entry)?;
             accepted += 1;
         }
@@ -263,6 +270,7 @@ impl<M: ClockMode> Core<M> {
 fn validate_entry(
     txn: &WriteTxn,
     verifier: &HeaderVerifier,
+    rskip110_height: u64,
     entry: &RskEntry,
 ) -> Result<(), Error> {
     let header = &entry.header;
@@ -293,6 +301,11 @@ fn validate_entry(
             uncle_generation_limit: UNCLE_GENERATION_LIMIT,
             header_rules: verifier.static_rules(),
             parent_rules: verifier.parent_rules(),
+            // rskj's fork-detection check on each uncle, gated on RSKIP110.
+            fork_detection: Some(UncleForkDetection {
+                view: &source,
+                rskip110_height,
+            }),
         };
         let block = Block {
             header: header.clone(),
@@ -367,6 +380,23 @@ impl AncestorSource for TxnAncestors<'_> {
             .iter()
             .filter_map(|raw| decode_header(raw))
             .collect()
+    }
+}
+
+/// The ancestry view rskj's fork-detection check needs: up to `count` headers
+/// ending at `from`, newest first, walked back through the store.
+impl MainchainView for TxnAncestors<'_> {
+    fn headers_from(&self, from: B256, count: u64) -> Vec<Header> {
+        let mut out = Vec::new();
+        let mut hash = from;
+        for _ in 0..count {
+            let Some(header) = self.header(hash) else {
+                break;
+            };
+            hash = header.parent_hash;
+            out.push(header);
+        }
+        out
     }
 }
 
@@ -659,11 +689,23 @@ mod tests {
 
     #[test]
     fn connect_without_uncles_stages_the_header() {
-        let core = Core::try_in_memory(Network::Bitcoin).unwrap();
+        // A synthetic header cannot carry a real merged-mining proof (its PoW
+        // target is far too low to mine), so use rskj's own escape hatch,
+        // `skipPowValidation`, and give the header a coinbase so it is not read
+        // as a fallback-mined block. Only the merged-mining rule is skipped;
+        // every other header rule still runs.
+        let mut config = crate::Config::in_memory(Network::Bitcoin);
+        let mut chain = (*config.rsk_chain).clone();
+        chain.skip_pow_validation = true;
+        config.rsk_chain = std::sync::Arc::new(chain);
+        let core = Core::try_new(config).unwrap();
+
         let root = put(&core, &entry(0, B256::ZERO, 100, 0));
         let mut child = entry(1, root, 7_000_000_000_000_000, 0);
         // The header claims an uncle; the plain header response cannot carry it.
         child.header.uncle_count = 1;
+        child.header.bitcoin_merged_mining_coinbase_transaction =
+            Some(alloy_primitives::Bytes::from_static(b"\x01"));
         child.raw.clear();
         child.header.encode(&mut child.raw);
 

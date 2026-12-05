@@ -2111,6 +2111,7 @@ dependencies = [
  "hex",
  "hex-literal",
  "k256",
+ "num-bigint",
  "ripemd",
  "serde",
  "sha2",

@@ -88,10 +88,15 @@ impl AuthInitiate {
             signed_data[i] = token[i] ^ self.nonce[i];
         }
 
+        // The signature is whatever the initiator sent, so it is held to its
+        // 65 bytes before its parts are read.
+        let signature: &[u8; 65] = self.signature.as_ref().try_into().map_err(|_| {
+            anyhow::anyhow!("auth signature is {} bytes, not 65", self.signature.len())
+        })?;
         // Recover ephemeral public key from signature
-        let signature_bytes = k256::ecdsa::Signature::from_slice(&self.signature[..64])
+        let signature_bytes = k256::ecdsa::Signature::from_slice(&signature[..64])
             .map_err(|e| anyhow::anyhow!("Invalid signature format: {:?}", e))?;
-        let recovery_id = k256::ecdsa::RecoveryId::from_byte(self.signature[64])
+        let recovery_id = k256::ecdsa::RecoveryId::from_byte(signature[64])
             .ok_or_else(|| anyhow::anyhow!("Invalid recovery ID"))?;
 
         let vk = k256::ecdsa::VerifyingKey::recover_from_prehash(

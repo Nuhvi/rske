@@ -14,8 +14,8 @@ crates/
   rsk/           — the Rske node as a library: Bitcoin header sync, coinbase tag scan, IBD scoring, checkpoint export
   cli/           — rsk-cli: a thin command-line wrapper over the `rsk` library
   btc-p2p/       — Bitcoin P2P protocol client: framed transport, version/verack handshake, headers
-  rsk-consensus/ — vendored rustock consensus: Header, HeaderVerifier, ChainConfig, checkpoint, tag parser
-  rsk-p2p/       — vendored rustock RLPx networking + rsk subprotocol + discovery
+  rsk-consensus/ — vendored Rustock consensus: Header, HeaderVerifier, ChainConfig, checkpoint
+  rsk-p2p/       — vendored Rustock RLPx networking + rsk subprotocol + discovery
 ```
 
 ## Usage
@@ -68,4 +68,8 @@ derivation and the backtest of the bar and the margin.
 ## Acknowledgment
 
 Reuses consensus and P2P code from
-[rustock](https://github.com/SergioDemianLerner/rustock) (MIT).
+[Rustock](https://github.com/Rustock-dev/Rustock) (MIT). It is vendored rather
+than imported; the old `SergioDemianLerner/rustock` repository is archived. The
+vendored revision and the local deviations are recorded in the crate READMEs:
+[`rsk-consensus`](./crates/rsk-consensus/README.md) and
+[`rsk-p2p`](./crates/rsk-p2p/README.md).

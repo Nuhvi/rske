@@ -1916,7 +1916,7 @@ mod rskj_interop {
     /// Dumps the exact bytes this node puts on the wire for an extended
     /// status, so they can be fed to rskj's own decoder.
     ///
-    /// Run with `cargo test -p rustock-networking rskj_interop -- --nocapture --ignored`.
+    /// Run with `cargo test -p rsk-p2p rskj_interop -- --nocapture --ignored`.
     /// The companion Java probe decodes the output through
     /// `co.rsk.net.messages.Message.create`, which is what an rskj node runs.
     #[test]

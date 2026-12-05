@@ -84,21 +84,35 @@ fn build_mm_proof(
     }
     compressed.extend_from_slice(&coinbase_bytes);
 
-    // Coinbase txid = double-SHA256 of raw tx, byte-reversed.
+    // Coinbase txid = double-SHA256 of the raw tx. The rule compares in
+    // bitcoinj's display order and reverses its computed root before the
+    // comparison, so the header holds the digest as-is.
     let first_hash = Sha256::digest(&coinbase_bytes);
     let txid_bytes = Sha256::digest(first_hash);
     let mut merkle_root_bytes = [0u8; 32];
     merkle_root_bytes.copy_from_slice(&txid_bytes);
-    merkle_root_bytes.reverse();
     let merkle_root = bitcoin::TxMerkleNode::from_byte_array(merkle_root_bytes);
 
-    let btc_header = BtcHeader {
-        version: bitcoin::block::Version::from_consensus(1),
-        prev_blockhash: bitcoin::BlockHash::all_zeros(),
-        merkle_root,
-        time: 1000,
-        bits: bitcoin::CompactTarget::from_consensus(btc_bits),
-        nonce: 0,
+    // rskj's loosest merged-mining target is `2^256 / max(difficulty, 3)`,
+    // i.e. at least `2^256 / 3`. A fixture that used the old `U256::MAX /
+    // difficulty` passed with any hash; pick a nonce whose hash a real rskj
+    // would also accept, so the success case stays a success.
+    let loosest_target = U256::MAX / U256::from(3u8);
+    let mut nonce = 0u32;
+    let btc_header = loop {
+        let candidate = BtcHeader {
+            version: bitcoin::block::Version::from_consensus(1),
+            prev_blockhash: bitcoin::BlockHash::all_zeros(),
+            merkle_root,
+            time: 1000,
+            bits: bitcoin::CompactTarget::from_consensus(btc_bits),
+            nonce,
+        };
+        let hash = U256::from_le_slice(candidate.block_hash().as_byte_array());
+        if hash <= loosest_target {
+            break candidate;
+        }
+        nonce = nonce.wrapping_add(1);
     };
 
     let mut btc_header_bytes = Vec::new();
@@ -394,16 +408,23 @@ fn test_difficulty_equal_timestamps_increases() {
 }
 
 #[test]
-fn test_merged_mining_skipped_before_orchid() {
+fn test_merged_mining_before_orchid_requires_a_fallback_signature() {
     let config = Arc::new(crate::config::ChainConfig::mainnet());
     let rule = MergedMiningRule { config };
 
-    // Header at block 100 (before orchid=729,000) with NO bitcoin merged mining fields
+    // Block 100, before orchid (729,000), with no Bitcoin fields. rskj reads
+    // that as a fallback-mined block -- no coinbase, no proof, difficulty at
+    // or below the fallback floor -- and requires the fallback signature in
+    // the Bitcoin-header field. This trimmed crate does not implement that
+    // signature check, so the block is rejected rather than accepted; either
+    // way it is not silently valid.
     let mut header = create_dummy_header(100, 1000, B256::ZERO);
     header.difficulty = U256::from(7_000_000_000_000_000u64);
-    // bitcoin_merged_mining_* are None by default in create_dummy_header
 
-    assert!(rule.validate(&header).is_ok());
+    assert!(matches!(
+        rule.validate(&header),
+        Err(ValidationError::FallbackMiningSignatureInvalid { number: 100 })
+    ));
 }
 
 #[test]
