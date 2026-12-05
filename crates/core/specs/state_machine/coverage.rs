@@ -51,13 +51,13 @@ struct GeneratorCoverage {
     transition_kinds: std::collections::HashSet<&'static str>,
     multiple_checkpoints: bool,
     multiple_forks: bool,
-    final_above_floor: bool,
-    final_at_floor: bool,
+    final_above_latest: bool,
+    final_at_latest: bool,
     final_at_best_tip: bool,
     clock_present: bool,
-    recent_floor: bool,
-    historical_floor: bool,
-    trunk_above_floor: bool,
+    recent_latest: bool,
+    historical_latest: bool,
+    trunk_above_latest: bool,
     tied_rival: bool,
     near_rival: bool,
     below_final_tip: bool,
@@ -78,22 +78,22 @@ struct GeneratorCoverage {
 impl GeneratorCoverage {
     fn record_initial(&mut self, state: &Case) {
         let history = &state.history;
-        let floor = history.checkpoints.last().expect("a checkpoint").0;
-        let floor_period = floor / DIFFICULTY_PERIOD;
+        let latest = history.checkpoints.last().expect("a checkpoint").0;
+        let latest_period = latest / DIFFICULTY_PERIOD;
         let tip = history.fork(history.best_fork).tip_height();
 
         self.multiple_checkpoints |= history.checkpoints.len() > 1;
         self.multiple_forks |= history.forks.len() > 1;
         self.inert_depth |= state.config.final_confirmations == u64::MAX;
         self.live_depth |= state.config.final_confirmations != u64::MAX;
-        self.final_above_floor |= history.final_height > floor;
-        self.final_at_floor |= history.final_height == floor;
+        self.final_above_latest |= history.final_height > latest;
+        self.final_at_latest |= history.final_height == latest;
         self.final_at_best_tip |= history.final_height == tip;
         self.clock_present |= history.caller_clock.is_some();
-        self.recent_floor |= floor_period >= TIP_PERIOD - RECENT_PERIODS;
-        self.historical_floor |= (TIP_PERIOD - LOOKBACK_PERIODS..=TIP_PERIOD - RECENT_PERIODS - 1)
-            .contains(&floor_period);
-        self.trunk_above_floor |= history.forks[0].rows.len() > history.checkpoints.len();
+        self.recent_latest |= latest_period >= TIP_PERIOD - RECENT_PERIODS;
+        self.historical_latest |= (TIP_PERIOD - LOOKBACK_PERIODS..=TIP_PERIOD - RECENT_PERIODS - 1)
+            .contains(&latest_period);
+        self.trunk_above_latest |= history.forks[0].rows.len() > history.checkpoints.len();
 
         let best_work = history.fork(history.best_fork).tip_work();
         for fork in history
@@ -116,14 +116,14 @@ impl GeneratorCoverage {
                 "checkpoint timestamps must follow their period spacing"
             );
         }
-        let expected_floor_time =
-            i64::from(CHECKPOINT_TIME) - (TIP_PERIOD - floor_period) as i64 * PERIOD_SECONDS as i64;
+        let expected_latest_time = i64::from(CHECKPOINT_TIME)
+            - (TIP_PERIOD - latest_period) as i64 * PERIOD_SECONDS as i64;
         assert!(
             (i64::from(history.checkpoints.last().expect("a checkpoint").1.time)
-                - expected_floor_time)
+                - expected_latest_time)
                 .abs()
                 <= 14 * 86_400,
-            "the floor timestamp must track its height"
+            "the latest checkpoint timestamp must track its height"
         );
     }
 
@@ -149,12 +149,12 @@ impl GeneratorCoverage {
             "the generator never produced two forks"
         );
         assert!(
-            self.final_above_floor,
-            "the final block never sat above the floor"
+            self.final_above_latest,
+            "the final block never sat above the latest checkpoint"
         );
         assert!(
-            self.final_at_floor,
-            "the final block never sat at the floor"
+            self.final_at_latest,
+            "the final block never sat at the latest checkpoint"
         );
         assert!(
             self.final_at_best_tip,
@@ -165,16 +165,16 @@ impl GeneratorCoverage {
             "the generator never produced a caller clock"
         );
         assert!(
-            self.recent_floor,
-            "the generator never produced a recent checkpoint floor"
+            self.recent_latest,
+            "the generator never produced a recent latest checkpoint"
         );
         assert!(
-            self.historical_floor,
-            "the generator never produced a historical checkpoint floor"
+            self.historical_latest,
+            "the generator never produced a historical latest checkpoint"
         );
         assert!(
-            self.trunk_above_floor,
-            "the base trunk never had a row above the floor"
+            self.trunk_above_latest,
+            "the base trunk never had a row above the latest checkpoint"
         );
         assert!(self.tied_rival, "the generator never seeded a tied rival");
         assert!(
@@ -190,7 +190,7 @@ impl GeneratorCoverage {
             "fork from losing ancestor",
             "noop",
             "unknown parent",
-            "fork below floor",
+            "fork below latest checkpoint",
             "fork below final",
             "extend below final tip",
         ] {
@@ -361,7 +361,7 @@ fn walk_generator(
 /// the machine's action weights silently collapse the property to a subset
 /// while this guard stayed green. A passing property test otherwise hides a
 /// generator that stopped drawing forks, multiple checkpoints, recent or
-/// historical floors, final endpoints, a clock, or multi-step sequences.
+/// historical latests, final endpoints, a clock, or multi-step sequences.
 #[test]
 fn chain_generator_reaches_every_transition_kind() {
     walk_generator(

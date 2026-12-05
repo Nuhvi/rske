@@ -8,20 +8,20 @@
 //! scenario that needs the bar to pass scales the real bar down to a chosen
 //! work. The law, the anchor and the decay stay real.
 //!
-//! **The trigger.** A submission that carries a clock advances the block. Each
+//! **The trigger.** A submission that carries a clock advances the final block. Each
 //! scenario builds its chain in one clocked batch, so the advance runs exactly
 //! once, at the batch tip. `grow_clockless` is the control: the same batch with
 //! no clock moves nothing.
 //!
-//! Boundaries covered here: the depth at, below and above the block, and the
+//! Boundaries covered here: the depth at, below and above the final block, and the
 //! depth 0 and 50; the received work at the bar and one unit below, and a zero
 //! bar; the estimate at a zero window, at one second, at genesis and at
 //! saturation; the margin above, at and below a distance of one, at the
-//! 2.3-year weight and at five years, and from the block's own header across a
+//! 2.3-year weight and at five years, and from the final block's own header across a
 //! difficulty boundary; the effective clock with 10 rows and with 11, the bar
-//! on the caller-clock mark and on the chain time; the fork gate at the block,
+//! on the caller-clock mark and on the chain time; the fork gate at the final block,
 //! above it, on a stored fork and on a fork of a fork; the retention of a
-//! dead fork and of a fork above the block; and coinbase retention across a
+//! dead fork and of a fork above the final block; and coinbase retention across a
 //! move.
 //!
 //! The generated history model and the Bitcoin state machine live in
@@ -176,7 +176,7 @@ fn grow_at(core: &Core, count: usize, now: u64, tag: u32) -> Vec<BitcoinHeader> 
     run
 }
 
-/// Submit `count` headers above the tip with no clock: the block never moves.
+/// Submit `count` headers above the tip with no clock: the final block never moves.
 ///
 /// This drives the low-level action from a clocked core so a scenario can build
 /// a chain before an explicit advance. The public clockless path is the
@@ -192,7 +192,7 @@ fn grow_clockless(core: &Core, count: usize, tag: u32) -> Vec<BitcoinHeader> {
 /// Apply the trusted advance.
 fn trust(core: &Core) -> BtcFinalBlock {
     match core.apply(Action::TrustBestChain).expect("apply") {
-        Outcome::FinalMarkTrusted(block) => block,
+        Outcome::FinalBlockTrusted(block) => block,
         other => panic!("unexpected outcome {other:?}"),
     }
 }
@@ -245,7 +245,7 @@ fn reopened(core: Core, checkpoints: &[(u64, BitcoinHeader)]) -> Result<Core, Er
 ///
 /// Scenarios: Read, Fresh store, Block time. The height, hash and header time
 /// agree with the trusted checkpoint, and the convenience readers agree with
-/// the block.
+/// the final block.
 #[test]
 fn fin_00_the_block_is_a_stored_identity() {
     let core = core_at_depth(100);
@@ -269,7 +269,7 @@ fn fin_00_the_block_is_a_stored_identity() {
     );
 }
 
-/// FIN-00: a reopen with the same checkpoint set keeps the block.
+/// FIN-00: a reopen with the same checkpoint set keeps the final block.
 ///
 /// Scenario: Reopen. The open compares the set but writes no new block.
 #[test]
@@ -280,14 +280,14 @@ fn fin_00_a_reopen_keeps_the_block() {
     assert_eq!(final_block(&again), block);
 }
 
-/// FIN-00: a target at the block does not move it.
+/// FIN-00: a target at the final block does not move it.
 ///
-/// Scenario: Target at the block (FIN-03). The FIN-00 lower-target case is
+/// Scenario: Target at the final block (FIN-03). The FIN-00 lower-target case is
 /// covered by `fin_03_a_target_below_the_block_does_not_move_it`.
 #[test]
 fn fin_00_a_target_at_the_block_does_not_move_the_block() {
-    // A zero bar, so only the target can hold the block. The tip is exactly the
-    // depth above the block: the target is the block itself.
+    // A zero bar, so only the target can hold the final block. The tip is exactly the
+    // depth above the final block: the target is the final block itself.
     let core = zero_bar_core(100);
     grow_at(&core, 100, clock_after(100), 1);
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT);
@@ -295,7 +295,7 @@ fn fin_00_a_target_at_the_block_does_not_move_the_block() {
 
 /// FIN-00: a move keeps every canonical header row.
 ///
-/// Scenarios: Canonical rows stay, The block is stored (FIN-00). The coinbase
+/// Scenarios: Canonical rows stay, The final block is stored (FIN-00). The coinbase
 /// half of the row-retention rule is in `fin_05_a_coinbase_survives_the_move`.
 #[test]
 fn fin_00_a_move_keeps_the_canonical_rows() {
@@ -303,7 +303,7 @@ fn fin_00_a_move_keeps_the_canonical_rows() {
     grow_at(&core, 10, clock_after(10), 1);
     let block = final_block(&core);
     assert_eq!(block.height, CHECKPOINT_HEIGHT + 8);
-    // Scenario: The block is stored
+    // Scenario: The final block is stored
     assert_eq!(
         core.header_at(block.height)
             .expect("read")
@@ -324,7 +324,7 @@ fn fin_00_a_move_keeps_the_canonical_rows() {
 
 /// FIN-01: a checkpoint above the best-fork tip is ignored.
 ///
-/// Scenario: Checkpoint above the best-fork tip. The block stays, the floor
+/// Scenario: Checkpoint above the best-fork tip. The final block stays, the latest checkpoint
 /// stays, and the entry is never adopted as a stored header.
 #[test]
 fn fin_01_a_checkpoint_above_the_tip_is_ignored() {
@@ -383,7 +383,7 @@ fn fin_02_a_new_fork_at_the_block_is_refused() {
     grow_at(&core, 10, clock_after(10), 1);
     let block = final_block(&core);
 
-    // A sibling of the block, at the block's height.
+    // A sibling of the final block, at the final block's height.
     let sibling = mine(
         canonical(&core, block.height - 1).block_hash(),
         CHECKPOINT_TIME + 100,
@@ -405,10 +405,10 @@ fn fin_02_a_new_fork_at_the_block_is_refused() {
     );
 }
 
-/// FIN-02: a new fork below the block is refused.
+/// FIN-02: a new fork below the final block is refused.
 ///
-/// Scenario: New fork below the block, above the checkpoint floor. The error
-/// names the forkpoint and the block.
+/// Scenario: New fork below the final block, above the latest checkpoint. The error
+/// names the forkpoint and the final block.
 #[test]
 fn fin_02_a_new_fork_below_the_block_is_refused() {
     let core = zero_bar_core(2);
@@ -428,9 +428,9 @@ fn fin_02_a_new_fork_below_the_block_is_refused() {
     );
 }
 
-/// FIN-02: a fork at the block's height plus one is accepted.
+/// FIN-02: a fork at the final block's height plus one is accepted.
 ///
-/// Scenario: New fork one above the block. Its parent chain carries the block,
+/// Scenario: New fork one above the final block. Its parent chain carries the final block,
 /// so the gate passes.
 #[test]
 fn fin_02_a_fork_one_above_the_block_is_accepted() {
@@ -438,7 +438,7 @@ fn fin_02_a_fork_one_above_the_block_is_accepted() {
     grow_at(&core, 10, clock_after(10), 1);
     let block = final_block(&core);
 
-    // A sibling of the block, with the block on its parent chain.
+    // A sibling of the final block, with the final block on its parent chain.
     let sibling = mine(
         canonical(&core, block.height).block_hash(),
         CHECKPOINT_TIME + 100,
@@ -449,7 +449,7 @@ fn fin_02_a_fork_one_above_the_block_is_accepted() {
     assert!(core.locate(&sibling.block_hash()).expect("read").is_some());
 }
 
-/// FIN-02: an equal-work tip that misses the block is refused.
+/// FIN-02: an equal-work tip that misses the final block is refused.
 ///
 /// This strengthens the new-fork cases: extending the tie would make it
 /// strictly heavier than the best fork, but its chain does not contain the
@@ -472,7 +472,7 @@ fn fin_02_a_tied_tip_below_the_block_is_refused() {
         "the branch must tie the best fork"
     );
 
-    // The block sits on the trunk, not on the equal-work fork.
+    // The final block sits on the trunk, not on the equal-work fork.
     let block_height = CHECKPOINT_HEIGHT + 8;
     let block_hash = history
         .chain_block(0, block_height)
@@ -485,7 +485,7 @@ fn fin_02_a_tied_tip_below_the_block_is_refused() {
     let before = stored_rows(&core);
 
     // Extending the fork's tip would be strictly heavier than the trunk, but
-    // the fork's chain does not contain the block.
+    // the fork's chain does not contain the final block.
     let tip = *fork.last().expect("a fork row");
     let extension = mine(tip.block_hash(), tip.time + 1, 40);
     let err = expect_err(&core, &[extension], None);
@@ -502,7 +502,7 @@ fn fin_02_a_tied_tip_below_the_block_is_refused() {
     assert_eq!(core.state().expect("state").best_fork, Some(0));
 }
 
-/// FIN-02: the canonical chain extends past the block.
+/// FIN-02: the canonical chain extends past the final block.
 ///
 /// Scenario: Canonical chain extends. The canonical forkpoint is below the
 /// block, so an ordinary extension of its tip passes the gate and creates no
@@ -521,9 +521,9 @@ fn fin_02_the_canonical_chain_extends() {
     assert_eq!(core.state().expect("state").forks.len(), 1);
 }
 
-/// FIN-02: a stored fork that contains the block extends normally.
+/// FIN-02: a stored fork that contains the final block extends normally.
 ///
-/// Scenario: Stored fork contains the block. Both the first run and a later
+/// Scenario: Stored fork contains the final block. Both the first run and a later
 /// extension pass the gate.
 #[test]
 fn fin_02_a_stored_fork_that_contains_the_block_extends() {
@@ -531,7 +531,7 @@ fn fin_02_a_stored_fork_that_contains_the_block_extends() {
     grow_at(&core, 10, clock_after(10), 1);
     let block = final_block(&core);
 
-    // Fork from a height above the block: the fork contains it.
+    // Fork from a height above the final block: the fork contains it.
     let fork = extend(&canonical(&core, block.height + 1), 3, 80);
     let accepted = expect_accepted(&core, &fork, None);
     assert_eq!(accepted, 3);
@@ -541,10 +541,10 @@ fn fin_02_a_stored_fork_that_contains_the_block_extends() {
     assert_eq!(accepted, 2);
 }
 
-/// FIN-02: a fork of a fork above the block extends.
+/// FIN-02: a fork of a fork above the final block extends.
 ///
-/// Scenario: Fork of a fork above the block. The gate walks the parent chain,
-/// so the grandchild still sees the block.
+/// Scenario: Fork of a fork above the final block. The gate walks the parent chain,
+/// so the grandchild still sees the final block.
 #[test]
 fn fin_02_a_fork_of_a_fork_above_the_block_extends() {
     let core = zero_bar_core(2);
@@ -553,7 +553,7 @@ fn fin_02_a_fork_of_a_fork_above_the_block_extends() {
 
     // A fork from the canonical tip, then a sibling of the fork's second row:
     // a fork of a fork. The gate walks the parent chain, so both forks contain
-    // the block at the block's height.
+    // the final block at the final block's height.
     let fork = extend(&canonical(&core, block.height + 2), 2, 60);
     expect_accepted(&core, &fork, None);
     let of_fork = mine(fork[0].block_hash(), fork[0].time + 2, 71);
@@ -565,10 +565,10 @@ fn fin_02_a_fork_of_a_fork_above_the_block_extends() {
     );
 }
 
-/// FIN-02: extending a stored fork below the block is refused.
+/// FIN-02: extending a stored fork below the final block is refused.
 ///
-/// Scenario: Stored fork below the block. The dead fork stays stored after the
-/// advance; a sibling of its root is below the block at its forkpoint and is
+/// Scenario: Stored fork below the final block. The dead fork stays stored after the
+/// advance; a sibling of its root is below the final block at its forkpoint and is
 /// refused.
 #[test]
 fn fin_02_a_stored_fork_below_the_block_is_refused() {
@@ -588,7 +588,7 @@ fn fin_02_a_stored_fork_below_the_block_is_refused() {
     let block = final_block(&core);
     assert!(
         block.height > CHECKPOINT_HEIGHT + 3,
-        "the block is above the dead fork's tip"
+        "the final block is above the dead fork's tip"
     );
 
     assert!(
@@ -596,7 +596,7 @@ fn fin_02_a_stored_fork_below_the_block_is_refused() {
         "the dead fork stays stored"
     );
 
-    // A sibling of a dead-fork row: its parent is below the block.
+    // A sibling of a dead-fork row: its parent is below the final block.
     let sibling = mine(root[2].block_hash(), root[2].time + 1, 55);
     let err = expect_err(&core, &[sibling], None);
     assert!(
@@ -605,13 +605,13 @@ fn fin_02_a_stored_fork_below_the_block_is_refused() {
     );
 }
 
-/// FIN-02: the checkpoint floor is checked before the finality gate.
+/// FIN-02: the latest checkpoint is checked before the finality gate.
 ///
-/// Scenario: Checkpoint floor precedence. The forkpoint is below the floor,
+/// Scenario: Checkpoint latest precedence. The forkpoint is below the latest checkpoint,
 /// so the error is `ForkBelowCheckpoint`, not `ForkBelowFinalized`.
 #[test]
-fn fin_02_the_checkpoint_floor_wins() {
-    // Two entries: the first is a stored row below the floor.
+fn fin_02_the_latest_checkpoint_wins() {
+    // Two entries: the first is a stored row below the latest checkpoint.
     let core = mainnet_zero_bar_core(
         &[
             (CHECKPOINT_HEIGHT, checkpoint()),
@@ -622,7 +622,7 @@ fn fin_02_the_checkpoint_floor_wins() {
         ],
         2,
     );
-    // A sibling of the lower entry: its forkpoint is below the floor.
+    // A sibling of the lower entry: its forkpoint is below the latest checkpoint.
     let below = mine(checkpoint().block_hash(), CHECKPOINT_TIME + 500, 99);
     let err = expect_err(&core, &[below], None);
     assert!(
@@ -636,7 +636,7 @@ fn fin_02_the_checkpoint_floor_wins() {
 //
 // The at-the-depth target is observable through the automatic advance:
 // `fin_10_one_above_the_depth_advances` uses depth 100 with a tip 101 above
-// the block, so the target is the block one above the old mark.
+// the final block, so the target is the final block one above the old final block.
 
 /// FIN-03: depth zero names the tip.
 ///
@@ -649,7 +649,7 @@ fn fin_03_the_depth_names_the_target() {
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 10);
 }
 
-/// FIN-03: depth 50 names the block 50 below the tip.
+/// FIN-03: depth 50 names the final block 50 below the tip.
 ///
 /// Scenario: Depth below the coinbase maturity. The configured depth is used
 /// even when it is below `COINBASE_MATURITY`.
@@ -662,21 +662,21 @@ fn fin_03_a_depth_below_the_coinbase_maturity() {
 
 /// FIN-03: a depth above the chain saturates at the first stored height.
 ///
-/// Scenario: Saturation. Fewer blocks than the depth leaves the block at the
+/// Scenario: Saturation. Fewer blocks than the depth leaves the final block at the
 /// checkpoint.
 #[test]
 fn fin_03_the_target_saturates_at_the_first_stored_height() {
     let core = zero_bar_core(COINBASE_MATURITY);
     // Fewer blocks than the depth: the target is the first stored height,
-    // which is the block itself.
+    // which is the final block itself.
     grow_at(&core, 5, clock_after(5), 1);
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT);
 }
 
-/// FIN-03: a target below the block does not move it.
+/// FIN-03: a target below the final block does not move it.
 ///
-/// Scenario: Lower target (FIN-00), Target below the block (FIN-03). A tip 99
-/// above the block with depth 100 names a height below the block. The
+/// Scenario: Lower target (FIN-00), Target below the final block (FIN-03). A tip 99
+/// above the final block with depth 100 names a height below the final block. The
 /// at-the-block case is in
 /// `fin_00_a_target_at_the_block_does_not_move_the_block`.
 #[test]
@@ -691,7 +691,7 @@ fn fin_03_a_target_below_the_block_does_not_move_it() {
 /// FIN-04: the trusted call advances without the bar.
 ///
 /// Scenarios: Advance (FIN-04), Idempotent (FIN-05). The fixture's bar is far
-/// above the synthetic chain, so only the trusted call can move the block; a
+/// above the synthetic chain, so only the trusted call can move the final block; a
 /// second call at the same tip is a no-op.
 #[test]
 fn fin_04_the_trusted_call_advances_without_the_bar() {
@@ -713,7 +713,7 @@ fn fin_04_the_trusted_call_advances_without_the_bar() {
 
 /// FIN-04: the trusted call needs no clock and does nothing below the depth.
 ///
-/// Scenarios: Target at or below the block, No clock. A depth larger than the
+/// Scenarios: Target at or below the final block, No clock. A depth larger than the
 /// chain saturates at the checkpoint and returns it.
 #[test]
 fn fin_04_the_trusted_call_takes_no_clock() {
@@ -725,8 +725,8 @@ fn fin_04_the_trusted_call_takes_no_clock() {
 
 /// FIN-04: the trusted call keeps a block when the tip is below the depth.
 ///
-/// Scenario: Target at or below the block. A 90-block tip with depth 100
-/// saturates at the checkpoint, so the call returns the block.
+/// Scenario: Target at or below the final block. A 90-block tip with depth 100
+/// saturates at the checkpoint, so the call returns the final block.
 #[test]
 fn fin_04_the_trusted_call_keeps_a_block_below_the_depth() {
     let core = zero_bar_core(100);
@@ -751,7 +751,7 @@ fn fin_04_the_trusted_call_works_on_testnet() {
 /// FIN-05: a move keeps a dead fork in place.
 ///
 /// The advance no longer trims stored forks. A branch whose chain excludes the
-/// mark stays stored but the fork gate refuses to extend it.
+/// final block stays stored but the fork gate refuses to extend it.
 #[test]
 fn fin_05_a_move_keeps_a_dead_fork() {
     let core = zero_bar_core(2);
@@ -761,7 +761,7 @@ fn fin_05_a_move_keeps_a_dead_fork() {
     expect_accepted(&core, &fork, None);
     assert!(core.locate(&fork[0].block_hash()).expect("read").is_some());
 
-    // One more canonical block at a clock: the tip is +11 and the block +9.
+    // One more canonical block at a clock: the tip is +11 and the final block +9.
     let more = extend(&canonical(&core, CHECKPOINT_HEIGHT + 10), 1, 1);
     expect_accepted(&core, &more, Some(clock_after(11)));
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 9);
@@ -774,11 +774,11 @@ fn fin_05_a_move_keeps_a_dead_fork() {
     // The fork stays in the tree.
     assert_eq!(core.state().expect("state").forks.len(), 2);
 
-    // Extending it is refused because its chain excludes the mark.
+    // Extending it is refused because its chain excludes the final block.
     let dead_child = mine(fork[4].block_hash(), fork[4].time + 1, 31);
     let err = core
         .submit_bitcoin_headers(&[dead_child], clock_after(12))
-        .expect_err("a dead fork below the mark must not extend");
+        .expect_err("a dead fork below the final block must not extend");
     assert!(
         matches!(err, Error::ForkBelowFinalized { .. }),
         "got {err:?}"
@@ -790,26 +790,26 @@ fn fin_05_a_move_keeps_a_dead_fork() {
     }
 }
 
-/// FIN-05: a fork above the block survives the move.
+/// FIN-05: a fork above the final block survives the move.
 ///
-/// Scenario: Fork above the block stays. The fork's chain contains the block.
+/// Scenario: Fork above the final block stays. The fork's chain contains the final block.
 #[test]
 fn fin_05_a_fork_above_the_block_survives() {
     let core = zero_bar_core(2);
     grow_clockless(&core, 10, 1);
-    // A fork above the block: it starts at height +10, so its parent chain
+    // A fork above the final block: it starts at height +10, so its parent chain
     // runs through the canonical height +9.
     let fork = extend(&canonical(&core, CHECKPOINT_HEIGHT + 9), 2, 50);
     expect_accepted(&core, &fork, None);
 
-    // One more canonical block at a clock moves the block from +8 to +9, which
-    // is still below the fork. Its chain contains the block, so it stays.
+    // One more canonical block at a clock moves the final block from +8 to +9, which
+    // is still below the fork. Its chain contains the final block, so it stays.
     let more = extend(&canonical(&core, CHECKPOINT_HEIGHT + 10), 1, 1);
     expect_accepted(&core, &more, Some(clock_after(11)));
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 9);
     assert!(
         core.locate(&fork[0].block_hash()).expect("read").is_some(),
-        "the fork above the block was removed"
+        "the fork above the final block was removed"
     );
     assert!(core.locate(&fork[1].block_hash()).expect("read").is_some());
 }
@@ -831,21 +831,21 @@ fn fin_05_a_coinbase_survives_the_move() {
     assert!(final_block(&core).height > CHECKPOINT_HEIGHT);
     assert!(
         core.coinbase_at(CHECKPOINT_HEIGHT).expect("read").is_some(),
-        "the block move dropped the coinbase row"
+        "the final block move dropped the coinbase row"
     );
 }
 
 /// FIN-05: a second advance at the same tip is a no-op.
 ///
-/// Scenario: Idempotent. A losing child of the block is accepted, but it does
-/// not move the best tip, so the target is unchanged and the block stays.
+/// Scenario: Idempotent. A losing child of the final block is accepted, but it does
+/// not move the best tip, so the target is unchanged and the final block stays.
 #[test]
 fn fin_05_a_second_advance_at_the_same_tip_is_a_no_op() {
     let core = zero_bar_core(2);
     grow_at(&core, 10, clock_after(10), 1);
     let block = final_block(&core);
 
-    // A child of the block at height +9: it contains the block, but the best
+    // A child of the final block at height +9: it contains the final block, but the best
     // tip is +10, so the fork stays lighter.
     let parent = canonical(&core, CHECKPOINT_HEIGHT + 8);
     let fork = mine(parent.block_hash(), parent.time + 1, 2);
@@ -862,10 +862,10 @@ fn fin_05_a_second_advance_at_the_same_tip_is_a_no_op() {
 
 /// FIN-05: a bar failure keeps the canonical coinbase row.
 ///
-/// Scenarios: Failure keeps the block and the rows (FIN-05, FIN-10), Bar
+/// Scenarios: Failure keeps the final block and the rows (FIN-05, FIN-10), Bar
 /// failure (FIN-09). The fixture scales the mainnet bar to `BAR_SCALE`, far
-/// above a synthetic chain, so the block stays; the submission still stores
-/// its headers and raises the mark.
+/// above a synthetic chain, so the final block stays; the submission still stores
+/// its headers and raises the final block.
 #[test]
 fn fin_05_a_bar_failure_keeps_the_coinbase_row() {
     let (genesis, coinbase, proof) = coinbase_fixture(BlockHash::all_zeros(), CHECKPOINT_TIME);
@@ -883,7 +883,7 @@ fn fin_05_a_bar_failure_keeps_the_coinbase_row() {
 
     grow_at(&core, 10, clock_after(10), 1);
 
-    // Scenario: Failure keeps the block and the rows
+    // Scenario: Failure keeps the final block and the rows
     assert_eq!(final_block(&core), before);
     assert!(
         core.coinbase_at(CHECKPOINT_HEIGHT).expect("read").is_some(),
@@ -902,7 +902,7 @@ fn fin_05_a_bar_failure_keeps_the_coinbase_row() {
 /// FIN-06: received work equal to the bar passes.
 ///
 /// Scenario: Received equals the bar. The bar uses the work from the old block
-/// to the tip; the block's own work is excluded.
+/// to the tip; the final block's own work is excluded.
 #[test]
 fn fin_06_received_at_the_bar_passes() {
     let count = 10u64;
@@ -916,7 +916,7 @@ fn fin_06_received_at_the_bar_passes() {
 
 /// FIN-06: received work one unit below the bar fails.
 ///
-/// Scenario: Received one below the bar. The block stays; the headers that
+/// Scenario: Received one below the bar. The final block stays; the headers that
 /// were submitted stay stored.
 #[test]
 fn fin_06_received_one_below_the_bar_fails() {
@@ -925,7 +925,7 @@ fn fin_06_received_one_below_the_bar_fails() {
     let wanted = count * block_work_u64() + 1;
     let core = core_at_depth_with(2, scale_for(now, wanted));
     grow_at(&core, count as usize, now, 1);
-    // One unit above the received work: the block stays.
+    // One unit above the received work: the final block stays.
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT);
 }
 
@@ -967,13 +967,13 @@ fn fin_06_the_testnet_bar_is_zero() {
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 8);
 }
 
-/// FIN-06/FIN-07: a clockless far-future timestamp on the block that becomes
+/// FIN-06/FIN-07: a clockless far-future timestamp on the final block that becomes
 /// the final block must not zero the next bar.
 ///
 /// A clockless submission skips HDR-08, so it can put a far-future timestamp on
-/// the block at the depth target. The first advance is anchored at the real
+/// the final block at the depth target. The first advance is anchored at the real
 /// checkpoint and passes the bar; the next advance must not treat the future
-/// mark as a zero window. A clock before the mark fails closed.
+/// final block as a zero window. A clock before the final block fails closed.
 #[test]
 fn fin_06_a_future_mark_does_not_zero_the_bar() {
     let anchor = checkpoint();
@@ -1005,13 +1005,13 @@ fn fin_06_a_future_mark_does_not_zero_the_bar() {
 
     let trigger = mine(prev.block_hash(), CHECKPOINT_TIME + 302, 9_000);
     expect_accepted(&core, &[trigger], Some(first_now));
-    let mark = final_block(&core);
-    assert_eq!(mark.height, CHECKPOINT_HEIGHT + 202);
-    assert_eq!(mark.time, u64::from(future));
+    let block = final_block(&core);
+    assert_eq!(block.height, CHECKPOINT_HEIGHT + 202);
+    assert_eq!(block.time, u64::from(future));
 
     // The attacker takes 1_700 s to mine 100 more blocks. The real-time bar
-    // (from the mark's intended time to now) is far above the 400 work units
-    // the chain carries. The future mark must not turn that into a zero bar.
+    // (from the final block's intended time to now) is far above the 400 work units
+    // the chain carries. The future final block must not turn that into a zero bar.
     let second_now = u64::from(anchor.time) + 2_001;
     let mut second = Vec::new();
     let mut prev = trigger;
@@ -1029,7 +1029,7 @@ fn fin_06_a_future_mark_does_not_zero_the_bar() {
     assert_eq!(
         final_block(&core).height,
         CHECKPOINT_HEIGHT + 202,
-        "a future mark must not zero the next bar"
+        "a future final block must not zero the next bar"
     );
 }
 
@@ -1037,7 +1037,7 @@ fn fin_06_a_future_mark_does_not_zero_the_bar() {
 
 /// FIN-07: the estimate's zero, one-second, genesis and saturation edges.
 ///
-/// Scenarios: Zero window, One second from the block, Genesis block,
+/// Scenarios: Zero window, One second from the final block, Genesis block,
 /// Saturation. The genesis guard runs before the zero-window rule, so a
 /// genesis block fails closed even at a zero window.
 #[test]
@@ -1047,7 +1047,7 @@ fn fin_07_the_estimate_edges() {
 
     // Scenario: Zero window
     assert_eq!(estimated_work(t0, genesis, t0), U256::ZERO);
-    // Scenario: One second from the block
+    // Scenario: One second from the final block
     assert!(estimated_work(t0, genesis, t0 + 1) > U256::ZERO);
     // Scenario: Saturation
     assert_eq!(estimated_work(t0, genesis, u64::MAX), U256::MAX);
@@ -1143,14 +1143,14 @@ fn fin_08_the_weight_falls_with_the_age() {
 /// FIN-08: the distance comes from the final block's stored header.
 ///
 /// Scenario: The distance comes from the final block. The best chain crosses a
-/// difficulty boundary above the block; a bar built from the tip's harder
-/// target would sit higher and hold the block.
+/// difficulty boundary above the final block; a bar built from the tip's harder
+/// target would sit higher and hold the final block.
 #[test]
 fn fin_08_the_distance_comes_from_the_final_block() {
     // The best chain crosses a difficulty boundary above the final block, so
-    // the tip's target is four times harder than the block's. The bar must
-    // still read the block's stored header: a bar built from the tip would sit
-    // about three times higher and would hold the block.
+    // the tip's target is four times harder than the final block's. The bar must
+    // still read the final block's stored header: a bar built from the tip would sit
+    // about three times higher and would hold the final block.
     let count = DIFFICULTY_PERIOD as usize;
     let now = CHECKPOINT_TIME as u64 + 366 * 86_400;
     let mut run = extend(&checkpoint(), count - 1, 1);
@@ -1178,7 +1178,7 @@ fn fin_08_the_distance_comes_from_the_final_block() {
     let core = core_at_depth_with(100, scale_for(now, received));
     let accepted = expect_accepted(&core, &run, Some(now));
     assert_eq!(accepted, count);
-    // The tip is four times harder, and the bar is the block's, so it passes.
+    // The tip is four times harder, and the bar is the final block's, so it passes.
     assert_eq!(
         final_block(&core).height,
         CHECKPOINT_HEIGHT + count as u64 - 100
@@ -1199,22 +1199,22 @@ fn fin_09_a_fresh_store_has_no_mark() {
 /// FIN-09: a no-op and a refusal leave the caller-clock mark alone.
 ///
 /// Scenario: No-op. A clocked duplicate returns zero accepted; a clocked
-/// refusal below the block returns `ForkBelowFinalized`. Neither changes the
-/// stored mark.
+/// refusal below the final block returns `ForkBelowFinalized`. Neither changes the
+/// stored final block.
 #[test]
-fn fin_09_a_noop_or_refusal_does_not_move_the_mark() {
+fn fin_09_a_noop_or_refusal_does_not_move_the_final_block() {
     let core = zero_bar_core(2);
     let now = clock_after(10);
     let run = grow_at(&core, 10, now, 1);
-    let mark = core.state().expect("state").caller_clock_mark;
-    assert_eq!(mark, Some(now));
+    let clock_mark = core.state().expect("state").caller_clock_mark;
+    assert_eq!(clock_mark, Some(now));
 
     // Scenario: No-op
     let last = *run.last().expect("a header");
     assert_eq!(expect_accepted(&core, &[last], Some(now + 1_000)), 0);
-    assert_eq!(core.state().expect("state").caller_clock_mark, mark);
+    assert_eq!(core.state().expect("state").caller_clock_mark, clock_mark);
 
-    // A sibling of the final block misses the block and is refused before the
+    // A sibling of the final block misses the final block and is refused before the
     // clock can be stored.
     let block = final_block(&core);
     let sibling = mine(
@@ -1227,13 +1227,13 @@ fn fin_09_a_noop_or_refusal_does_not_move_the_mark() {
         matches!(err, Error::ForkBelowFinalized { .. }),
         "got {err:?}"
     );
-    assert_eq!(core.state().expect("state").caller_clock_mark, mark);
+    assert_eq!(core.state().expect("state").caller_clock_mark, clock_mark);
 }
 
-/// FIN-09: a forward caller clock raises the mark.
+/// FIN-09: a forward caller clock raises the final block.
 ///
-/// Scenarios: Forward clock, Target at or below the block. The depth is larger
-/// than the chain, so the block does not move, but the mark still rises.
+/// Scenarios: Forward clock, Target at or below the final block. The depth is larger
+/// than the chain, so the final block does not move, but the final block still rises.
 #[test]
 fn fin_09_a_forward_clock_raises_the_caller_clock_mark() {
     let core = zero_bar_core(100);
@@ -1242,7 +1242,7 @@ fn fin_09_a_forward_clock_raises_the_caller_clock_mark() {
     assert_eq!(core.state().expect("state").caller_clock_mark, Some(now));
 }
 
-/// FIN-09: a later forward clock raises the mark again.
+/// FIN-09: a later forward clock raises the final block again.
 ///
 /// Scenario: Later forward clock. A guard that keeps only the first clock, or
 /// only an equal one, fails here.
@@ -1253,16 +1253,16 @@ fn fin_09_a_later_forward_clock_raises_the_caller_clock_mark() {
     grow_at(&core, 5, first, 1);
     assert_eq!(core.state().expect("state").caller_clock_mark, Some(first));
 
-    // A second clock, later than the first, must raise the mark again. A guard
+    // A second clock, later than the first, must raise the final block again. A guard
     // that only accepts the first clock, or only an equal one, fails here.
     let second = first + 1_000;
     grow_at(&core, 1, second, 2);
     assert_eq!(core.state().expect("state").caller_clock_mark, Some(second));
 }
 
-/// FIN-09: a backward clock does not lower the mark.
+/// FIN-09: a backward clock does not lower the final block.
 ///
-/// Scenario: Backward clock. The stored high-water mark holds.
+/// Scenario: Backward clock. The stored high-water value holds.
 #[test]
 fn fin_09_a_backward_clock_does_not_lower_it() {
     let core = zero_bar_core(100);
@@ -1273,23 +1273,23 @@ fn fin_09_a_backward_clock_does_not_lower_it() {
         .expect("state")
         .caller_clock_mark
         .expect("a clock");
-    // A clock far below the stored mark: the mark holds.
+    // A clock far below the stored final block: the final block holds.
     grow_at(&core, 1, CHECKPOINT_TIME as u64, 2);
     assert_eq!(core.state().expect("state").caller_clock_mark, Some(high));
 }
 
 /// FIN-09: the chain time is the median of the 11-row window.
 ///
-/// Scenario: Chain time floor. The bar is exact at the median and too high at
+/// Scenario: Chain time lower bound. The bar is exact at the median and too high at
 /// the tip time, so only the median can pass; the median is not stored as the
-/// mark.
+/// caller-clock value.
 #[test]
 fn fin_09_the_chain_time_is_the_median_of_the_window() {
     // Eleven rows make the chain time the sixth smallest of the last eleven
     // header times. The bar sits exactly at the received work when read at
-    // that median, so the block advances only if the median is used. It is
+    // that median, so the final block advances only if the median is used. It is
     // also above the received work when read at the tip time, so a bar built
-    // from the tip would hold the block.
+    // from the tip would hold the final block.
     let anchor = checkpoint();
     let count = crate::MEDIAN_TIME_PAST;
     let median_time = CHECKPOINT_TIME as u64 + count as u64 / 2 + 1;
@@ -1312,20 +1312,20 @@ fn fin_09_the_chain_time_is_the_median_of_the_window() {
     grow_at(&core, count, CHECKPOINT_TIME as u64, 1);
 
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 9);
-    // The chain time floors the bar; it does not become the stored mark.
+    // The chain time latests the bar; it does not become the stored final block.
     assert_eq!(
         core.state().expect("state").caller_clock_mark,
         Some(CHECKPOINT_TIME as u64)
     );
 }
 
-/// FIN-09: a backward clock keeps the bar on the stored mark.
+/// FIN-09: a backward clock keeps the bar on the stored final block.
 ///
 /// Scenario: Backward clock. The raw clock would pass, but the advance uses
-/// the greater stored mark, so the block stays.
+/// the greater stored final block, so the final block stays.
 #[test]
 fn fin_09_a_backward_clock_keeps_the_bar_on_the_caller_clock_mark() {
-    // Step one raises the caller-clock mark without moving the block: the bar
+    // Step one raises the caller-clock mark without moving the final block: the bar
     // sits one unit above the five blocks that arrive.
     let anchor = checkpoint();
     let first_now = CHECKPOINT_TIME as u64 + 1_000;
@@ -1340,7 +1340,7 @@ fn fin_09_a_backward_clock_keeps_the_bar_on_the_caller_clock_mark() {
     );
 
     // A backward clock: the six blocks that arrive would clear a bar read at
-    // the raw clock. The stored mark must decide, so the block stays.
+    // the raw clock. The stored final block must decide, so the final block stays.
     grow_at(&core, 1, CHECKPOINT_TIME as u64 + 10, 3);
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT);
     assert_eq!(
@@ -1352,10 +1352,10 @@ fn fin_09_a_backward_clock_keeps_the_bar_on_the_caller_clock_mark() {
 /// FIN-09: a short chain uses the tip time for the chain time.
 ///
 /// Scenario: Missing row in the window. Five rows are fewer than 11, so the
-/// chain time is the tip's own time; it floors the bar but is not stored.
+/// chain time is the tip's own time; it latests the bar but is not stored.
 #[test]
-fn fin_09_the_chain_time_floors_the_bar_on_a_short_chain() {
-    // The caller's clock is the block's own time, so a bar built from it would
+fn fin_09_the_chain_time_latests_the_bar_on_a_short_chain() {
+    // The caller's clock is the final block's own time, so a bar built from it would
     // be zero. Five rows are fewer than the 11-row window, so the chain time
     // is the tip's own time, five seconds later, and the bar must use it.
     let anchor = checkpoint();
@@ -1364,7 +1364,7 @@ fn fin_09_the_chain_time_floors_the_bar_on_a_short_chain() {
     let core = core_at_depth_with(2, scale_for_header(&anchor, tip_time, wanted));
     grow_at(&core, 5, CHECKPOINT_TIME as u64, 1);
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT);
-    // The chain time floored the bar, but only the caller's clock is stored.
+    // The chain time latested the bar, but only the caller's clock is stored.
     assert_eq!(
         core.state().expect("state").caller_clock_mark,
         Some(CHECKPOINT_TIME as u64)
@@ -1373,7 +1373,7 @@ fn fin_09_the_chain_time_floors_the_bar_on_a_short_chain() {
 
 /// FIN-09: the trusted call does not change the caller-clock mark.
 ///
-/// Scenario: Trusted call. The call advances the block but leaves the mark.
+/// Scenario: Trusted call. The call advances the final block but leaves the final block.
 #[test]
 fn fin_09_the_trusted_call_leaves_the_clock_alone() {
     let core = zero_bar_core(2);
@@ -1401,7 +1401,7 @@ fn fin_10_one_above_the_depth_advances() {
 
 /// FIN-10: a tip exactly at the depth does not advance.
 ///
-/// Scenario: At the depth. The target is the block itself.
+/// Scenario: At the depth. The target is the final block itself.
 #[test]
 fn fin_10_at_the_depth_does_not_advance() {
     let core = zero_bar_core(COINBASE_MATURITY);
@@ -1420,10 +1420,10 @@ fn fin_10_a_long_chain_advances_to_the_depth_target() {
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 100);
 }
 
-/// FIN-10: a clockless submission does not advance the block.
+/// FIN-10: a clockless submission does not advance the final block.
 ///
 /// Scenario: No clock. The clockless type has no clock to give, so a batch
-/// above the depth target leaves the block alone. The explicit trusted call can
+/// above the depth target leaves the final block alone. The explicit trusted call can
 /// still advance it.
 #[test]
 fn fin_10_no_clock_does_not_advance() {
@@ -1452,11 +1452,11 @@ fn fin_10_no_clock_does_not_advance() {
     assert_eq!(advanced.height, CHECKPOINT_HEIGHT + 8);
 }
 
-/// FIN-10: a bar failure keeps the block and the submitted rows.
+/// FIN-10: a bar failure keeps the final block and the submitted rows.
 ///
 /// Scenarios: Work short, Failure keeps the rows (FIN-10), Bar failure
 /// (FIN-09). The received work is one unit below the bar; every header stays
-/// and the caller's clock still becomes the mark.
+/// and the caller's clock still becomes the final block.
 #[test]
 fn fin_10_a_short_chain_keeps_its_block() {
     let count = 10usize;
@@ -1466,7 +1466,7 @@ fn fin_10_a_short_chain_keeps_its_block() {
     let before = stored_rows(&core);
     grow_at(&core, count, now, 1);
 
-    // The block stays, and the submission kept every header it stored.
+    // The final block stays, and the submission kept every header it stored.
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT);
     let after = stored_rows(&core);
     assert_eq!(after.len(), before.len() + count);

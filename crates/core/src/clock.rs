@@ -18,7 +18,7 @@ pub enum ClockModeKind {
     /// run on a header submission.
     Clocked,
     /// No clock; a header submission skips HDR-08 and the automatic finality
-    /// advance. The explicit trusted call can still advance the mark.
+    /// advance. The explicit trusted call can still advance the final block.
     Clockless,
 }
 
@@ -56,7 +56,7 @@ pub trait ClockMode: sealed::Sealed {
 pub struct Clocked;
 
 /// A core with no clock: header submissions never run HDR-08 or the automatic
-/// finality advance. The explicit trusted call can still advance the mark.
+/// finality advance. The explicit trusted call can still advance the final block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Clockless;
 

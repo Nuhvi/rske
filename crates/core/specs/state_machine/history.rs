@@ -18,10 +18,10 @@ pub(super) const TIP_PERIOD: u64 = CHECKPOINT_HEIGHT / DIFFICULTY_PERIOD;
 /// One difficulty period at the target block spacing: about 14 days.
 pub(super) const PERIOD_SECONDS: u64 = DIFFICULTY_PERIOD * 600;
 
-/// The recent part of the floor distribution: about the last year.
+/// The recent part of the latest checkpoint distribution: about the last year.
 pub(super) const RECENT_PERIODS: u64 = 26;
 
-/// The historical part of the floor distribution: about the last ten years.
+/// The historical part of the latest checkpoint distribution: about the last ten years.
 pub(super) const LOOKBACK_PERIODS: u64 = 260;
 
 /// A header for a seeded history. It is deliberately not mined: history rows
@@ -60,7 +60,7 @@ fn fork_recipe_strategy() -> impl Strategy<Value = ForkRecipe> {
 
 #[derive(Clone, Debug)]
 struct HistoryRecipe {
-    floor_period: u64,
+    latest_period: u64,
     time_skew_days: i8,
     checkpoint_count: usize,
     trunk_len: usize,
@@ -69,16 +69,16 @@ struct HistoryRecipe {
     clock_offset: Option<u64>,
 }
 
-/// The generated floor period: mostly the last year, with a small tail back to
+/// The generated latest checkpoint period: mostly the last year, with a small tail back to
 /// ten years ago.
-fn floor_period_strategy() -> impl Strategy<Value = u64> {
+fn latest_period_strategy() -> impl Strategy<Value = u64> {
     prop_oneof![
         3 => (TIP_PERIOD - RECENT_PERIODS)..=TIP_PERIOD,
         1 => (TIP_PERIOD - LOOKBACK_PERIODS)..=(TIP_PERIOD - RECENT_PERIODS - 1),
     ]
 }
 
-/// `0` = floor, `100` = best tip, `1..99` = inside the best chain.
+/// `0` = latest, `100` = best tip, `1..99` = inside the best chain.
 fn final_fraction_strategy() -> impl Strategy<Value = u8> {
     prop_oneof![
         1 => Just(0u8),
@@ -101,11 +101,11 @@ fn checkpoint_time(period: u64, skew_days: i8) -> u32 {
 ///
 /// The recipe varies:
 ///
-/// - floor period: 3/4 in the last year, 1/4 back to about ten years ago;
-/// - the start period is the floor minus `checkpoint_count - 1`, so the
-///   highest checkpoint stays near the sampled floor;
+/// - latest checkpoint period: 3/4 in the last year, 1/4 back to about ten years ago;
+/// - the start period is the latest checkpoint minus `checkpoint_count - 1`, so the
+///   highest checkpoint stays near the sampled latest checkpoint;
 /// - checkpoint entries: `1..=3`;
-/// - dense base-trunk rows above the floor: `0..=20`;
+/// - dense base-trunk rows above the latest checkpoint: `0..=20`;
 /// - forks: `0..=4`, each with parent `0..=3`, divergence `0..=40`, length
 ///   `1..=12`, one of three targets and a 600–1200 second timestamp step;
 /// - a tie rival and a near-best rival copied from the best-chain suffix when
@@ -118,7 +118,7 @@ fn checkpoint_time(period: u64, skew_days: i8) -> u32 {
 /// 14 days, with one small skew per history.
 pub(super) fn history_strategy() -> impl Strategy<Value = History> {
     (
-        floor_period_strategy(),
+        latest_period_strategy(),
         -14i8..=14,
         1usize..=3,
         0usize..=20,
@@ -128,7 +128,7 @@ pub(super) fn history_strategy() -> impl Strategy<Value = History> {
     )
         .prop_map(
             |(
-                floor_period,
+                latest_period,
                 time_skew_days,
                 checkpoint_count,
                 trunk_len,
@@ -136,7 +136,7 @@ pub(super) fn history_strategy() -> impl Strategy<Value = History> {
                 final_fraction,
                 clock_offset,
             )| HistoryRecipe {
-                floor_period,
+                latest_period,
                 time_skew_days,
                 checkpoint_count,
                 trunk_len,
@@ -187,13 +187,13 @@ fn rival_run(
 /// rely on. When the best chain is long enough, it also seeds a tie rival and a
 /// near rival so a one-header extension can exercise the best-fork switch.
 fn build_history(recipe: &HistoryRecipe) -> History {
-    let floor_period = recipe.floor_period;
+    let latest_period = recipe.latest_period;
     let time_skew_days = recipe.time_skew_days;
     let checkpoint_count = recipe.checkpoint_count;
     let trunk_len = recipe.trunk_len;
     let final_fraction = recipe.final_fraction;
     let clock_offset = recipe.clock_offset;
-    let start_period = floor_period - (checkpoint_count as u64 - 1);
+    let start_period = latest_period - (checkpoint_count as u64 - 1);
     let mut tag = 0u32;
     let mut next_tag = || {
         let current = tag;
@@ -215,7 +215,7 @@ fn build_history(recipe: &HistoryRecipe) -> History {
         checkpoints.push((period * DIFFICULTY_PERIOD, header));
     }
     let mut history = History::new(checkpoints);
-    let floor = history.checkpoints.last().expect("a checkpoint").0;
+    let latest = history.checkpoints.last().expect("a checkpoint").0;
 
     let mut trunk = Vec::with_capacity(trunk_len);
     let mut previous = history.forks[0].tip_hash();
@@ -239,7 +239,7 @@ fn build_history(recipe: &HistoryRecipe) -> History {
         let heights: Vec<u64> = history
             .stored_heights(parent)
             .into_iter()
-            .filter(|height| *height >= floor)
+            .filter(|height| *height >= latest)
             .collect();
         if heights.is_empty() {
             break;
@@ -270,7 +270,7 @@ fn build_history(recipe: &HistoryRecipe) -> History {
     // last one or two rows. Both are state, not submissions.
     let best = history.best_fork;
     let best_tip = history.fork(best).tip_height();
-    let available = best_tip.saturating_sub(floor);
+    let available = best_tip.saturating_sub(latest);
     if available > 0 {
         let suffix = available.min(4);
         let parent_height = best_tip - suffix;
@@ -292,8 +292,8 @@ fn build_history(recipe: &HistoryRecipe) -> History {
         let row = best.rows.last().expect("a fork has a row");
         (best.tip_height(), u64::from(row.1.time))
     };
-    let span = tip_height - floor;
-    let final_height = floor + span * u64::from(final_fraction) / 100;
+    let span = tip_height - latest;
+    let final_height = latest + span * u64::from(final_fraction) / 100;
     let final_hash = history
         .chain_block(history.best_fork, final_height)
         .expect("the final block is on the best chain");

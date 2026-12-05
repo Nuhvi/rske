@@ -56,7 +56,7 @@ pub struct IbdReport {
     /// Tags the configured honest share asks for at 5σ.
     pub needed: u64,
     /// Endorsements a root must carry to be FINAL: the larger of
-    /// `(1 - honest_share) * needed` and the 100-block work floor.
+    /// `(1 - honest_share) * needed` and the 100-block work minimum.
     pub required: u64,
     /// RSK headers fetched and scored.
     pub headers: usize,
@@ -96,7 +96,7 @@ pub fn needed(config: &Config) -> Result<u64> {
 
 /// The best root when it carries at least `required` endorsements.
 ///
-/// `required` already includes the 100-block work floor; see
+/// `required` already includes the 100-block work minimum; see
 /// [`required_endorsements`]. Tags never read are worst-case dissent, so a scan
 /// that stops before collecting `needed` tags can still satisfy this bar.
 /// The unique root that clears `required`, or `None` plus a contest flag when
@@ -620,7 +620,7 @@ pub async fn run(core: &Core, config: &Config, cache: Option<&PeerCache>) -> Res
     }
     match report.final_root {
         Some(root) => info!(
-            "ibd: FINAL RSK header #{} 0x{} with {}/{} endorse ({required} required: {statistical} statistical, 100-block work floor), {} root(s), {:.1} MB downloaded ({:.2} MB coinbase, {:.2} MB RSK headers)",
+            "ibd: FINAL RSK header #{} 0x{} with {}/{} endorse ({required} required: {statistical} statistical, 100-block work minimum), {} root(s), {:.1} MB downloaded ({:.2} MB coinbase, {:.2} MB RSK headers)",
             root.number,
             hex::encode(root.root),
             root.endorse,
@@ -631,7 +631,7 @@ pub async fn run(core: &Core, config: &Config, cache: Option<&PeerCache>) -> Res
             report.header_bytes as f64 / 1_000_000.0
         ),
         None => warn!(
-            "ibd: no FINAL root: best {}/{} endorse, {required} required ({statistical} statistical, 100-block work floor; {needed} tags in the sample), {} root(s)",
+            "ibd: no FINAL root: best {}/{} endorse, {required} required ({statistical} statistical, 100-block work minimum; {needed} tags in the sample), {} root(s)",
             report.endorse, report.tags, report.roots
         ),
     }

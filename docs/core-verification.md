@@ -248,7 +248,7 @@ step (I15), with one negative control per observation. The same rule applies to
 the open and to canonical reads: decide which chain is authoritative, validate
 against it before mutating or reading, and let the validator prove the result
 instead of relying on a post-hoc guard. The open and the finality advance leave
-stored rows and forks in place; the floor and finality gates, not deletion, are
+stored rows and forks in place; the latest checkpoint and finality gates, not deletion, are
 what make a dead fork unwinnable.
 
 Two fixture strategies are worth reusing. The finality fixture's anchor is an
@@ -279,7 +279,7 @@ into the crate as a test-only module.
 ## Known gaps
 
 A requirement added to a capability specification needs a matching scenario, a
-state-machine transition, or an entry in this list.
+state-machine transition, or a checkpoint in this list.
 
 - The production estimate at a passing boundary. A synthetic chain cannot do
   real mainnet work, so the bar boundaries use `with_bar_scale`; the production

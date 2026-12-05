@@ -92,7 +92,7 @@ impl ModelFork {
 pub(super) struct BitcoinChainModel {
     pub(super) network: Network,
     /// The highest trusted checkpoint.
-    pub(super) checkpoint_floor: u64,
+    pub(super) latest_checkpoint: u64,
     checkpoint_heights: Vec<u64>,
     /// Slots indexed by fork id. A removed fork becomes `None`, so the
     /// surviving ids stay stable, as they do in the store. The current model
@@ -126,7 +126,7 @@ impl BitcoinChainModel {
         let tip_height = history.fork(best_fork).tip_height();
         Self {
             network,
-            checkpoint_floor: history
+            latest_checkpoint: history
                 .checkpoints
                 .last()
                 .expect("a history has a checkpoint")
@@ -299,11 +299,11 @@ impl BitcoinChainModel {
         let forkpoint = parent_height + 1;
         let new_fork = parent_height != parent_tip;
 
-        // BTC-03: a new fork at or below the checkpoint floor is refused.
-        if new_fork && forkpoint <= self.checkpoint_floor {
+        // BTC-03: a new fork at or below the latest checkpoint is refused.
+        if new_fork && forkpoint <= self.latest_checkpoint {
             self.last = BitcoinPrediction::ForkBelowCheckpoint {
                 fork: forkpoint,
-                checkpoint: self.checkpoint_floor,
+                checkpoint: self.latest_checkpoint,
             };
             return;
         }
@@ -348,7 +348,7 @@ impl BitcoinChainModel {
             self.best_fork = target_fork;
         }
 
-        // FIN-09: a clocked submission that stored a header raises the mark.
+        // FIN-09: a clocked submission that stored a header raises the final block.
         if let Some(now) = now
             && self.caller_clock_mark.is_none_or(|seen| now > seen)
         {

@@ -30,8 +30,9 @@ const BTC_HASH_LOC: TableDefinition<&[u8], (u64, u64)> = TableDefinition::new("b
 /// Fork metadata: `fork_id → ForkMeta`.
 const BTC_FORKS: TableDefinition<u64, ForkMeta> = TableDefinition::new("btc_forks");
 /// The checkpoint table: the trusted set as installed at the first open, one
-/// header per difficulty period. A submission never grows it, and an existing
-/// store refuses a configured entry it does not hold.
+/// header per difficulty period. A submission never grows it; a later open
+/// extends it with a configured suffix whose headers the best chain already
+/// holds.
 const BTC_CHECKPOINTS: TableDefinition<u64, BtcHeader> = TableDefinition::new("btc_checkpoints");
 /// The canonical chain: the block hash the best fork holds at each height.
 /// This is the single source of truth for `header_at`/`height_of`; forks are
@@ -42,14 +43,14 @@ const BTC_CANONICAL: TableDefinition<u64, CanonicalHash> = TableDefinition::new(
 const BTC_COINBASES: TableDefinition<u64, CoinbaseRow> = TableDefinition::new("btc_coinbases");
 const BTC_META: TableDefinition<&str, Meta> = TableDefinition::new("btc_meta");
 
-/// The finality **mark**: the newest header settled as un-reorgable. Any height,
+/// The final **block**: the newest header settled as un-reorgable. Any height,
 /// advanced only forward; it is also the **anchor** the next bar is measured
 /// from, and the finalized period starts at or below it are the Bitcoin
 /// checkpoints a Rootstock tail starts from. The store keeps the height and the
 /// hash together. See [`crate::btc`] and [`crate::btc::finality`] for the rule.
-const META_FINALIZED: &str = "finalized_height";
-/// The block hash of the finality mark, written with [`META_FINALIZED`].
-const META_FINALIZED_HASH: &str = "finalized_hash";
+const META_FINAL_BLOCK: &str = "final_block_height";
+/// The block hash of the final block, written with [`META_FINAL_BLOCK`].
+const META_FINAL_BLOCK_HASH: &str = "finalized_hash";
 /// The greatest caller clock seen, so a later call cannot shrink the estimate
 /// window by winding the clock back.
 const META_CALLER_CLOCK_MARK: &str = "caller_clock_mark";
@@ -465,20 +466,20 @@ macro_rules! btc_read_methods {
 
         /// The height of the highest stored trusted checkpoint, if any.
         #[allow(dead_code)] // both transaction types; production uses it on the writer, tests read it from a snapshot
-        pub(crate) fn checkpoint_floor(&self) -> Result<Option<u64>, Error> {
+        pub(crate) fn latest_checkpoint(&self) -> Result<Option<u64>, Error> {
             let table = self.txn.open_table(BTC_CHECKPOINTS)?;
             Ok(table.last()?.map(|(height, _)| height.value()))
         }
 
-        /// The finality mark as a block identity, if the store is initialized.
+        /// The final block as a block identity, if the store is initialized.
         /// The height and the hash are written together, so the pair is always
         /// complete.
-        pub(crate) fn finalized_mark(&self) -> Result<Option<(u64, BlockHash)>, Error> {
-            let height = self.meta_u64(META_FINALIZED)?;
+        pub(crate) fn final_block(&self) -> Result<Option<(u64, BlockHash)>, Error> {
+            let height = self.meta_u64(META_FINAL_BLOCK)?;
             let text = {
                 let table = self.txn.open_table(BTC_META)?;
                 table
-                    .get(META_FINALIZED_HASH)?
+                    .get(META_FINAL_BLOCK_HASH)?
                     .and_then(|value| value.value().as_text().map(str::to_owned))
             };
             match (height, text) {
@@ -490,7 +491,7 @@ macro_rules! btc_read_methods {
                     Ok(Some((height, hash)))
                 }
                 (Some(height), None) => Err(Error::Internal(format!(
-                    "finality mark at {height} has no stored hash"
+                    "final block at {height} has no stored hash"
                 ))),
                 (None, Some(text)) => Err(Error::Internal(format!(
                     "finality hash {text} has no stored height"
@@ -498,10 +499,10 @@ macro_rules! btc_read_methods {
             }
         }
 
-        /// The finality mark height, if the store is initialized. Monotonic:
+        /// The final block height, if the store is initialized. Monotonic:
         /// only the finality advance calls move it, and only forward.
-        pub(crate) fn finalized_height(&self) -> Result<Option<u64>, Error> {
-            Ok(self.finalized_mark()?.map(|(height, _)| height))
+        pub(crate) fn final_block_height(&self) -> Result<Option<u64>, Error> {
+            Ok(self.final_block()?.map(|(height, _)| height))
         }
 
         /// The best-chain block hash at `height`, if the canonical index holds
@@ -535,16 +536,16 @@ macro_rules! btc_read_methods {
         /// location, work increases, and the tip metadata matches its row.
         #[cfg(test)]
         pub(crate) fn validate_chain_state(&self) -> Result<(), Error> {
-            let floor = self.checkpoint_floor()?.unwrap_or(0);
+            let latest = self.latest_checkpoint()?.unwrap_or(0);
             let Some(best) = self.best_fork()? else {
                 if let Some((fork, _)) = self.all_forks()?.into_iter().next() {
                     return Err(Error::Internal(format!(
                         "the store has fork {fork} but no best fork"
                     )));
                 }
-                if self.finalized_mark()?.is_some() {
+                if self.final_block()?.is_some() {
                     return Err(Error::Internal(
-                        "the store has a finality mark but no best fork".into(),
+                        "the store has a final block but no best fork".into(),
                     ));
                 }
                 return Ok(());
@@ -594,23 +595,24 @@ macro_rules! btc_read_methods {
 
                 for height in meta.forkpoint..=meta.tip_height {
                     if self.header_at(fork, height)?.is_none() {
-                        // The root chain may be sparse below the floor: only
-                        // the trusted checkpoint heights are retained there.
-                        let sparse_below_floor =
-                            fork == 0 && height < floor && self.checkpoint_at(height)?.is_none();
-                        if !sparse_below_floor {
+                        // The root chain may be sparse below the latest
+                        // checkpoint: only the trusted checkpoint heights are
+                        // retained there.
+                        let sparse_below_latest =
+                            fork == 0 && height < latest && self.checkpoint_at(height)?.is_none();
+                        if !sparse_below_latest {
                             return Err(Error::Internal(format!(
                                 "fork {fork} has a hole at height {height}"
                             )));
                         }
                     }
                 }
-                // Above the floor every surviving fork must resolve every
-                // height.
-                for height in floor..=meta.tip_height {
+                // Above the latest checkpoint every surviving fork must resolve
+                // every height.
+                for height in latest..=meta.tip_height {
                     if self.header_at(fork, height)?.is_none() {
                         return Err(Error::Internal(format!(
-                            "fork {fork} cannot resolve height {height} above the floor"
+                            "fork {fork} cannot resolve height {height} above the latest checkpoint"
                         )));
                     }
                 }
@@ -816,7 +818,7 @@ impl WriteTxn {
             .and_then(|value| value.value().as_text().and_then(ClockModeKind::parse)))
     }
 
-    /// The full structural check: best fork, floor, mark and every fork's
+    /// The full structural check: best fork, latest checkpoint, final block and every fork's
     /// work.
     ///
     /// O(forks), not O(rows). It runs once per open. A commit uses
@@ -978,7 +980,7 @@ impl WriteTxn {
     ///
     /// Called by [`Core::initialize_with_checkpoints`](crate::Core) on a store
     /// with no chain. It is refused if the store already carries one, so it can
-    /// never clobber a taller tip or a more advanced finality floor.
+    /// never clobber a taller tip or a more advanced latest checkpoint.
     ///
     /// Because difficulty is constant within a period, each checkpoint header
     /// pins the work of its whole 2016-block period, so cumulative work is
@@ -1056,8 +1058,8 @@ impl WriteTxn {
                 tip_work: cum,
             };
             forks.insert(0, root)?;
-            meta.insert(META_FINALIZED, Meta::U64(last))?;
-            meta.insert(META_FINALIZED_HASH, Meta::Text(last_hash.to_string()))?;
+            meta.insert(META_FINAL_BLOCK, Meta::U64(last))?;
+            meta.insert(META_FINAL_BLOCK_HASH, Meta::Text(last_hash.to_string()))?;
             meta.insert(META_BEST_FORK, Meta::U64(0))?;
             meta.insert(META_NEXT_FORK, Meta::U64(1))?;
         }
@@ -1398,11 +1400,11 @@ impl WriteTxn {
         Ok(())
     }
 
-    /// Record the finality mark: the height and the block hash, together.
-    pub(crate) fn set_finalized(&self, height: u64, hash: BlockHash) -> Result<(), Error> {
+    /// Record the final block: the height and the block hash, together.
+    pub(crate) fn set_final_block(&self, height: u64, hash: BlockHash) -> Result<(), Error> {
         let mut meta = self.txn.open_table(BTC_META)?;
-        meta.insert(META_FINALIZED, Meta::U64(height))?;
-        meta.insert(META_FINALIZED_HASH, Meta::Text(hash.to_string()))?;
+        meta.insert(META_FINAL_BLOCK, Meta::U64(height))?;
+        meta.insert(META_FINAL_BLOCK_HASH, Meta::Text(hash.to_string()))?;
         Ok(())
     }
 

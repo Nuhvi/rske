@@ -16,15 +16,16 @@
 //! period, each trusted checkpoint pins the work of its whole period, so the
 //! cumulative work of the *entire* chain is known without holding every block.
 //!
-//! The set is fixed at each open. An existing store must already hold every
-//! configured entry at or below the tip; adding entries on open is not
-//! supported yet. A submission never extends the set. The **checkpoint floor**
-//! is the highest stored entry; a new fork at or below it is refused.
+//! The set is fixed at each open. An existing store may adopt a configured
+//! suffix above its latest checkpoint when its headers are already stored; a
+//! submission never extends the set. The **latest checkpoint** is the highest
+//! stored entry; a new fork at or below it is refused, and the final block is
+//! at or above it.
 //!
 //! The **Bitcoin final block** is a stored block identity with teeth. A
 //! submission that carries a clock advances it, and [`Core::trust_best_chain`]
 //! advances it without one; those two are the only writers after open. A
-//! submission whose chain does not contain the block is refused. A move leaves
+//! submission whose chain does not contain the final block is refused. A move leaves
 //! stored forks in place; the fork gate makes a chain that excludes the block
 //! unwinnable. The bar that a submission must meet is in
 //! [`crate::btc::finality`].
@@ -55,7 +56,8 @@ use crate::error::Error;
 use crate::store::{BtcReads, CoinbaseRow, DIFFICULTY_PERIOD, ReadTxn, WriteTxn};
 
 use self::finality::{
-    bar, depth_target, effective_clock, highest_stored_at_or_below, is_above_mark, work_meets,
+    bar, depth_target, effective_clock, highest_stored_at_or_below, is_above_final_block,
+    work_meets,
 };
 
 pub(crate) mod checkpoints;
@@ -115,7 +117,7 @@ pub fn bip34_height(height: u64) -> Vec<u8> {
     bytes
 }
 
-/// Streams the finalized period boundaries at or below the finality mark.
+/// Streams the finalized period boundaries at or below the final block.
 ///
 /// Created by [`Core::finalized_checkpoints`]. Holds one read snapshot while it
 /// yields rows.
@@ -277,8 +279,10 @@ impl<M: ClockMode> Core<M> {
     /// disagrees with.
     ///
     /// The checkpoints are a crate decision, so a store always reopens against
-    /// the same chain identity. An open never extends the chain: a configured
-    /// entry above the stored tip is ignored, and an entry whose header the
+    /// the same chain identity. An open never removes an entry and never
+    /// changes the chain: a configured entry above the stored tip is ignored,
+    /// and a checkpoint above the latest checkpoint is adopted when its header
+    /// is already stored and agrees with the final block. A checkpoint the
     /// store does not hold is an error.
     ///
     /// The store also records this core's clock mode. A store written in the
@@ -448,7 +452,7 @@ impl<M: ClockMode> Core<M> {
     /// and [`Core::trust_best_chain`] move it.
     pub fn btc_final_block(&self) -> Result<Option<BtcFinalBlock>, Error> {
         let txn = self.store.read()?;
-        let Some((height, hash)) = txn.finalized_mark()? else {
+        let Some((height, hash)) = txn.final_block()? else {
             return Ok(None);
         };
         let time = match txn.locate(&hash)? {
@@ -460,26 +464,26 @@ impl<M: ClockMode> Core<M> {
         Ok(Some(BtcFinalBlock { height, hash, time }))
     }
 
-    /// The newest **Bitcoin period boundary** at or below the mark. This is
+    /// The newest **Bitcoin period boundary** at or below the final block. This is
     /// what a Rootstock tail starts from: a boundary is a stable period start,
-    /// while the mark itself is only a reorg depth.
+    /// while the final block itself is only a reorg depth.
     pub(crate) fn finalized_checkpoint(&self) -> Result<Option<u64>, Error> {
         Ok(self
             .btc_final_block()?
             .map(|block| (block.height / DIFFICULTY_PERIOD) * DIFFICULTY_PERIOD))
     }
 
-    /// The **Bitcoin period boundaries** at or below the finality mark, in
+    /// The **Bitcoin period boundaries** at or below the final block, in
     /// height order (height `0` first).
     ///
     /// A height is one exactly when it starts a difficulty period *and* the
-    /// mark has reached it. These are the headers safe to treat as
+    /// final block has reached it. These are the headers safe to treat as
     /// irreversible, e.g. to embed as trusted checkpoints. The tip's nearest
-    /// boundary is deliberately **excluded**: the mark never reaches into the
+    /// boundary is deliberately **excluded**: the final block never reaches into the
     /// last [`crate::COINBASE_MATURITY`] blocks.
     pub fn finalized_checkpoints(&self) -> Result<FinalizedCheckpoints, Error> {
         let txn = self.store.read()?;
-        let Some(finalized) = txn.finalized_height()? else {
+        let Some(finalized) = txn.final_block_height()? else {
             return Ok(FinalizedCheckpoints::empty());
         };
         if txn.best_fork()?.is_none() {
@@ -648,10 +652,10 @@ impl<M: ClockMode> Core<M> {
     /// store initialized at genesis, or a very fresh store), this falls back to
     /// one period below the tip rather than letting a scan walk the whole chain.
     ///
-    /// This is a scan floor, not a retention limit: rows already stored below
+    /// This is a scan stop, not a retention limit: rows already stored below
     /// it are kept. The table is **sparse**, not a complete window — the IBD
     /// scan fetches only the coinbases it reads — and it grows with the chain.
-    pub fn coinbase_retention_floor(&self) -> Result<Option<u64>, Error> {
+    pub fn coinbase_scan_stop(&self) -> Result<Option<u64>, Error> {
         let Some(tip) = self.tip_height()? else {
             return Ok(None);
         };
@@ -688,7 +692,7 @@ impl<M: ClockMode> Core<M> {
     ///   (see [`crate::btc::validation`]).
     /// - The best chain is re-selected by cumulative work; a fork only wins
     ///   when it is strictly heavier.
-    /// - A fork whose `forkpoint` is at or below the checkpoint floor is
+    /// - A fork whose `forkpoint` is at or below the latest checkpoint is
     ///   refused ([`Error::ForkBelowCheckpoint`]). A submission whose chain
     ///   does not contain the Bitcoin final block is refused
     ///   ([`Error::ForkBelowFinalized`]) after that test.
@@ -697,7 +701,7 @@ impl<M: ClockMode> Core<M> {
     /// core keeps no internal clock. The future-time check (HDR-08) runs only on
     /// this value; without it, HDR-08 is skipped. A submission that carries a
     /// clock also advances the Bitcoin final block, in the same transaction:
-    /// see [`Core::advance_mark_in`].
+    /// see [`Core::advance_final_block_in`].
     ///
     /// Returns [`Error::NetworkMismatch`] if the store was initialized for a
     /// different network than this [`Core`] validates against.
@@ -787,27 +791,27 @@ impl<M: ClockMode> Core<M> {
         let forkpoint = parent_height + 1;
         let new_fork = parent_height != parent_tip;
         if new_fork
-            && let Some(floor) = txn.checkpoint_floor()?
-            && forkpoint <= floor
+            && let Some(latest) = txn.latest_checkpoint()?
+            && forkpoint <= latest
         {
             return Err(Error::ForkBelowCheckpoint {
                 fork: forkpoint,
-                checkpoint: floor,
+                checkpoint: latest,
             });
         }
 
         // The fork gate: the chain this submission extends must contain the
-        // finality mark at the mark's height. A new fork and an extension both
+        // final block at the final block's height. A new fork and an extension both
         // extend a parent chain, so one test covers both.
-        if let Some((mark_height, mark_hash)) = txn.finalized_mark()? {
-            let contains = parent_height >= mark_height
+        if let Some((final_height, final_hash)) = txn.final_block()? {
+            let contains = parent_height >= final_height
                 && txn
-                    .header_at(parent_fork, mark_height)?
-                    .is_some_and(|header| header.block_hash() == mark_hash);
+                    .header_at(parent_fork, final_height)?
+                    .is_some_and(|header| header.block_hash() == final_hash);
             if !contains {
                 return Err(Error::ForkBelowFinalized {
                     fork: forkpoint,
-                    finalized: mark_height,
+                    finalized: final_height,
                 });
             }
         }
@@ -940,6 +944,9 @@ impl<M: ClockMode> Core<M> {
         txn.put_headers(target_fork, &entries)?;
 
         // Re-select the best chain by cumulative work (strictly heavier wins).
+        // A fork that does not contain the latest checkpoint is ineligible:
+        // the checkpoint selects the chain, and the fork keeps its rows but
+        // cannot become best.
         let mut best = txn.best_fork()?.unwrap_or(0);
         let best_work = txn
             .fork_chainwork(best)?
@@ -969,9 +976,9 @@ impl<M: ClockMode> Core<M> {
 
         // The advance: a submission that carries a clock may move the Bitcoin
         // final block, in this same transaction. A clockless submission keeps
-        // the block where it is.
+        // the final block where it is.
         if let Some(now) = now {
-            self.advance_mark_in(&txn, now)?;
+            self.advance_final_block_in(&txn, now)?;
         }
 
         txn.validate_committed_state(&[target_fork])?;
@@ -994,7 +1001,7 @@ impl<M: ClockMode> Core<M> {
     /// caller-clock mark.
     pub fn trust_best_chain(&self) -> Result<BtcFinalBlock, Error> {
         match self.apply(crate::Action::TrustBestChain)? {
-            crate::Outcome::FinalMarkTrusted(block) => Ok(block),
+            crate::Outcome::FinalBlockTrusted(block) => Ok(block),
             other => Err(unexpected("trust_best_chain", other)),
         }
     }
@@ -1002,15 +1009,15 @@ impl<M: ClockMode> Core<M> {
     /// The trusted advance's transaction.
     pub(crate) fn trust_best_chain_impl(&self) -> Result<BtcFinalBlock, Error> {
         let txn = self.store.write()?;
-        let (best, tip, first, block, _work) = open_mark(&txn)?;
+        let (best, tip, first, block, _work) = open_final_block(&txn)?;
         let target = standard_target(&txn, best, tip, first, self.config.final_confirmations)?;
-        if !is_above_mark(target, block.height) {
+        if !is_above_final_block(target, block.height) {
             // No writes were staged; dropping the transaction aborts it.
             return Ok(block);
         }
         let block = stored_block(&txn, best, target)?
             .ok_or_else(|| Error::Internal(format!("the target {target} is not stored")))?;
-        txn.set_finalized(block.height, block.hash)?;
+        txn.set_final_block(block.height, block.hash)?;
         txn.validate_committed_state(&[])?;
         txn.commit()?;
         Ok(block)
@@ -1020,13 +1027,17 @@ impl<M: ClockMode> Core<M> {
     ///
     /// It runs in the submission's transaction, after the batch is stored and
     /// the best fork is chosen. It records the caller's clock as the caller-clock
-    /// mark when greater; the chain time floors the bar for this call but is not
-    /// persisted.
+    /// high-water value when greater; the chain time is a lower bound on the clock for this
+    /// call but is not persisted.
     /// A target at or below the current block writes nothing more. Otherwise
-    /// it compares the chainwork from the block to the new tip with the bar; a
-    /// short chain keeps the block where it is.
-    pub(crate) fn advance_mark_in(&self, txn: &WriteTxn, now: u64) -> Result<BtcFinalBlock, Error> {
-        let (best, tip, first, block, block_work) = open_mark(txn)?;
+    /// it compares the chainwork from the final block to the new tip with the bar; a
+    /// short chain keeps the final block where it is.
+    pub(crate) fn advance_final_block_in(
+        &self,
+        txn: &WriteTxn,
+        now: u64,
+    ) -> Result<BtcFinalBlock, Error> {
+        let (best, tip, first, block, block_work) = open_final_block(txn)?;
         let caller_clock_mark = txn.caller_clock_mark()?;
         let effective = effective_clock(now, caller_clock_mark, chain_time_at(txn, best, tip)?);
         if caller_clock_mark.is_none_or(|seen| now > seen) {
@@ -1034,7 +1045,7 @@ impl<M: ClockMode> Core<M> {
         }
 
         let target = standard_target(txn, best, tip, first, self.config.final_confirmations)?;
-        if !is_above_mark(target, block.height) {
+        if !is_above_final_block(target, block.height) {
             return Ok(block);
         }
         let received = received_work(txn, best, block.height, tip)?;
@@ -1043,7 +1054,7 @@ impl<M: ClockMode> Core<M> {
         }
         let next = stored_block(txn, best, target)?
             .ok_or_else(|| Error::Internal(format!("the target {target} is not stored")))?;
-        txn.set_finalized(next.height, next.hash)?;
+        txn.set_final_block(next.height, next.hash)?;
         Ok(next)
     }
 
@@ -1103,9 +1114,9 @@ fn chain_time_at<R: BtcReads>(reads: &R, fork: u64, tip: u64) -> Result<u64, Err
     Ok(u64::from(validation::median_time_past(times)))
 }
 
-/// The open store's best fork, tip, first stored height and the mark block.
-fn open_mark(txn: &WriteTxn) -> Result<(u64, u64, u64, BtcFinalBlock, Work), Error> {
-    let Some((mark_height, mark_hash)) = txn.finalized_mark()? else {
+/// The open store's best fork, tip, first stored height and the final block.
+fn open_final_block(txn: &WriteTxn) -> Result<(u64, u64, u64, BtcFinalBlock, Work), Error> {
+    let Some((final_height, final_hash)) = txn.final_block()? else {
         return Err(Error::NoChain);
     };
     let Some(best) = txn.best_fork()? else {
@@ -1117,19 +1128,19 @@ fn open_mark(txn: &WriteTxn) -> Result<(u64, u64, u64, BtcFinalBlock, Work), Err
     let Some(first) = txn.fork_meta(0)?.map(|meta| meta.forkpoint) else {
         return Err(Error::NoChain);
     };
-    let header = txn.header_at(best, mark_height)?.ok_or_else(|| {
+    let header = txn.header_at(best, final_height)?.ok_or_else(|| {
         Error::Internal(format!(
-            "no header at the Bitcoin final block {mark_height}"
+            "no header at the Bitcoin final block {final_height}"
         ))
     })?;
-    if header.block_hash() != mark_hash {
+    if header.block_hash() != final_hash {
         return Err(Error::Internal(format!(
-            "the best chain does not contain the Bitcoin final block at {mark_height}"
+            "the best chain does not contain the Bitcoin final block at {final_height}"
         )));
     }
     let block = BtcFinalBlock {
-        height: mark_height,
-        hash: mark_hash,
+        height: final_height,
+        hash: final_hash,
         time: u64::from(header.time),
     };
     Ok((best, tip, first, block, header_work(&header)))
@@ -1181,7 +1192,7 @@ fn received_work<R: BtcReads>(
         .ok_or_else(|| Error::Internal(format!("no cumulative work at height {to_height}")))?;
     if to < from {
         return Err(Error::Internal(format!(
-            "the tip {to_height} carries less work than the mark {from_height}"
+            "the tip {to_height} carries less work than the final block {from_height}"
         )));
     }
     Ok(to - from)
@@ -1822,7 +1833,7 @@ mod tests {
         chain.submit_bitcoin_headers(&easy_chain(&genesis, 4_132, 1), NOW)?;
         assert_eq!(chain.btc_final_block()?.map(|b| b.height), Some(4_032));
 
-        // A heavier fork from height 4_100, above the block.
+        // A heavier fork from height 4_100, above the final block.
         let fork = easy_chain(&canonical(&chain, 4_100), 3_000, 2_000);
         chain.submit_bitcoin_headers(&fork, NOW)?;
         assert_ne!(chain.best_fork()?, Some(0), "the heavier fork is best");
@@ -1830,11 +1841,11 @@ mod tests {
         assert_eq!(chain.btc_final_block()?.map(|b| b.height), Some(7_000));
         assert!(chain.is_canonical(7_000, &fork[2_899].block_hash())?);
 
-        // A fork below the block is refused.
+        // A fork below the final block is refused.
         let sibling = easy_chain(&fork[0], 1, 3_000);
         let err = chain
             .submit_bitcoin_headers(&sibling, NOW)
-            .expect_err("a fork below the block must be refused");
+            .expect_err("a fork below the final block must be refused");
         assert!(
             matches!(err, Error::ForkBelowFinalized { .. }),
             "got {err:?}"
@@ -1849,7 +1860,7 @@ mod tests {
         let second = mine_at(genesis.block_hash(), genesis.time + 1, EASY_BITS);
         let chain = initialized_with(Network::Regtest, &[(0, genesis), (high, second)]);
 
-        // A fork from the first entry has forkpoint 1, at or below the floor.
+        // A fork from the first checkpoint has forkpoint 1, at or below the latest.
         let fork = easy_chain(&genesis, 3, 1000);
         let err = chain.submit_bitcoin_headers(&fork, NOW).unwrap_err();
         assert!(
@@ -1912,7 +1923,7 @@ mod tests {
         assert!(chain.header_at(1)?.is_some());
         assert!(chain.header_at(DIFFICULTY_PERIOD)?.is_some());
 
-        // A clockless submission at the same tip does not move the block.
+        // A clockless submission at the same tip does not move the final block.
         let more = easy_chain(&canonical(&chain, 2 * DIFFICULTY_PERIOD + 100), 1, 1);
         chain.submit_clockless(&more)?;
         assert_eq!(chain.tip_height()?, Some(2 * DIFFICULTY_PERIOD + 101));
@@ -1932,9 +1943,9 @@ mod tests {
     }
 
     #[test]
-    fn finalized_checkpoints_stop_at_the_floor() -> anyhow::Result<()> {
+    fn finalized_checkpoints_stop_at_the_latest() -> anyhow::Result<()> {
         let chain = initialized();
-        // Two full periods plus a bit: the mark is 4,032, which happens to be a
+        // Two full periods plus a bit: the final block is 4,032, which happens to be a
         // boundary, and the next boundary (6,048) is above it.
         let parent = canonical(&chain, 0);
         let run = easy_chain(&parent, 2 * DIFFICULTY_PERIOD as usize + 100, 1);
@@ -1947,14 +1958,14 @@ mod tests {
         assert_eq!(finalized, 2 * DIFFICULTY_PERIOD);
         let cps: Vec<_> = chain.finalized_checkpoints()?.collect::<Result<_, _>>()?;
 
-        // Every exported checkpoint is at or below the mark, and the newest one
-        // *is* the mark here — never a boundary above it.
+        // Every exported checkpoint is at or below the final block, and the newest one
+        // *is* the final block here — never a boundary above it.
         assert_eq!(cps.first().map(|(h, _)| *h), Some(0));
         assert_eq!(cps.last().map(|(h, _)| *h), Some(finalized));
         assert!(cps.iter().all(|(h, _)| *h <= finalized));
         assert_eq!(cps.len() as u64, finalized / DIFFICULTY_PERIOD + 1);
 
-        // The mark sits finality::COINBASE_MATURITY below the tip.
+        // The final block sits finality::COINBASE_MATURITY below the tip.
         let tip = chain.tip_height()?.expect("a tip");
         assert_eq!(tip, finalized + finality::COINBASE_MATURITY);
         Ok(())
@@ -1969,8 +1980,8 @@ mod tests {
             1,
         );
         chain.submit_bitcoin_headers(&run, NOW)?;
-        let mark = chain.trust_best_chain()?;
-        assert_eq!(mark.height, 2 * DIFFICULTY_PERIOD);
+        let final_block = chain.trust_best_chain()?;
+        assert_eq!(final_block.height, 2 * DIFFICULTY_PERIOD);
 
         // The trusted checkpoints still resolve: height 0 (the initial
         // genesis checkpoint) survives, its hash maps to its height, and its
@@ -2055,20 +2066,20 @@ mod tests {
     }
 
     /// The depth gates the trusted call: below it nothing advances, above it the
-    /// mark moves to `tip - final_confirmations`.
+    /// final block moves to `tip - final_confirmations`.
     #[test]
     fn the_depth_gates_the_advance() -> anyhow::Result<()> {
         let chain = initialized();
         let genesis = canonical(&chain, 0);
 
-        // 90 blocks: the target is at the first stored block, so the mark
+        // 90 blocks: the target is at the first stored block, so the final block
         // stays where it is.
         chain.submit_bitcoin_headers(&easy_chain(&genesis, 90, 1), NOW)?;
         let block = chain.trust_best_chain()?;
         assert_eq!(block.height, 0);
         assert_eq!(chain.btc_final_block()?.map(|b| b.height), Some(0));
 
-        // 101 blocks: one above the window, so the mark moves to height 1.
+        // 101 blocks: one above the window, so the final block moves to height 1.
         let run = easy_chain(&canonical(&chain, 90), 11, 1);
         chain.submit_bitcoin_headers(&run, NOW)?;
         assert_eq!(chain.tip_height()?, Some(101));
@@ -2111,7 +2122,7 @@ mod tests {
     }
 
     /// A caller clock behind the chain time still becomes the caller-clock mark.
-    /// The chain time floors the bar for that call only; it is not persisted.
+    /// The chain time is a lower bound on that call's clock; it is not persisted.
     #[test]
     fn a_clocked_submission_below_the_chain_time_stores_the_caller_clock_mark() -> anyhow::Result<()>
     {
@@ -2193,7 +2204,7 @@ mod tests {
     }
 
     /// Each trusted call re-anchors: the next target is measured from the new
-    /// mark, not from the initialized tip.
+    /// final block, not from the initialized tip.
     #[test]
     fn the_anchor_follows_the_mark() -> anyhow::Result<()> {
         let g0 = mine_genesis(0);
@@ -2416,7 +2427,7 @@ mod tests {
         Ok(())
     }
 
-    /// The stored mark is a pair: the height and the hash round-trip together,
+    /// The stored final block is a pair: the height and the hash round-trip together,
     /// and the time comes from the stored header.
     #[test]
     fn the_mark_pair_round_trips() -> anyhow::Result<()> {
@@ -2426,22 +2437,22 @@ mod tests {
         let header = canonical(&chain, 3);
         {
             let txn = chain.store.write()?;
-            txn.set_finalized(3, header.block_hash())?;
+            txn.set_final_block(3, header.block_hash())?;
             txn.commit()?;
         }
-        let mark = chain.btc_final_block()?.expect("a mark");
-        assert_eq!(mark.height, 3);
-        assert_eq!(mark.hash, header.block_hash());
-        assert_eq!(mark.time, u64::from(header.time));
+        let final_block = chain.btc_final_block()?.expect("a final block");
+        assert_eq!(final_block.height, 3);
+        assert_eq!(final_block.hash, header.block_hash());
+        assert_eq!(final_block.time, u64::from(header.time));
         assert_eq!(
-            chain.store.read()?.finalized_mark()?,
+            chain.store.read()?.final_block()?,
             Some((3, header.block_hash()))
         );
         Ok(())
     }
 
-    /// A mark move keeps dead forks. It no longer trims them; the fork gate
-    /// makes a chain below the mark unwinnable and unextendable.
+    /// A final block move keeps dead forks. It no longer trims them; the fork gate
+    /// makes a chain below the final block unwinnable and unextendable.
     #[test]
     fn a_mark_move_keeps_dead_forks() -> anyhow::Result<()> {
         let chain = Core::try_new(
@@ -2470,7 +2481,7 @@ mod tests {
         assert!(chain.locate(&b[0].block_hash())?.is_some());
         assert_eq!(chain.store.read()?.fork_count()?, 3);
 
-        // Extending a fork whose tip is below the mark is refused.
+        // Extending a fork whose tip is below the final block is refused.
         let dead_child = easy_chain(&b[1], 1, 60);
         let err = chain.submit_bitcoin_headers(&dead_child, NOW).unwrap_err();
         assert!(
@@ -2480,7 +2491,7 @@ mod tests {
         Ok(())
     }
 
-    /// A mark move keeps every coinbase row.
+    /// A final block move keeps every coinbase row.
     #[test]
     fn a_mark_move_keeps_coinbases() -> anyhow::Result<()> {
         let (genesis, coinbase, proof) = coinbase_fixture(BlockHash::all_zeros(), BASE_TIME);

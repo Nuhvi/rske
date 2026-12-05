@@ -19,8 +19,8 @@
 //! anchor.
 //!
 //! An RSK checkpoint is a canonical Rootstock block whose **own** anchor is inside
-//! the trusted, finalized Bitcoin range `[B, mark]` — at or after the last
-//! finalized checkpoint `B`, and at or below the finality mark.
+//! the trusted, finalized Bitcoin range `[B, final]` — at or after the last
+//! finalized checkpoint `B`, and at or below the final block.
 //!
 //! These are *ephemeral chain* checkpoints — trusted places to start syncing
 //! from — and must not be confused with the hardcoded Rootstock checkpoints
@@ -57,10 +57,10 @@ pub(crate) fn anchor_height<M: crate::ClockMode>(
 }
 
 /// Whether a Bitcoin anchor height is inside the trusted range: at or after the
-/// last finalized checkpoint, and at or below the finality mark. The mark is
+/// last finalized checkpoint, and at or below the final block. The final block is
 /// itself kept one reorg depth below the tip, so it carries the depth.
-pub(crate) fn in_tail(anchor: u64, btc_tail_start: u64, btc_mark: u64) -> bool {
-    anchor >= btc_tail_start && anchor <= btc_mark
+pub(crate) fn in_tail(anchor: u64, btc_tail_start: u64, btc_final_height: u64) -> bool {
+    anchor >= btc_tail_start && anchor <= btc_final_height
 }
 
 #[cfg(test)]

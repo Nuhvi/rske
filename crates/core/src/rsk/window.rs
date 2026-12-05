@@ -1,11 +1,11 @@
 //! The tag window: how many tags a PoW-fraud-proof sample needs.
 //!
-//! [`min_tags_for_fraud_proof`] is a **floor**, not a fixed target: it is the
+//! [`min_tags_for_fraud_proof`] is a **minimum**, not a fixed target: it is the
 //! smallest sample that makes "no honest tag" a 5σ event. The scan may collect
 //! that many tags and still not reach the endorsement threshold — a real
 //! dissent, or a tag drought where the window spans further than expected.
 //!
-//! This module only owns the floor. Collecting tags and deciding whether a root
+//! This module only owns the minimum. Collecting tags and deciding whether a root
 //! cleared the bar live in the `rsk` crate's IBD code; [`min_tags_for_fraud_proof`]
 //! stays a pure function of the configured honest share and alpha.
 
@@ -29,7 +29,7 @@ impl Share {
     }
 }
 
-/// The work floor for FINAL: at least this many endorsing tags, one per Bitcoin
+/// The work minimum for FINAL: at least this many endorsing tags, one per Bitcoin
 /// coinbase. Requiring 100 distinct coinbase tags is the simple proxy for
 /// "redoing 100 Bitcoin blocks' worth of merged-mining work"; it is not a
 /// cumulative-difficulty calculation over those blocks.
@@ -38,7 +38,7 @@ pub const WORK_EQUIVALENT_BLOCKS: u64 = 100;
 /// The number of endorsing tags a root needs to be FINAL.
 ///
 /// This is the larger of the statistical bar `(1 − H)·N` (rounded up) and the
-/// work floor of 100 blocks. The floor keeps "FINAL" tied to Bitcoin work even
+/// work minimum of 100 blocks. The minimum keeps "FINAL" tied to Bitcoin work even
 /// when `H` is high enough that the statistical sample alone would be tiny.
 #[must_use]
 pub fn required_endorsements(honest: Share, needed: u64) -> u64 {
@@ -125,9 +125,9 @@ mod tag_tests {
     }
 
     #[test]
-    fn finality_has_a_100_block_work_floor() {
+    fn finality_has_a_100_block_work_minimum() {
         assert_eq!(required_endorsements(Share::new(0.10).unwrap(), 143), 129);
-        // At 33% honest the statistical bar is only 26; the work floor binds.
+        // At 33% honest the statistical bar is only 26; the work minimum binds.
         assert_eq!(required_endorsements(Share::new(0.33).unwrap(), 38), 100);
         assert_eq!(required_endorsements(Share::new(0.50).unwrap(), 22), 100);
     }

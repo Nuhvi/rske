@@ -115,12 +115,12 @@ fn btc_00_trusted_checkpoints() {
     );
 }
 
-/// BTC-02: reopening compares the network and every stored checkpoint, and
-/// changes nothing.
+/// BTC-02/FIN-01: reopening compares the network and the held checkpoints, and
+/// adopts a configured checkpoint the best chain holds.
 ///
 /// Covers the same set, a longer set above the tip, a different network, a
-/// different entry at the first and the highest height, an entry the store
-/// does not hold, and a shorter set.
+/// different checkpoint at the first and the highest height, adopting a
+/// checkpoint on the best chain, and a shorter set.
 #[test]
 fn btc_02_store_identity() {
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
@@ -262,11 +262,11 @@ fn btc_03_checkpoint_floor() {
 
     // Extend the highest entry so it stops being the tip: only then can a
     // submission fork from it.
-    // Scenario: First header above the floor
+    // Scenario: First header above the latest checkpoint
     let above = mine(second.block_hash(), CHECKPOINT_TIME + 2, 100);
     assert_eq!(expect_accepted(&core, &[above], None), 1);
 
-    // Scenario: Fork below the floor
+    // Scenario: Fork below the latest checkpoint
     let below = mine(first.block_hash(), CHECKPOINT_TIME + 3, 101);
     let err = expect_err(&core, &[below], None);
     assert!(
@@ -278,29 +278,29 @@ fn btc_03_checkpoint_floor() {
         "got {err:?}"
     );
 
-    // Scenario: First fork above the floor
+    // Scenario: First fork above the latest checkpoint
     // The highest entry is not a tip, so a different first header forks it.
     let sibling = mine(second.block_hash(), CHECKPOINT_TIME + 4, 102);
     assert_eq!(expect_accepted(&core, &[sibling], None), 1);
 
-    // Scenario: Extension skips the floor
+    // Scenario: Extension skips the latest checkpoint
     let next = mine(sibling.block_hash(), CHECKPOINT_TIME + 5, 103);
     assert_eq!(expect_accepted(&core, &[next], None), 1);
 
-    // Scenario: Deep reorg above the floor
-    // The fork from the floor plus one is now strictly heavier.
+    // Scenario: Deep reorg above the latest checkpoint
+    // The fork from the latest checkpoint plus one is now strictly heavier.
     assert_ne!(
         core.state().expect("state").best_fork,
         Some(0),
-        "the fork above the floor is best"
+        "the fork above the latest checkpoint is best"
     );
 
-    // Scenario: Floor at genesis
+    // Scenario: Latest at genesis
     let genesis = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 200);
     let core =
         core_from_history(chain_config(), &History::new(vec![(0, genesis)])).expect("seeded core");
     assert_eq!(
-        core.state().expect("state").checkpoint_floor,
+        core.state().expect("state").latest_checkpoint,
         Some(0),
         "the set holds genesis only"
     );
@@ -308,7 +308,7 @@ fn btc_03_checkpoint_floor() {
     assert_eq!(expect_accepted(&core, &[child], None), 1);
 
     // Scenario: Testnet first header after a long gap
-    // A normal parent at the floor; the long gap expects the limit bits.
+    // A normal parent at the latest checkpoint; the long gap expects the limit bits.
     let normal = 0x200c_cccc;
     let parent = mine_with_bits(BlockHash::all_zeros(), CHECKPOINT_TIME, 300, normal);
     let core = synthetic_core(Network::Testnet, &[(CHECKPOINT_HEIGHT, parent)]);
@@ -1113,7 +1113,7 @@ fn btc_09_height_of_rejects_a_stale_ancestor_row() {
 
 /// BTC-09: an open rebuilds a store written before the canonical index.
 ///
-/// The legacy store has the same rows, best fork and mark, but no canonical
+/// The legacy store has the same rows, best fork and final block, but no canonical
 /// index. The open must materialize it from the kept chain before any reader
 /// uses it.
 #[test]
@@ -1213,25 +1213,25 @@ fn btc_10_outcome() {
     assert_eq!(out.tip_height, CHECKPOINT_HEIGHT + 6);
 }
 
-/// BTC-02/FIN-01: a checkpoint row above the finality mark raises the mark on
+/// BTC-02/FIN-01: a checkpoint row above the final block raises the final block on
 /// open, even when the configuration no longer names it.
 ///
 /// The old sync appended a root-chain period boundary to the checkpoint table
-/// and kept the depth-based mark below it. Reopening with the shorter
-/// configured set must trust the stored checkpoint for the finality mark.
+/// and kept the depth-based final block below it. Reopening with the shorter
+/// configured set must trust the stored checkpoint for the final block.
 #[test]
-fn btc_02_a_stored_checkpoint_above_the_mark_raises_it() {
+fn fin_01_a_stored_checkpoint_above_the_final_block_raises_it() {
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
     let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
     let run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize + 10, 0);
     let entry = run[(DIFFICULTY_PERIOD - 1) as usize];
     let tip = *run.last().expect("the trunk tip");
 
-    // The old mark is the depth target below the runtime boundary.
-    let old_mark_height = CHECKPOINT_HEIGHT + 50;
-    let old_mark = run[(old_mark_height - CHECKPOINT_HEIGHT - 1) as usize].block_hash();
+    // The old final block is the depth target below the runtime boundary.
+    let old_final_height = CHECKPOINT_HEIGHT + 50;
+    let old_final_hash = run[(old_final_height - CHECKPOINT_HEIGHT - 1) as usize].block_hash();
     let mut history = History::trunk(CHECKPOINT_HEIGHT, first, &run);
-    history.set_final(old_mark_height, old_mark);
+    history.set_final(old_final_height, old_final_hash);
     let core = core_from_history(chain_config(), &history).expect("seeded core");
 
     // The old `put_headers` added the boundary to the checkpoint table when
@@ -1252,20 +1252,23 @@ fn btc_02_a_stored_checkpoint_above_the_mark_raises_it() {
     result.expect("reopen with the lower configured set");
     let state = core.state().expect("state");
     assert_eq!(
-        state.checkpoint_floor,
+        state.latest_checkpoint,
         Some(high),
         "the stored checkpoint wins"
     );
 
-    let mark = core.btc_final_block().expect("read").expect("a mark");
+    let final_block = core
+        .btc_final_block()
+        .expect("read")
+        .expect("a final block");
     assert_eq!(
-        mark.height, high,
-        "the stored checkpoint raises the finality mark"
+        final_block.height, high,
+        "the stored checkpoint raises the final block"
     );
-    assert_ne!(mark.time, 0, "the finality mark is a stored header");
+    assert_ne!(final_block.time, 0, "the final block is a stored header");
     assert_eq!(
         core.header_at(high).expect("read").map(|h| h.block_hash()),
-        Some(mark.hash)
+        Some(final_block.hash)
     );
 
     // A normal extension must be accepted again.
@@ -1276,9 +1279,12 @@ fn btc_02_a_stored_checkpoint_above_the_mark_raises_it() {
     );
 }
 
-/// BTC-02: the open refuses a checkpoint row above the best-fork tip.
+/// FIN-01: a checkpoint marker whose header is stored at another height fails.
+///
+/// The row is above the best tip and names a header the trunk holds at a
+/// different height, so it cannot agree with the final block.
 #[test]
-fn btc_02_a_stored_checkpoint_above_the_tip_fails_the_open() {
+fn fin_01_a_checkpoint_marker_at_the_wrong_height_fails_the_open() {
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
     let trunk = seeded_contiguous(first, 5, 0);
     let history = History::trunk(CHECKPOINT_HEIGHT, first, &trunk);
@@ -1325,18 +1331,18 @@ fn btc_02_a_stored_checkpoint_off_the_best_chain_is_refused() {
     let run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize + 10, 0);
     let root_at_high = run[(DIFFICULTY_PERIOD - 1) as usize];
 
-    // A heavier fork branches below `high` and carries the mark above it.
+    // A heavier fork branches below `high` and carries the final block above it.
     let mut history = History::new(vec![(CHECKPOINT_HEIGHT, first)]);
     history.push_trunk(&run);
     let fork = seeded_contiguous(run[99], DIFFICULTY_PERIOD as usize + 100, 900);
     let fork_id = history.add_fork(0, CHECKPOINT_HEIGHT + 100, &fork);
     history.set_best_heaviest();
     assert_eq!(history.best_fork, fork_id, "the branch is heavier");
-    let mark_height = high + 10;
-    let mark = history
-        .chain_block(fork_id, mark_height)
-        .expect("the mark is on the branch");
-    history.set_final(mark_height, mark);
+    let final_height = high + 10;
+    let final_hash = history
+        .chain_block(fork_id, final_height)
+        .expect("the final block is on the branch");
+    history.set_final(final_height, final_hash);
 
     let core = core_from_history(chain_config(), &history).expect("seeded core");
     // Reproduce the old runtime ladder row directly, as the old `put_headers`
@@ -1352,13 +1358,19 @@ fn btc_02_a_stored_checkpoint_off_the_best_chain_is_refused() {
     let (core, result) = core.reopen_with(config);
     assert!(result.is_err(), "the open must fail closed: {result:?}");
 
-    // A refused open changes nothing: the branch is still best, and the mark
+    // A refused open changes nothing: the branch is still best, and the final block
     // still names a stored header with its real time.
     let state = core.state().expect("state");
     assert_eq!(state.best_fork, Some(fork_id));
-    let block = core.btc_final_block().expect("read").expect("a mark");
-    assert_eq!(block.height, mark_height);
-    assert_eq!(block.hash, mark);
-    assert_ne!(block.time, 0, "the mark block is still stored");
-    assert_eq!(core.height_of(&mark).expect("read"), Some(mark_height));
+    let block = core
+        .btc_final_block()
+        .expect("read")
+        .expect("a final block");
+    assert_eq!(block.height, final_height);
+    assert_eq!(block.hash, final_hash);
+    assert_ne!(block.time, 0, "the final block is still stored");
+    assert_eq!(
+        core.height_of(&final_hash).expect("read"),
+        Some(final_height)
+    );
 }

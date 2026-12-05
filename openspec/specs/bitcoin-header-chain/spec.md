@@ -3,7 +3,7 @@
 ## Purpose
 
 Defines the Bitcoin header contract: the trusted checkpoint set installed at
-open, the checkpoint floor, the batch contract, the fork tree, the best chain
+open, the latest checkpoint, the batch contract, the fork tree, the best chain
 and the submission outcome.
 Per-header rules belong to `bitcoin-header-validation`. The difficulty period
 `P` is the value HDR-10 gives for the network: 2016 on this crate's mainnet,
@@ -17,9 +17,9 @@ deviation.
 
 The checkpoint set SHALL be fixed at each open, and a submission SHALL never
 extend it. The set SHALL hold exactly one header for each difficulty period,
-from genesis: the period's first header. Entry zero SHALL be the genesis
-block, at height 0. Entry `k` SHALL be at height `P * k`. A period SHALL
-count one full period of work at its entry's bits. Opening an empty core
+from genesis: the period's first header. Checkpoint zero SHALL be the genesis
+block, at height 0. Checkpoint `k` SHALL be at height `P * k`. A period SHALL
+count one full period of work at its checkpoint's bits. Opening an empty core
 SHALL install the headers with their work and make that fork best.
 
 #### Scenario: Set shape
@@ -34,28 +34,28 @@ SHALL install the headers with their work and make that fork best.
 - **THEN** the core holds exactly five headers, at heights 0, 2016, 4032,
   6048 and 8064
 
-#### Scenario: Entry work
+#### Scenario: Checkpoint work
 - **WHEN** the set holds genesis and the first header of period one
-- **THEN** the genesis entry counts one block of work
-- **AND** the second entry counts one full period at the genesis bits plus its
+- **THEN** the genesis checkpoint counts one block of work
+- **AND** the second checkpoint counts one full period at the genesis bits plus its
   own work
 
 #### Scenario: Period work
-- **WHEN** the set holds four entries
-- **THEN** the fourth entry counts one full period at the bits of period zero,
+- **WHEN** the set holds four checkpoints
+- **THEN** the fourth checkpoint counts one full period at the bits of period zero,
   period one and period two, plus its own work
 
 #### Scenario: Sparse region
-- **WHEN** the core opens empty with a set of two entries or more
-- **THEN** a height between two entries holds no header
+- **WHEN** the core opens empty with a set of two checkpoints or more
+- **THEN** a height between two checkpoints holds no header
 
 ### Requirement: [BTC-01] Checkpoint validity
-The set SHALL fail with `CheckpointFormat` before any write when entry zero is
-not the genesis block, or when the set holds no header. The entries are
+The set SHALL fail with `CheckpointFormat` before any write when checkpoint zero is
+not the genesis block, or when the set holds no header. The checkpoints are
 trusted: the core SHALL NOT apply the per-header rules to them.
 
-#### Scenario: First entry is not genesis
-- **WHEN** the first entry holds a header that is not the network genesis
+#### Scenario: First checkpoint is not genesis
+- **WHEN** the first checkpoint holds a header that is not the network genesis
 - **THEN** the open fails with `CheckpointFormat` and the core holds no chain
 
 #### Scenario: Empty set
@@ -232,7 +232,7 @@ SHALL stop the submission with `UnknownAncestor`. A submission SHALL extend a
 fork when the parent is its tip. Otherwise it SHALL create a fork at the
 parent's height plus one, with the fork that holds the parent as its parent.
 A fork's headers SHALL fill contiguous heights from its first height, except for gaps
-between trusted entries. Two forks SHALL not share a first hash.
+between trusted checkpoints. Two forks SHALL not share a first hash.
 
 #### Scenario: Unknown parent
 - **WHEN** the first new header names a block that no fork holds
@@ -332,21 +332,21 @@ ancestor's.
 - **WHEN** the fork that lost best status becomes strictly heavier again
 - **THEN** the core makes it best and its chain is canonical again
 
-#### Scenario: Deep reorg above the floor
-- **WHEN** the final block is at the floor, a fork extends the floor block and
+#### Scenario: Deep reorg above the latest checkpoint
+- **WHEN** the final block is at the latest checkpoint, a fork extends the latest checkpoint block and
   becomes strictly heavier than the best fork
 - **THEN** the core makes it best and its chain becomes canonical, although
-  every canonical height above the floor moved
+  every canonical height above the latest checkpoint moved
 
 #### Scenario: Canonical
 - **WHEN** a fork is best
-- **THEN** its headers from the first entry height to its tip are the canonical
+- **THEN** its headers from the first checkpoint height to its tip are the canonical
   chain
 
 #### Scenario: Two ancestor forks
 - **WHEN** a fork of a fork becomes best
 - **THEN** the canonical chain resolves through both ancestor forks from the
-  first entry to its tip
+  first checkpoint to its tip
 
 #### Scenario: Stale ancestor header
 - **WHEN** a fork of a fork is best and an ancestor fork still holds a

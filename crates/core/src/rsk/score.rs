@@ -52,7 +52,7 @@ const CPV_REACH: u64 = CPV_INTERVAL * 6;
 
 /// The oldest CPV sample height for a tag at `bn`, if it has one.
 ///
-/// The newest sample sits at `64 * floor((bn - 1) / 64)`; the bytes are newest
+/// The newest sample sits at `64 * ((bn - 1) / 64)`; the bytes are newest
 /// first, so the last one is `CPV_REACH` blocks below it.
 pub fn oldest_checkpoint(bn: u32) -> Option<u64> {
     let bn = u64::from(bn);

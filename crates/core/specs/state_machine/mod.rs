@@ -104,7 +104,7 @@ prop_state_machine! {
     ///
     /// This is the composition property: the same model and invariants, but a
     /// short sequence instead of one transition. A live depth can advance the
-    /// mark between steps, so extension, forking, best-fork switching,
+    /// final block between steps, so extension, forking, best-fork switching,
     /// structural gates and clock updates must compose without violating
     /// I1–I15 at any intermediate step.
     #[test]

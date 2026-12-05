@@ -138,7 +138,7 @@ impl<M: ClockMode> Core<M> {
     /// trust tail (see [`checkpoint::in_tail`]). A candidate that fails is
     /// refused, so a tree is only ever rooted at a block tied to Bitcoin.
     pub(crate) fn propose_checkpoint_impl(&self, entry: &RskEntry) -> Result<B256, Error> {
-        let Some(btc_mark) = self.btc_final_block()?.map(|b| b.height) else {
+        let Some(btc_final_height) = self.btc_final_block()?.map(|b| b.height) else {
             return Err(Error::NoChain);
         };
         let btc_tail_start = self.finalized_checkpoint()?.unwrap_or(0);
@@ -148,10 +148,10 @@ impl<M: ClockMode> Core<M> {
                 entry.header.number
             ))
         })?;
-        if !checkpoint::in_tail(anchor, btc_tail_start, btc_mark) {
+        if !checkpoint::in_tail(anchor, btc_tail_start, btc_final_height) {
             return Err(Error::Rootstock(format!(
                 "checkpoint #{}: anchor {anchor} is not in the finalized bitcoin \
-                 range [{btc_tail_start}, {btc_mark}]",
+                 range [{btc_tail_start}, {btc_final_height}]",
                 entry.header.number
             )));
         }
@@ -544,7 +544,7 @@ mod tests {
     }
 
     /// A regtest chain with a usable Bitcoin tail: the trusted checkpoints at
-    /// 0 and 2016, then easy headers up to 4032, so the finality mark is 3932.
+    /// 0 and 2016, then easy headers up to 4032, so the final block is 3932.
     fn btc_with_tail() -> Core<Clocked> {
         let g0 = mine(BlockHash::all_zeros(), 1_600_000_000);
         let g2016 = mine(g0.block_hash(), 1_600_000_001);
@@ -563,7 +563,7 @@ mod tests {
         // 2000 blocks of work, and the tail above the anchor carries 2016.
         core.submit_bitcoin_headers(&run, 1_600_000_001 + 1_200_000)
             .unwrap();
-        // The trusted call is the only writer of the mark after open.
+        // The trusted call is the only writer of the final block after open.
         core.trust_best_chain().unwrap();
         core
     }
@@ -724,14 +724,14 @@ mod tests {
         let core = btc_with_tail();
         assert_eq!(core.tip_height().unwrap(), Some(4032));
 
-        // Height 3000 is canonical and below the finality mark (3932 here).
+        // Height 3000 is canonical and below the final block (3932 here).
         let good = core.header_at(3000).unwrap().unwrap();
         assert!(
             core.propose_checkpoint(&anchored(0, good.block_hash(), 10))
                 .is_ok()
         );
 
-        // Height 4030 is above the finality mark: not finalized yet.
+        // Height 4030 is above the final block: not finalized yet.
         let shallow = core.header_at(4030).unwrap().unwrap();
         let err = core
             .propose_checkpoint(&anchored(1, shallow.block_hash(), 10))

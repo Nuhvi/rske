@@ -59,10 +59,10 @@ impl StateMachineTest for RskeMachine {
                 let outcome = sut.core.apply(Action::TrustBestChain);
                 match &case.last {
                     Prediction::Trusted(expected) => match outcome {
-                        Ok(Outcome::FinalMarkTrusted(got)) => {
+                        Ok(Outcome::FinalBlockTrusted(got)) => {
                             assert_eq!(got, *expected, "the trusted advance diverged")
                         }
-                        other => panic!("expected FinalMarkTrusted, got {other:?}"),
+                        other => panic!("expected FinalBlockTrusted, got {other:?}"),
                     },
                     Prediction::Chain(_) => {
                         panic!("a trusted advance cannot expect a chain outcome")
@@ -209,7 +209,7 @@ pub(super) fn assert_outcome(
 
 /// The fifteen invariants checked after every generated step.
 ///
-/// I1  the checkpoint floor and network never move (BTC-00, BTC-02, BTC-03)
+/// I1  the latest checkpoint and network never move (BTC-00, BTC-02, BTC-03)
 /// I2  fork metadata (id, parent, forkpoint, tip height, hash, work) is exact
 /// I3  every stored (fork, height, hash) row is exact and unique (BTC-06)
 /// I4  the best fork is exact (BTC-07)
@@ -223,9 +223,9 @@ pub(super) fn assert_outcome(
 /// I12 the Rootstock state is untouched (capability isolation)
 /// I13 `height_of` names a stored block as canonical exactly when it is on the
 ///     best chain (BTC-09); the RSK anchor rule reads this
-/// I14 the final block is at or above the checkpoint floor (FIN-00, FIN-01)
+/// I14 the final block is at or above the latest checkpoint (FIN-00, FIN-01)
 /// I15 the store's own structural invariants pass: contiguous reachable rows,
-///     exact hash locations, increasing work, and the floor/mark on the best
+///     exact hash locations, increasing work, and the latest checkpoint/final block on the best
 ///     chain (BTC-08, BTC-09)
 ///
 /// The per-step outcome check (`assert_outcome`) is separate: it pins the exact
@@ -236,17 +236,17 @@ pub(super) fn assert_outcome(
 pub(super) fn check_chain_invariants(sut: &BitcoinSut, model: &BitcoinChainModel) {
     let state = sut.core.state().expect("state");
 
-    // I1, BTC-00/BTC-02/BTC-03: the configured floor and network never move.
+    // I1, BTC-00/BTC-02/BTC-03: the configured latest and network never move.
     assert_eq!(
-        state.checkpoint_floor,
-        Some(model.checkpoint_floor),
-        "the checkpoint floor moved"
+        state.latest_checkpoint,
+        Some(model.latest_checkpoint),
+        "the latest checkpoint moved"
     );
     assert_eq!(state.network, Some(model.network), "the network changed");
 
-    // I14, FIN-00/FIN-01: the final block is the greater of the stored mark
+    // I14, FIN-00/FIN-01: the final block is the greater of the stored final block
     // and the highest trusted checkpoint at or below the tip.
-    check_finality_floor_invariant(&state);
+    check_final_block_invariant(&state);
 
     // I2, BTC-05/BTC-06: every surviving fork's id, parent, forkpoint, tip
     // height, tip hash and cumulative work must match the model.
@@ -341,7 +341,7 @@ pub(super) fn check_chain_invariants(sut: &BitcoinSut, model: &BitcoinChainModel
         "the best chain lost the final block"
     );
 
-    // I10, FIN-09: only the caller clock raises the stored mark.
+    // I10, FIN-09: only the caller clock raises the stored final block.
     assert_eq!(
         state.caller_clock_mark, model.caller_clock_mark,
         "the caller-clock mark diverged"
@@ -391,20 +391,22 @@ fn check_height_of_invariant(sut: &BitcoinSut, model: &BitcoinChainModel) {
     }
 }
 
-/// I14: the final block is at or above the stored checkpoint floor.
+/// I14: the final block is at or above the stored latest checkpoint.
 ///
-/// Split out so the negative control can lower the SUT's mark without tripping
-/// an earlier invariant. FIN-01 makes the mark the greater of the stored block
-/// and the highest trusted checkpoint at or below the tip; a mark below the
-/// floor would also mean the open skipped a trusted entry.
-fn check_finality_floor_invariant(state: &CoreState) {
-    let mark = state.btc_final.expect("an initialized store has a mark");
-    let floor = state
-        .checkpoint_floor
-        .expect("an initialized store has a floor");
+/// Split out so the negative control can lower the SUT's final block without tripping
+/// an earlier invariant. FIN-01 makes the final block the greater of the stored block
+/// and the highest trusted checkpoint at or below the tip; a final block below the
+/// latest would also mean the open skipped a trusted entry.
+fn check_final_block_invariant(state: &CoreState) {
+    let final_block = state
+        .btc_final
+        .expect("an initialized store has a final block");
+    let latest = state
+        .latest_checkpoint
+        .expect("an initialized store has a latest checkpoint");
     assert!(
-        mark.height >= floor,
-        "the final block is below the checkpoint floor"
+        final_block.height >= latest,
+        "the final block is below the latest checkpoint"
     );
 }
 
@@ -526,13 +528,13 @@ fn i13_rejects_a_stale_row_marked_canonical() {
     check_height_of_invariant(&sut, &corrupted);
 }
 
-/// I14 must reject a mark left below the stored checkpoint floor.
+/// I14 must reject a final block left below the stored latest checkpoint.
 ///
-/// The valid history has two checkpoints; the SUT's mark is then moved down to
+/// The valid history has two checkpoints; the SUT's final block is then moved down to
 /// the first one directly, as a legacy store or a broken open would leave it.
 #[test]
-#[should_panic(expected = "the final block is below the checkpoint floor")]
-fn i14_rejects_a_mark_below_the_checkpoint_floor() {
+#[should_panic(expected = "the final block is below the latest checkpoint")]
+fn i14_rejects_a_mark_below_the_latest_checkpoint() {
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
     let high = CHECKPOINT_HEIGHT + crate::DIFFICULTY_PERIOD;
     let second = mine(first.block_hash(), CHECKPOINT_TIME + 1, 1);
@@ -543,11 +545,11 @@ fn i14_rejects_a_mark_below_the_checkpoint_floor() {
     let sut = <RskeMachine as StateMachineTest>::init_test(&case);
     {
         let txn = sut.core.store.write().expect("write");
-        txn.set_finalized(CHECKPOINT_HEIGHT, first.block_hash())
-            .expect("lower the mark");
+        txn.set_final_block(CHECKPOINT_HEIGHT, first.block_hash())
+            .expect("lower the final block");
         txn.commit().expect("commit");
     }
-    check_finality_floor_invariant(&sut.core.state().expect("state"));
+    check_final_block_invariant(&sut.core.state().expect("state"));
 }
 
 /// I15 must reject a row whose cumulative work does not increase.

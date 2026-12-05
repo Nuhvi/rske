@@ -28,7 +28,7 @@ pub(super) enum BitcoinTransitionKind {
     ForkFromLosingAncestor,
     Noop,
     UnknownParent,
-    ForkBelowFloor,
+    ForkBelowLatest,
     ForkBelowFinal,
     ExtendBelowFinalTip,
 }
@@ -44,7 +44,7 @@ impl BitcoinTransitionKind {
             Self::ForkFromLosingAncestor => "fork from losing ancestor",
             Self::Noop => "noop",
             Self::UnknownParent => "unknown parent",
-            Self::ForkBelowFloor => "fork below floor",
+            Self::ForkBelowLatest => "fork below latest checkpoint",
             Self::ForkBelowFinal => "fork below final",
             Self::ExtendBelowFinalTip => "extend below final tip",
         }
@@ -75,7 +75,7 @@ fn valid_parents(model: &BitcoinChainModel) -> Vec<Parent> {
     for fork in model.forks.iter().flatten() {
         for (height, header, _) in &fork.rows {
             let new_fork = *height != fork.tip_height();
-            if new_fork && *height < model.checkpoint_floor {
+            if new_fork && *height < model.latest_checkpoint {
                 continue;
             }
             // Mainnet retargets at a period boundary. The machine submits
@@ -101,11 +101,11 @@ fn valid_parents(model: &BitcoinChainModel) -> Vec<Parent> {
     out
 }
 
-fn below_floor_parents(model: &BitcoinChainModel) -> Vec<Parent> {
+fn below_latest_parents(model: &BitcoinChainModel) -> Vec<Parent> {
     let mut out = Vec::new();
     for fork in model.forks.iter().flatten() {
         for (height, header, _) in &fork.rows {
-            if *height < model.checkpoint_floor && *height != fork.tip_height() {
+            if *height < model.latest_checkpoint && *height != fork.tip_height() {
                 out.push((fork.id, *height, *header));
             }
         }
@@ -118,7 +118,7 @@ fn below_final_parents(model: &BitcoinChainModel) -> Vec<Parent> {
     for fork in model.forks.iter().flatten() {
         for (height, header, _) in &fork.rows {
             let new_fork = *height != fork.tip_height();
-            if !new_fork || *height < model.checkpoint_floor {
+            if !new_fork || *height < model.latest_checkpoint {
                 continue;
             }
             if *height < model.final_height
@@ -143,7 +143,7 @@ fn below_final_tips(model: &BitcoinChainModel) -> Vec<Parent> {
         .flatten()
         .filter(|fork| fork.id != model.best_fork)
         .filter(|fork| !model.contains(fork.id, model.final_height, model.final_hash))
-        .filter(|fork| fork.tip_height() >= model.checkpoint_floor)
+        .filter(|fork| fork.tip_height() >= model.latest_checkpoint)
         .map(|fork| {
             let (height, header, _) = fork.rows.last().expect("a fork has a row");
             (fork.id, *height, *header)
@@ -384,8 +384,8 @@ fn extend_below_final_tip_transition(
         .boxed()
 }
 
-fn fork_below_floor_transition(model: &BitcoinChainModel) -> BoxedStrategy<BitcoinTransition> {
-    let parents = below_floor_parents(model);
+fn fork_below_latest_transition(model: &BitcoinChainModel) -> BoxedStrategy<BitcoinTransition> {
+    let parents = below_latest_parents(model);
     if parents.is_empty() {
         return extend_best_tip(model);
     }
@@ -398,7 +398,7 @@ fn fork_below_floor_transition(model: &BitcoinChainModel) -> BoxedStrategy<Bitco
                 height as u32,
             ),
             now: None,
-            kind: BitcoinTransitionKind::ForkBelowFloor,
+            kind: BitcoinTransitionKind::ForkBelowLatest,
         })
         .boxed()
 }
@@ -415,7 +415,7 @@ fn fork_below_floor_transition(model: &BitcoinChainModel) -> BoxedStrategy<Bitco
 /// - fork from a non-tip block on a losing fork.
 ///
 /// Negative kinds, weight 1 each: a stored duplicate, an unknown parent, a
-/// fork below the checkpoint floor, a fork below the final block and an
+/// fork below the latest checkpoint, a fork below the final block and an
 /// extension of a losing tip that misses the final block.
 ///
 /// A valid extension mines at the parent's bits with a time above both the
@@ -433,7 +433,7 @@ pub(super) fn transition_strategy(model: &BitcoinChainModel) -> BoxedStrategy<Bi
         1 => fork_from_losing_ancestor(model),
         1 => noop_transition(model),
         1 => unknown_transition(),
-        1 => fork_below_floor_transition(model),
+        1 => fork_below_latest_transition(model),
         1 => fork_below_final_transition(model),
         1 => extend_below_final_tip_transition(model),
     ]

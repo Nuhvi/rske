@@ -88,10 +88,10 @@ pub enum Error {
     #[error("network {0} is not supported; use mainnet, testnet3, or regtest")]
     UnsupportedNetwork(Network),
 
-    #[error("fork at height {fork} is at or below the finality mark {finalized}")]
+    #[error("fork at height {fork} is at or below the final block {finalized}")]
     ForkBelowFinalized { fork: u64, finalized: u64 },
 
-    #[error("fork at height {fork} is at or below the checkpoint floor {checkpoint}")]
+    #[error("fork at height {fork} is at or below the latest checkpoint {checkpoint}")]
     ForkBelowCheckpoint { fork: u64, checkpoint: u64 },
 
     #[error("rootstock: {0}")]

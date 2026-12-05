@@ -1,7 +1,7 @@
 //! The price-law bar and the arithmetic of the Bitcoin finality rule.
 //!
 //! This module prices the work the Bitcoin network was expected to do over a
-//! time window. [`crate::btc`] applies the result: the finality mark is a
+//! time window. [`crate::btc`] applies the result: the final block is a
 //! stored block identity, the confirmation depth is the minimum every advance
 //! obeys, and the bar is the evidence a mainnet submission needs.
 //!
@@ -119,7 +119,7 @@ const PRICE_P: f64 = PRICE_N / DBTC_B;
 /// trusted RSK block) and never a CPV sample.
 ///
 /// Whether it is *finalized* is a separate question — see
-/// [`crate::Core::finalized_checkpoints`], which intersects this with the mark.
+/// [`crate::Core::finalized_checkpoints`], which intersects this with the final block.
 #[cfg(test)]
 fn is_checkpoint(height: u64) -> bool {
     height.is_multiple_of(DIFFICULTY_PERIOD)
@@ -278,8 +278,8 @@ pub(crate) fn depth_target(tip: u64, depth: u64, first: u64) -> u64 {
 }
 
 /// Whether `target` is above the stored block, so an advance may move it.
-pub(crate) fn is_above_mark(target: u64, mark: u64) -> bool {
-    target > mark
+pub(crate) fn is_above_final_block(target: u64, final_height: u64) -> bool {
+    target > final_height
 }
 
 /// The clock the bar runs on: the greatest of the caller's clock, the stored
@@ -315,7 +315,7 @@ pub(crate) fn highest_stored_at_or_below<E>(
 mod proofs {
     use super::*;
 
-    /// A mark at or before the network genesis fails closed, before the
+    /// A final block at or before the network genesis fails closed, before the
     /// zero-window rule can turn it into a pass.
     ///
     /// The scale does not reach the guard, so the proof covers the neutral
@@ -369,12 +369,15 @@ mod proofs {
         assert_eq!(depth_target(tip, 0, first), tip);
     }
 
-    /// The mark comparison is strict: a target at the mark does not advance.
+    /// The final block comparison is strict: a target at the final block does not advance.
     #[kani::proof]
-    fn the_mark_comparison_is_strict() {
+    fn the_final_block_comparison_is_strict() {
         let target: u64 = kani::any();
-        let mark: u64 = kani::any();
-        assert_eq!(is_above_mark(target, mark), target > mark);
+        let final_height: u64 = kani::any();
+        assert_eq!(
+            is_above_final_block(target, final_height),
+            target > final_height
+        );
     }
 
     /// The stored-height lookup names the highest stored row at or below
@@ -510,7 +513,7 @@ mod tests {
     /// A clock at the anchor's time is a zero window: no work is expected. A
     /// clock before the anchor's time is not a zero window; the bar fails
     /// closed, because a clockless submission can put a far-future timestamp on
-    /// the block that becomes the mark.
+    /// the block that becomes the final block.
     #[test]
     fn a_zero_window_gives_zero_work() {
         let t0 = 1_789_801_745;
@@ -527,7 +530,7 @@ mod tests {
         assert!(bar(t0, work, GENESIS, t0 + 1, 1.0) > U256::ZERO);
     }
 
-    /// A genesis mark cannot be priced: the bar fails closed, at every scale.
+    /// A genesis final block cannot be priced: the bar fails closed, at every scale.
     #[test]
     fn a_genesis_mark_fails_closed() {
         let work = Work::from_be_bytes([0xff; 32]);
@@ -654,9 +657,9 @@ mod tests {
     /// The block comparison is strict: a target at the block does not move it.
     #[test]
     fn the_block_comparison_is_strict() {
-        assert!(!is_above_mark(100, 100));
-        assert!(is_above_mark(101, 100));
-        assert!(!is_above_mark(99, 100));
+        assert!(!is_above_final_block(100, 100));
+        assert!(is_above_final_block(101, 100));
+        assert!(!is_above_final_block(99, 100));
     }
 
     #[test]

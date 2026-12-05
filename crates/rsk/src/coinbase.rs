@@ -112,7 +112,7 @@ pub fn scan_for_tags(
 
 /// One backwards coinbase scan, one height at a time.
 ///
-/// The scan never goes below [`Core::coinbase_retention_floor`]: stopping at
+/// The scan never goes below [`Core::coinbase_scan_stop`]: stopping at
 /// the newest finalized difficulty boundary keeps a fresh scan from walking the
 /// whole chain. Stored rows below it are kept, not deleted.
 pub struct Scanner<'a> {
@@ -131,13 +131,13 @@ pub struct Scanner<'a> {
     /// Tag states preloaded in read snapshots for the scanned range.
     cached_tags: HashMap<u64, CoinbaseTag>,
     /// Lowest height currently present in `cached_tags`.
-    cache_floor: u64,
+    cache_start: u64,
     last_progress: Instant,
     cache: Option<&'a PeerCache>,
 }
 
 impl<'a> Scanner<'a> {
-    /// Prepare a scan from the current tip down to the retention floor or
+    /// Prepare a scan from the current tip down to the scan stop or
     /// `max_blocks` heights, whichever is nearer.
     pub fn new(core: &Core, config: &'a Config, max_blocks: u64) -> Result<Option<Self>> {
         Self::new_with_cache(core, config, max_blocks, None)
@@ -153,19 +153,19 @@ impl<'a> Scanner<'a> {
         let Some(tip) = core.tip_height()? else {
             return Ok(None);
         };
-        let Some(floor) = core.coinbase_retention_floor()? else {
+        let Some(stop) = core.coinbase_scan_stop()? else {
             return Ok(None);
         };
-        if floor > tip {
+        if stop > tip {
             return Ok(None);
         }
 
         let span = max_blocks.max(1);
-        let start = floor.max(tip.saturating_sub(span - 1));
+        let start = stop.max(tip.saturating_sub(span - 1));
         info!("coinbase: scanning #{tip} down to #{start} (at most {max_blocks} block(s))");
-        let cache_floor = start.max(tip.saturating_sub(TAG_PREFETCH - 1));
+        let cache_start = start.max(tip.saturating_sub(TAG_PREFETCH - 1));
         let cached_tags: HashMap<u64, CoinbaseTag> = core
-            .coinbase_tags(cache_floor, tip)?
+            .coinbase_tags(cache_start, tip)?
             .collect::<Result<_, _>>()?;
 
         Ok(Some(Self {
@@ -182,7 +182,7 @@ impl<'a> Scanner<'a> {
             pool: None,
             pool_tried: false,
             cached_tags,
-            cache_floor,
+            cache_start,
             last_progress: Instant::now(),
             cache,
         }))
@@ -190,7 +190,7 @@ impl<'a> Scanner<'a> {
 
     /// Visit the next height, fetching its coinbase if needed.
     ///
-    /// Returns `None` once the scan floor or block cap is reached. The tuple is
+    /// Returns `None` once the scan stop or block cap is reached. The tuple is
     /// `(height, tag)`; the tag is `None` when the coinbase is untagged or
     /// could not be fetched.
     pub fn next(&mut self, core: &Core) -> Result<Option<(u64, Option<Tag>)>> {
@@ -201,13 +201,13 @@ impl<'a> Scanner<'a> {
         self.blocks += 1;
         self.report.start = Some(height);
 
-        if height < self.cache_floor {
+        if height < self.cache_start {
             let from = self.stop_at.max(height.saturating_sub(TAG_PREFETCH - 1));
             let tags: Vec<_> = core
                 .coinbase_tags(from, height)?
                 .collect::<Result<_, _>>()?;
             self.cached_tags.extend(tags);
-            self.cache_floor = from;
+            self.cache_start = from;
         }
 
         let tag = match self

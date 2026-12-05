@@ -71,9 +71,10 @@ pub struct Config {
     ///
     /// Production always uses the embedded set: mainnet's compiled-in
     /// checkpoint file, or genesis on every other network. Tests may inject a
-    /// list. Entry `k` sits at `k * DIFFICULTY_PERIOD`. An existing store must
-    /// already hold every configured entry at or below its tip; adding entries
-    /// on open is not supported yet, and a submission never extends the set.
+    /// list. Entry `k` sits at `k * DIFFICULTY_PERIOD`. An existing store
+    /// adopts a configured checkpoint above the latest checkpoint when its header
+    /// is already stored and agrees with the final block; a submission never
+    /// extends the set.
     checkpoints: CheckpointSource,
     /// A test-only scale on the bar. Production is exactly 1.0.
     #[cfg(test)]
@@ -233,7 +234,7 @@ impl Config {
 /// mode: [`Clocked`] requires a clock on every Bitcoin header
 /// submission, while [`Clockless`] has no clock and skips the
 /// automatic advance on a submission. A clockless core can still advance the
-/// mark explicitly through `trust_best_chain`.
+/// final block explicitly through `trust_best_chain`.
 ///
 /// The two modes have different submission signatures:
 ///
@@ -320,7 +321,7 @@ impl<M: ClockMode> Core<M> {
                 self.set_rsk_sync_tip_impl(hash)?;
                 Outcome::SyncTipSet
             }
-            Action::TrustBestChain => Outcome::FinalMarkTrusted(self.trust_best_chain_impl()?),
+            Action::TrustBestChain => Outcome::FinalBlockTrusted(self.trust_best_chain_impl()?),
         })
     }
 
@@ -355,7 +356,7 @@ impl<M: ClockMode> Core<M> {
         let mut roots = txn.rsk_roots()?;
         roots.sort_unstable();
 
-        let btc_final = match txn.finalized_mark()? {
+        let btc_final = match txn.final_block()? {
             None => None,
             Some((height, hash)) => {
                 let time = match txn.locate(&hash)? {
@@ -372,7 +373,7 @@ impl<M: ClockMode> Core<M> {
             network: txn.network()?,
             best_fork: txn.best_fork()?,
             btc_final,
-            checkpoint_floor: txn.checkpoint_floor()?,
+            latest_checkpoint: txn.latest_checkpoint()?,
             caller_clock_mark: txn.caller_clock_mark()?,
             forks,
             rootstock: RskState {
@@ -527,7 +528,7 @@ pub(crate) enum Outcome {
     CheckpointProposed(B256),
     RskSubmitted(RskSubmitOutcome),
     SyncTipSet,
-    FinalMarkTrusted(crate::BtcFinalBlock),
+    FinalBlockTrusted(crate::BtcFinalBlock),
 }
 
 /// The whole stored state. Test-only: the state-machine oracle compares it
@@ -540,7 +541,7 @@ pub(crate) struct CoreState {
     /// The Bitcoin final block as a stored block identity.
     pub(crate) btc_final: Option<crate::BtcFinalBlock>,
     /// The height of the highest stored trusted checkpoint.
-    pub(crate) checkpoint_floor: Option<u64>,
+    pub(crate) latest_checkpoint: Option<u64>,
     /// The greatest caller clock seen, if any.
     pub(crate) caller_clock_mark: Option<u64>,
     pub(crate) forks: Vec<ForkState>,

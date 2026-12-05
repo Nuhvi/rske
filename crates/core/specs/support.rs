@@ -11,7 +11,7 @@
 //!
 //! The deterministic scenarios start at [`CHECKPOINT_HEIGHT`] with
 //! [`EASY_BITS`], so headers mine in a few hashes. The generated histories
-//! sample a checkpoint floor near the current tip, with a tail back to about
+//! sample a latest checkpoint near the current tip, with a tail back to about
 //! ten years ago.
 
 use alloy_primitives::U256;
@@ -103,8 +103,8 @@ impl History {
             previous_work = work;
             rows.push((*height, *header, cumulative));
         }
-        let floor = checkpoints.last().expect("checked non-empty").0;
-        let floor_hash = checkpoints
+        let latest = checkpoints.last().expect("checked non-empty").0;
+        let latest_hash = checkpoints
             .last()
             .expect("checked non-empty")
             .1
@@ -119,8 +119,8 @@ impl History {
                 rows,
             }],
             best_fork: 0,
-            final_height: floor,
-            final_hash: floor_hash,
+            final_height: latest,
+            final_hash: latest_hash,
             caller_clock: None,
         }
     }
@@ -289,7 +289,7 @@ impl History {
             self.checkpoints[0].0.is_multiple_of(DIFFICULTY_PERIOD),
             "the first checkpoint must start a period"
         );
-        let floor = self.checkpoints.last().expect("checked non-empty").0;
+        let latest = self.checkpoints.last().expect("checked non-empty").0;
         assert_eq!(self.forks[0].id, 0);
         assert_eq!(self.forks[0].parent, None);
         assert_eq!(self.forks[0].forkpoint, self.checkpoints[0].0);
@@ -307,7 +307,7 @@ impl History {
             for (height, header, work) in &fork.rows {
                 if let Some(previous) = previous_height {
                     assert!(*height > previous, "fork rows must ascend");
-                    if fork.parent.is_some() || *height > floor {
+                    if fork.parent.is_some() || *height > latest {
                         assert_eq!(*height, previous + 1, "rows must be contiguous");
                     }
                 } else if fork.parent.is_some() {
@@ -327,8 +327,8 @@ impl History {
                     "a child fork must start above its parent's forkpoint"
                 );
                 assert!(
-                    fork.forkpoint > floor,
-                    "a child fork must start above the checkpoint floor"
+                    fork.forkpoint > latest,
+                    "a child fork must start above the latest checkpoint"
                 );
                 assert_eq!(
                     fork.forkpoint_hash,
@@ -356,17 +356,17 @@ impl History {
             );
         }
         for (height, _, _) in &self.forks[0].rows {
-            if *height < floor {
+            if *height < latest {
                 assert!(
                     self.checkpoints.iter().any(|(h, _)| h == height),
-                    "only checkpoints may sit below the floor"
+                    "only checkpoints may sit below the latest checkpoint"
                 );
             }
         }
-        for height in floor + 1..=self.forks[0].tip_height() {
+        for height in latest + 1..=self.forks[0].tip_height() {
             assert!(
                 self.forks[0].rows.iter().any(|(h, _, _)| *h == height),
-                "trunk rows above the floor must be contiguous"
+                "trunk rows above the latest checkpoint must be contiguous"
             );
         }
 
@@ -378,8 +378,8 @@ impl History {
             );
         }
         assert!(
-            self.final_height >= floor,
-            "the final block is at or above the floor"
+            self.final_height >= latest,
+            "the final block is at or above the latest checkpoint"
         );
         assert!(
             self.final_height <= best.tip_height(),
@@ -440,7 +440,7 @@ fn core_from_history_with(
         }
         txn.rebuild_canonical(history.best_fork)?;
         txn.set_best_fork(history.best_fork)?;
-        txn.set_finalized(history.final_height, history.final_hash)?;
+        txn.set_final_block(history.final_height, history.final_hash)?;
         if let Some(now) = history.caller_clock {
             txn.set_caller_clock_mark(now)?;
         }

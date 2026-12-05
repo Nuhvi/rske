@@ -152,7 +152,7 @@ fn rsk_fixture() -> &'static RskFixture {
     static FIXTURE: OnceLock<RskFixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
         let core = btc_with_tail();
-        let mark = core
+        let final_height = core
             .btc_final_block()
             .expect("read")
             .map(|b| b.height)
@@ -172,13 +172,13 @@ fn rsk_fixture() -> &'static RskFixture {
         let h2016 = header(2016);
         let h2500 = header(2500);
         let h3000 = header(3000);
-        let h_mark = header(mark);
+        let h_final = header(final_height);
         let h4000 = header(4000);
 
         let a = rsk_entry(0, B256::ZERO, h2016, 2_000, 0);
         let b = rsk_entry(1, a.hash(), h2500, 1_000, 1);
         let c = rsk_entry(2, b.hash(), h3000, 500, 2);
-        let d = rsk_entry(0, B256::ZERO, h_mark, 3_000, 3);
+        let d = rsk_entry(0, B256::ZERO, h_final, 3_000, 3);
         let e = rsk_entry(0, B256::ZERO, h4000, 10, 4);
         let f = rsk_entry(0, B256::ZERO, BlockHash::all_zeros(), 10, 5);
         let g = rsk_entry(0, B256::ZERO, BlockHash::from_byte_array([0x77; 32]), 10, 6);
@@ -194,7 +194,7 @@ fn rsk_fixture() -> &'static RskFixture {
                     number: entry.header.number,
                     difficulty: entry.difficulty,
                     anchor_ok: anchor_height
-                        .is_some_and(|height| (tail_start..=mark).contains(&height)),
+                        .is_some_and(|height| (tail_start..=final_height).contains(&height)),
                 }
             })
             .collect();
@@ -454,11 +454,11 @@ fn r1_a_stale_ancestor_anchor_is_refused() {
     assert_eq!(history.best_fork, fork_id);
 
     // The final block is on the winning child, above the stale trunk rows.
-    let mark_height = CHECKPOINT_HEIGHT + 8;
-    let mark_hash = history
-        .chain_block(fork_id, mark_height)
-        .expect("the canonical mark");
-    history.set_final(mark_height, mark_hash);
+    let final_height = CHECKPOINT_HEIGHT + 8;
+    let final_hash = history
+        .chain_block(fork_id, final_height)
+        .expect("the canonical final block");
+    history.set_final(final_height, final_hash);
 
     let stale_height = CHECKPOINT_HEIGHT + 7;
     let stale = history

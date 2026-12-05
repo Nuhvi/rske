@@ -2,9 +2,9 @@
 
 ## Purpose
 
-The Core decides which Bitcoin block it treats as final: the block it will not
+The Core decides which Bitcoin block it treats as final: the final block it will not
 reorg. The fork gate refuses a chain that excludes that block. A caller builds
-on the block: the Rootstock scan starts from it, and the finalized period
+on the final block: the Rootstock scan starts from it, and the finalized period
 boundaries come from it.
 
 The rule needs one work comparison against a price-law bar, one margin on that
@@ -26,15 +26,15 @@ canonical header or a coinbase.
 
 #### Scenario: Empty state
 - **WHEN** the Core opens with no chain and a trusted checkpoint set
-- **THEN** the final block is the highest entry
-- **AND** the block at that height is present
+- **THEN** the final block is the highest checkpoint
+- **AND** the final block at that height is present
 
 #### Scenario: Reopen
 - **WHEN** the Core reopens with the same trusted checkpoint set
 - **THEN** the final block is the same block
 
 #### Scenario: Lower target
-- **WHEN** an advance would name a block at or below the block
+- **WHEN** an advance would name a block at or below the final block
 - **THEN** the final block does not move
 
 #### Scenario: Canonical headers stay
@@ -42,7 +42,7 @@ canonical header or a coinbase.
 - **THEN** every canonical header stays
 - **AND** every canonical coinbase stays
 
-#### Scenario: The block is present
+#### Scenario: The final block is present
 - **WHEN** the final block moves
 - **THEN** its block is at its height on the best fork
 
@@ -127,7 +127,7 @@ advance SHALL occur only when the target is above the final block.
 
 #### Scenario: At the depth
 - **WHEN** the depth is 100 and the tip is 101 blocks above the final block
-- **THEN** the target is the block at the tip height minus 100
+- **THEN** the target is the final block at the tip height minus 100
 
 #### Scenario: Depth zero
 - **WHEN** the depth is 0
@@ -135,14 +135,14 @@ advance SHALL occur only when the target is above the final block.
 
 #### Scenario: Depth below the coinbase maturity
 - **WHEN** the depth is 50 and the tip is 100 blocks above the final block
-- **THEN** the target is the block at the tip height minus 50
+- **THEN** the target is the final block at the tip height minus 50
 
-#### Scenario: Target at the block
+#### Scenario: Target at the final block
 - **WHEN** the depth is 100 and the tip is 100 blocks above the final block
 - **THEN** the target is the final block
 - **AND** the final block does not move
 
-#### Scenario: Target below the block
+#### Scenario: Target below the final block
 - **WHEN** the depth is 100 and the tip is 99 blocks above the final block
 - **THEN** the target is below the final block
 - **AND** the final block does not move
@@ -160,10 +160,10 @@ and SHALL advance it to the target when the target is above it.
 
 #### Scenario: Advance
 - **WHEN** the depth is 100 and the tip is 200 blocks above the final block
-- **THEN** the call advances to the block at height `tip - 100`
+- **THEN** the call advances to the final block at height `tip - 100`
 - **AND** the call returns that block
 
-#### Scenario: Target at or below the block
+#### Scenario: Target at or below the final block
 - **WHEN** the depth is 100 and the tip is 90 blocks above the final block
 - **THEN** the call returns the final block
 - **AND** the final block does not move
@@ -244,7 +244,7 @@ give zero work. A very large window SHALL fail closed.
 - **WHEN** the clock equals the final block's time
 - **THEN** the estimate is zero
 
-#### Scenario: One second from the block
+#### Scenario: One second from the final block
 - **WHEN** the clock is one second after the final block's time
 - **THEN** the estimate is above zero
 
@@ -264,17 +264,17 @@ hashrate at that header's time. `T` SHALL be the window from that header's
 time to the effective clock. `omega(T)` SHALL be `exp(-(T / 2.3 y)^2)`.
 
 #### Scenario: Distance above one
-- **WHEN** the block implies more hashrate than the median law and the
+- **WHEN** the final block implies more hashrate than the median law and the
   window is positive
 - **THEN** the bar is above the estimate
 
 #### Scenario: Distance below one
-- **WHEN** the block implies less hashrate than the median law and the
+- **WHEN** the final block implies less hashrate than the median law and the
   window is positive
 - **THEN** the bar is below the estimate
 
 #### Scenario: Distance of one
-- **WHEN** the block implies the median-law hashrate
+- **WHEN** the final block implies the median-law hashrate
 - **THEN** the bar equals the estimate
 
 #### Scenario: Weight at the decay constant
@@ -294,7 +294,7 @@ The advance SHALL use the greatest of the caller's clock, the last recorded call
 clock and the chain time at the tip. The chain time SHALL be the median of the
 11 headers ending at the tip, or the tip's time when one is missing. A clocked
 submission that adds a header SHALL record the caller's clock when greater,
-even on a bar failure or a target at or below the block. The chain time SHALL
+even on a bar failure or a target at or below the final block. The chain time SHALL
 NOT be recorded. A no-op, a refusal and `trust_best_chain()` SHALL NOT change the
 recorded clock.
 
@@ -314,7 +314,7 @@ recorded clock.
 - **WHEN** the caller's clock is below the recorded caller clock
 - **THEN** the advance uses the recorded clock
 
-#### Scenario: Chain time floor
+#### Scenario: Chain time lower bound
 - **WHEN** the caller's clock is below the chain time at the tip
 - **THEN** the advance uses the chain time
 - **AND** the chain time is not recorded
@@ -327,7 +327,7 @@ recorded clock.
 - **WHEN** a clocked submission adds a new header but the bar fails
 - **THEN** the recorded clock is the caller's clock
 
-#### Scenario: Target at or below the block
+#### Scenario: Target at or below the final block
 - **WHEN** a clocked submission adds a new header and the target is at or
   below the final block
 - **THEN** the recorded clock is the caller's clock
@@ -343,18 +343,18 @@ recorded clock.
 ### Requirement: [FIN-10] The automatic advance
 A submission that carries a clock and adds at least one new header SHALL try
 the advance after it adds its headers and picks the best fork. The advance
-SHALL move the block when the target is above it and the received work meets
-the bar. A submission with no clock SHALL NOT move the block. A submission
-that fails the bar SHALL keep its headers and leave the block unchanged.
+SHALL move the final block when the target is above it and the received work meets
+the bar. A submission with no clock SHALL NOT move the final block. A submission
+that fails the bar SHALL keep its headers and leave the final block unchanged.
 
 #### Scenario: Advance
 - **WHEN** the tip is 200 blocks above the final block, the depth is 100 and
   the received work meets the bar
-- **THEN** the final block is the block at height `tip - 100`
+- **THEN** the final block is the final block at height `tip - 100`
 
 #### Scenario: One above the depth
 - **WHEN** the tip is 101 blocks above the final block and the bar passes
-- **THEN** the final block is the block at height `tip - 100`
+- **THEN** the final block is the final block at height `tip - 100`
 
 #### Scenario: At the depth
 - **WHEN** the tip is 100 blocks above the final block
@@ -370,9 +370,9 @@ that fails the bar SHALL keep its headers and leave the block unchanged.
 - **THEN** the final block does not move
 
 #### Scenario: Zero bar
-- **WHEN** the bar is zero and the tip is above the block by more than the
+- **WHEN** the bar is zero and the tip is above the final block by more than the
   depth
-- **THEN** the final block is the block at height `tip - 100`
+- **THEN** the final block is the final block at height `tip - 100`
 
 #### Scenario: Failure keeps the headers
 - **WHEN** the final block does not move
