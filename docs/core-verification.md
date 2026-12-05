@@ -29,7 +29,7 @@ The pieces, if you need to run one in isolation:
 | `cargo mutants -p rsk-core -f FILE -- --lib` | one source file, on demand |
 
 CI runs the workspace suite with `cargo nextest` and the documentation tests in
-`.github/workflows/ci.yml`. The proofs, mutation and fuzz jobs live in
+`.github/workflows/ci.yml`. The proof and mutation jobs live in
 `.github/workflows/verify.yml`.
 
 Useful environment variables and filters:
@@ -50,7 +50,7 @@ rule they touch, not above it.
 | 2. State machine | `proptest-state-machine` | sequences, against a reference model |
 | 3. Exhaustive search | a breadth-first driver | every reachable state in a small space |
 | 4. Mutation | `cargo-mutants` | that the tests constrain the code |
-| 5. Symbolic | Kani, fuzzing | all inputs, or untrusted bytes |
+| 5. Symbolic | Kani | all inputs |
 
 ## Layer 1: capability scenarios
 
@@ -202,7 +202,7 @@ Decide the class first. Do not write a test to make a survivor disappear.
 An exclusion needs a stated reason. Put it in `.cargo/mutants.toml`, next to the
 pattern. Do not exclude a function that computes a value.
 
-## Layer 5: Kani and fuzzing
+## Layer 5: Kani
 
 **Kani** proves a property for all inputs. Use it for the pure arithmetic that a
 random test samples poorly: target and retarget arithmetic, work comparison,
@@ -212,15 +212,12 @@ file, so it can reach private helpers. Run one proof at a time. A proof that
 reasons about a symbolic sort or about floating point is slow in CBMC; keep a
 harness to integer arithmetic and concrete network parameters.
 
-**Fuzzing** finds a crash in a byte parser. Two layers cover the untrusted
-bytes:
-
-- `crates/core/tests/robustness.rs` runs under `cargo test` with the `bolero`
-  proptest engine. It feeds arbitrary bytes to every external parser and is the
-  fast check on every commit.
-- `fuzz/` holds the `cargo-fuzz` targets. Run one with
-  `cargo fuzz run <target>`. They need a C++ toolchain for `libfuzzer-sys`; a
-  host without one keeps the bolero layer and skips this one.
+Byte parsers are covered by ordinary unit tests rather than a dedicated fuzzing
+layer. The parsers either sit on a trusted, compiled-in file or delegate the
+decode to a library that is fuzzed upstream, so a local harness mostly retested
+a dependency. Test the parser contract directly: a malformed input is rejected
+with the named error, an oversized or truncated frame is rejected without
+allocating or panicking, and the error names the failing line or field.
 
 ## Where confidence comes from
 

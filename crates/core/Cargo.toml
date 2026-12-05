@@ -18,7 +18,6 @@ workspace = true
 
 [dev-dependencies]
 anyhow = "1.0.104"
-bolero = "0.13"
 proptest = "1"
 # 0.9 is source-identical but requires proptest 1.12; 0.8 keeps the current 1.11.
 proptest-state-machine = "0.8"

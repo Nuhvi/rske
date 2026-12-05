@@ -43,12 +43,13 @@ rules:
       and public `Core` types. Do not copy implementation branches into the
       reference model.
     - Name every verification layer in the tasks. The layers are scenario,
-      state machine, mutation, Kani and fuzzing. State each layer the change
-      uses and each it skips, with the reason.
+      state machine, mutation and Kani. State each layer the change uses and
+      each it skips, with the reason.
     - Pure integer arithmetic adds a `#[kani::proof]` in a
       `#[cfg(kani)] mod proofs` block in the file that owns the function.
-    - A new byte parser adds a bolero check in
-      `crates/core/tests/robustness.rs` and a target in `fuzz/`.
+    - A new byte parser adds unit tests for its reject paths, including
+      malformed input, an oversized or truncated frame, and the named error
+      with its line or field.
     - Run `openspec validate --all --strict` and
       `cargo test -p rsk-core --lib specs::` in the integration gate.
     - Audit test completeness with a scoped mutation run, one file at a time.

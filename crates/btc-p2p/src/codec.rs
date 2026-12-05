@@ -197,4 +197,38 @@ mod tests {
         assert_eq!(decoded, ping, "the alert must be skipped, not surfaced");
         Ok(())
     }
+
+    /// A frame header that claims an enormous payload is rejected from the
+    /// 24-byte envelope alone, before anything allocates for it.
+    #[test]
+    fn oversized_payload_is_rejected_from_the_envelope() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&MAGIC.to_bytes());
+        let mut cmd = [0u8; 12];
+        cmd[..5].copy_from_slice(b"block");
+        bytes.extend_from_slice(&cmd);
+        bytes.extend_from_slice(&(MAX_MESSAGE_SIZE as u32 + 1).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 4]);
+        assert_eq!(bytes.len(), 24, "envelope only");
+
+        let err = read_message(&mut bytes.as_slice()).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+    }
+
+    /// A payload shorter than its declared length is an I/O error, not a panic
+    /// and not a decode into a half-read frame.
+    #[test]
+    fn truncated_payload_is_an_io_error() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&MAGIC.to_bytes());
+        let mut cmd = [0u8; 12];
+        cmd[..4].copy_from_slice(b"ping");
+        bytes.extend_from_slice(&cmd);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 4]);
+        // The header promises four payload bytes; the stream has none.
+
+        let err = read_message(&mut bytes.as_slice()).unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "got {err:?}");
+    }
 }

@@ -188,36 +188,3 @@ jobs:
           name: mutants-${{ strategy.job-index }}
           path: mutants.out
           if-no-files-found: ignore
-
-  fuzz-smoke:
-    if: github.event_name != 'workflow_dispatch'
-    # Non-blocking until the first green run: the fuzz crate has not been built
-    # on Linux yet.
-    continue-on-error: true
-    timeout-minutes: 30
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@nightly
-
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-fuzz
-
-      - name: Build targets
-        working-directory: fuzz
-        run: |
-          # taiki-e installs the musl build of cargo-fuzz. That build defaults
-          # the target to x86_64-unknown-linux-musl, and the runner has no std
-          # for it. Build for the host instead.
-          host=$(rustc -vV | sed -n 's/^host: //p')
-          cargo fuzz build --target "$host"
-
-      - name: Smoke run
-        working-directory: fuzz
-        run: |
-          host=$(rustc -vV | sed -n 's/^host: //p')
-          for target in checkpoints_text rsk_header_rlp btc_message; do
-            cargo fuzz run --target "$host" "$target" -- -runs=10000
-          done

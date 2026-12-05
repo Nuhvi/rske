@@ -91,4 +91,65 @@ mod tests {
             "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
         );
     }
+
+    /// A valid 80-byte header on its own line parses; blank lines are skipped.
+    #[test]
+    fn parse_text_accepts_blank_lines_and_a_valid_header() {
+        use bitcoin::Network;
+        use bitcoin::blockdata::constants::genesis_block;
+        use bitcoin::consensus::Encodable;
+
+        let genesis = genesis_block(Network::Bitcoin);
+        let mut bytes = Vec::new();
+        genesis
+            .header
+            .consensus_encode(&mut bytes)
+            .expect("vec is infallible");
+        let text = format!("\n  {}\n\n", hex::encode(bytes));
+
+        let parsed = parse_text(&text).expect("valid header parses");
+        assert_eq!(parsed, vec![(0, genesis.header)]);
+    }
+
+    /// Non-hex text is reported against the line it came from, not a panic.
+    #[test]
+    fn parse_text_rejects_non_hex() {
+        let err = parse_text("zz").unwrap_err();
+        assert!(
+            matches!(err, Error::CheckpointFormat { line: 0, .. }),
+            "got {err:?}"
+        );
+    }
+
+    /// Hex that does not decode to one 80-byte header is rejected.
+    #[test]
+    fn parse_text_rejects_a_short_header() {
+        let err = parse_text("00").unwrap_err();
+        assert!(
+            matches!(err, Error::CheckpointFormat { line: 0, .. }),
+            "got {err:?}"
+        );
+    }
+
+    /// A bad later line is named relative to the non-empty lines before it.
+    #[test]
+    fn parse_text_reports_the_failing_line() {
+        use bitcoin::Network;
+        use bitcoin::blockdata::constants::genesis_block;
+        use bitcoin::consensus::Encodable;
+
+        let genesis = genesis_block(Network::Bitcoin);
+        let mut bytes = Vec::new();
+        genesis
+            .header
+            .consensus_encode(&mut bytes)
+            .expect("vec is infallible");
+        let text = format!("{}\nzz", hex::encode(bytes));
+
+        let err = parse_text(&text).unwrap_err();
+        assert!(
+            matches!(err, Error::CheckpointFormat { line: 1, .. }),
+            "got {err:?}"
+        );
+    }
 }
