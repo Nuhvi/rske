@@ -51,68 +51,91 @@ canonical header or a coinbase.
 - **THEN** the time is the header's time
 
 ### Requirement: [FIN-01] Open
-On open, the final block SHALL be the greater of the current final block and the
-highest held trusted checkpoint. A checkpoint above the best-fork tip SHALL NOT
-move or be adopted. A checkpoint below the current final block SHALL NOT move
-it.
+On open, the Core SHALL reconcile the configured checkpoints with the store. A
+checkpoint whose header is stored SHALL be held or adopted when it agrees with
+the final block. A missing header SHALL be skipped, but a stored checkpoint
+below a missing one SHALL fail with `CheckpointHole`, so adoption leaves no
+hole. A checkpoint above the final block SHALL select its chain, whose highest
+held checkpoint becomes the final block. A checkpoint that contradicts the
+final block SHALL fail.
 
-#### Scenario: Checkpoint above the best-fork tip
-- **WHEN** a trusted checkpoint is above the best-fork tip
-- **THEN** the open ignores it for the final block
-- **AND** it is never adopted
+#### Scenario: Checkpoint below the final block
+- **WHEN** the open adopts a checkpoint on the best chain at or below the final
+  block
+- **THEN** the checkpoint is added
+- **AND** the final block does not move
 
-#### Scenario: Lower trusted checkpoint
-- **WHEN** the Core reopens with a trusted checkpoint below the current final block
-- **THEN** the final block is unchanged
+#### Scenario: Checkpoint above the final block on the best chain
+- **WHEN** the open adopts a checkpoint on the best chain above the final block
+- **THEN** the checkpoint is added
+- **AND** the final block becomes the checkpoint
+
+#### Scenario: Checkpoint above the final block on another chain
+- **WHEN** the open adopts a checkpoint above the final block on another stored
+  chain that forked after the final block
+- **THEN** the checkpoint is added
+- **AND** the best chain switches to that chain
+- **AND** the final block becomes the checkpoint
+
+#### Scenario: Missing checkpoint below a stored checkpoint
+- **WHEN** the open would add a checkpoint while an earlier configured checkpoint
+  at a difficulty-period boundary has no stored header
+- **THEN** the open fails with `CheckpointHole` and changes nothing
+
+#### Scenario: Checkpoint contradicts the final block
+- **WHEN** a checkpoint at or below the final block is not on the final block's
+  chain, or a checkpoint above it is on a stored chain that does not contain
+  the final block
+- **THEN** the open fails with `CheckpointContradictsFinal` and changes nothing
 
 ### Requirement: [FIN-02] Fork gate
 A submission SHALL refuse a header whose chain does not contain the final
-block with `ForkBelowFinalized`, after the checkpoint floor test. A chain
-contains the block when its block at the block's height, found by a parent
+block with `ForkBelowFinalized`, after the latest checkpoint test. A chain
+contains the final block when its block at the final block's height, found by a parent
 walk, is the final block. The best chain SHALL contain the final block after
-every accepted submission. A new fork at or below the checkpoint floor SHALL
+every accepted submission. A new fork at or below the latest checkpoint SHALL
 fail with `ForkBelowCheckpoint` first.
 
-#### Scenario: New fork at the block
-- **WHEN** a submission starts a new fork at the block's height
+#### Scenario: New fork at the final block
+- **WHEN** a submission starts a new fork at the final block's height
 - **THEN** the submission fails with `ForkBelowFinalized`
 - **AND** the state is unchanged
 
-#### Scenario: New fork below the block
-- **WHEN** a submission starts a new fork below the block's height, above the
-  checkpoint floor
+#### Scenario: New fork below the final block
+- **WHEN** a submission starts a new fork below the final block's height, above the
+  latest checkpoint
 - **THEN** the submission fails with `ForkBelowFinalized`
 - **AND** the state is unchanged
 
-#### Scenario: New fork one above the block
-- **WHEN** a submission starts a new fork at the block's height plus one, with
-  the block on its parent chain
+#### Scenario: New fork one above the final block
+- **WHEN** a submission starts a new fork at the final block's height plus one, with
+  the final block on its parent chain
 - **THEN** the submission accepts the fork
 - **AND** the core holds it
 
 #### Scenario: Canonical chain extends
 - **WHEN** a submission extends the canonical chain, whose first height is below
-  the block
+  the final block
 - **THEN** the submission accepts the header
 - **AND** the core holds it
 
-#### Scenario: Fork contains the block
-- **WHEN** a fork's chain contains the block and a submission extends it
+#### Scenario: Fork contains the final block
+- **WHEN** a fork's chain contains the final block and a submission extends it
 - **THEN** the submission accepts the header
-- **AND** the best chain still contains the block
+- **AND** the best chain still contains the final block
 
-#### Scenario: Fork below the block
-- **WHEN** a fork's tip is below the block and a submission extends it
+#### Scenario: Fork below the final block
+- **WHEN** a fork's tip is below the final block and a submission extends it
 - **THEN** the submission fails with `ForkBelowFinalized`
 - **AND** the state is unchanged
 
-#### Scenario: Fork of a fork above the block
-- **WHEN** a fork's chain contains the block and a submission extends a
-  fork of that fork above the block
+#### Scenario: Fork of a fork above the final block
+- **WHEN** a fork's chain contains the final block and a submission extends a
+  fork of that fork above the final block
 - **THEN** the submission accepts the header
 
-#### Scenario: Checkpoint floor precedence
-- **WHEN** a submission starts a new fork at or below the checkpoint floor
+#### Scenario: Latest checkpoint precedence
+- **WHEN** a submission starts a new fork at or below the latest checkpoint
 - **THEN** the submission fails with `ForkBelowCheckpoint`
 - **AND** not with `ForkBelowFinalized`
 
@@ -178,29 +201,19 @@ and SHALL advance it to the target when the target is above it.
 
 ### Requirement: [FIN-05] The advance
 An advance SHALL write the final block atomically. The advance SHALL NOT
-change the block when the target is at or below the block or the bar fails. A
-successful advance SHALL change only the final block; every fork and header stays.
+change the final block when the target is at or below the final block or the bar
+fails. A successful advance SHALL change only the final block; every fork and
+header stays.
 
 #### Scenario: Advance
-- **WHEN** the target is above the block and the bar passes
+- **WHEN** the target is above the final block and the bar passes
 - **THEN** the final block is the target
 
-#### Scenario: Failure keeps the block and the headers
+#### Scenario: Failure keeps the final block and the headers
 - **WHEN** the bar fails
 - **THEN** the final block is unchanged
 - **AND** every header the submission added stays
 - **AND** every canonical coinbase is unchanged
-
-#### Scenario: Idempotent
-- **WHEN** an advance runs and a second advance runs at the same tip with the
-  same clock
-- **THEN** the second advance does not move the final block
-
-#### Scenario: Headers stay
-- **WHEN** the advance moves the block past a fork whose chain does not contain
-  the block
-- **THEN** the fork and its headers stay
-- **AND** the fork gate refuses to extend it
 
 ### Requirement: [FIN-06] Work evidence
 **Source**: [Partition-safe IBD](https://github.com/Nuhvi/partition-safe-ibd)

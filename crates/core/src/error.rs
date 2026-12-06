@@ -41,13 +41,16 @@ pub enum Error {
         configured: BlockHash,
     },
 
+    #[error(
+        "the configured checkpoint at height {height} has no stored header below a later checkpoint"
+    )]
+    CheckpointHole { height: u64 },
+
     #[error("malformed trusted checkpoint line {line}: {detail}")]
     CheckpointFormat { line: usize, detail: String },
 
-    #[error(
-        "the store does not hold the configured checkpoint at height {height}; adopting new checkpoints on an existing store is not supported yet"
-    )]
-    CheckpointNotHeld { height: u64 },
+    #[error("checkpoint at height {height} contradicts the final block at height {finalized}")]
+    CheckpointContradictsFinal { height: u64, finalized: u64 },
 
     #[error("unknown ancestor {0}: the batch does not link to any stored header")]
     UnknownAncestor(BlockHash),

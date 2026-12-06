@@ -64,35 +64,19 @@ trusted: the core SHALL NOT apply the per-header rules to them.
 
 ### Requirement: [BTC-02] Chain identity
 Opening a core that already holds a chain SHALL compare the network, failing
-with `NetworkMismatch` on a difference. Every configured entry at or below the
-best-fork tip SHALL already be held and match the header there, or the open
-SHALL fail. An entry the store does not hold SHALL fail with
-`CheckpointNotHeld`; a held entry that differs SHALL fail with
-`CheckpointMismatch`. An entry above the tip SHALL be ignored. The highest held
-entry SHALL be on the best-fork chain at or below the tip.
+with `NetworkMismatch` on a difference. A held checkpoint SHALL match its stored
+header, or the open SHALL fail with `CheckpointMismatch`. The checkpoint
+reconciliation, including adoption and the latest checkpoint, is in
+`bitcoin-finality` FIN-01.
 
 #### Scenario: Reopen
 - **WHEN** the core reopens with the same network and the same set
 - **THEN** the open succeeds and adds no header
 
-#### Scenario: Entry not held
-- **WHEN** the core opens with an entry at or below the tip that the store
-  does not hold
-- **THEN** the open fails with `CheckpointNotHeld` and adds nothing
-
-#### Scenario: Best fork stays
-- **WHEN** the open succeeds
-- **THEN** the best fork is the same fork it was before the open
-
 #### Scenario: Shorter set
 - **WHEN** the core opens with a shorter set on the same chain
-- **THEN** the open succeeds, the core keeps its floor and tip, and it adds
-  and removes nothing
-
-#### Scenario: Entry above the best-fork tip
-- **WHEN** a configured entry sits above the best-fork tip
-- **THEN** the open succeeds, the entry is ignored and never adopted, and the
-  floor stays
+- **THEN** the open succeeds, the core keeps its latest checkpoint and tip, and
+  it adds and removes nothing
 
 #### Scenario: Different network
 - **WHEN** the core opens with a different network
@@ -100,58 +84,49 @@ entry SHALL be on the best-fork chain at or below the tip.
 - **AND** the core is unchanged
 
 #### Scenario: Different checkpoint
-- **WHEN** a configured entry differs from the header at its height
+- **WHEN** a held checkpoint differs from its stored header
 - **THEN** the open fails with `CheckpointMismatch` and names the height, the
-  held hash and the configured hash
+  stored hash and the configured hash
 - **AND** the core is unchanged
 
-#### Scenario: Highest entry off the best chain
-- **WHEN** the highest held entry is not on the best-fork chain
-- **THEN** the open fails and changes nothing
+### Requirement: [BTC-03] Latest checkpoint
+The latest checkpoint SHALL be the height of the highest trusted checkpoint the
+core holds, and the best chain SHALL contain it. A submission SHALL refuse a new
+fork at or below it with `ForkBelowCheckpoint`, except that extending an existing
+fork skips the test. A fork above it passes, except that the finality gate in
+`bitcoin-finality` refuses a chain that does not contain the final block.
 
-#### Scenario: Highest entry above the tip
-- **WHEN** the highest held entry is above the best-fork tip
-- **THEN** the open fails and changes nothing
-
-### Requirement: [BTC-03] Checkpoint floor
-The checkpoint floor SHALL be the height of the highest trusted entry that the
-core holds. A submission SHALL refuse a new fork whose first height is at or
-below the floor with `ForkBelowCheckpoint`. A submission SHALL extend an existing
-fork without this test. A fork above the floor SHALL pass this rule, except
-that the finality gate in `bitcoin-finality` SHALL refuse a submission
-whose chain does not contain the final block.
-
-#### Scenario: Fork below the floor
-- **WHEN** a submission names a non-tip block on an entry below the highest
-  entry, and the new header starts at that entry's height plus one
+#### Scenario: Fork below the latest checkpoint
+- **WHEN** a submission names a non-tip block below the latest checkpoint, and
+  the new header starts at that block's height plus one
 - **THEN** the submission fails with `ForkBelowCheckpoint` and names the
-  first height and the floor
+  first height and the latest checkpoint
 - **AND** the core is unchanged
 
-#### Scenario: First fork above the floor
-- **WHEN** the highest entry is not a tip, the final block is at the floor,
-  and a submission names the entry with a different first header, so the
-  first height is the floor plus one
+#### Scenario: First fork above the latest checkpoint
+- **WHEN** the latest checkpoint is not a tip, the final block is at the latest
+  checkpoint, and a submission names the checkpoint with a different first
+  header, so the first height is the latest checkpoint plus one
 - **THEN** the submission creates the fork and accepts the header
 
-#### Scenario: Extension skips the floor
+#### Scenario: Extension skips the latest checkpoint
 - **WHEN** a submission names the tip of an existing fork
 - **THEN** the submission extends that fork and creates no fork, whatever the
-  floor is
+  latest checkpoint is
 
-#### Scenario: Floor at genesis
+#### Scenario: Latest checkpoint at genesis
 - **WHEN** the set holds genesis only and a submission starts at height 1
 - **THEN** the submission extends the existing fork and accepts the header
 
-#### Scenario: First header above the floor
-- **WHEN** the header at the first height above the floor carries the floor
-  entry's bits on a network without minimum-difficulty blocks and valid proof
-  of work
+#### Scenario: First header above the latest checkpoint
+- **WHEN** the header at the first height above the latest checkpoint carries
+  the latest checkpoint's bits on a network without minimum-difficulty blocks
+  and valid proof of work
 - **THEN** the submission accepts the header
 
 #### Scenario: Testnet first header after a long gap
-- **WHEN** the final block is at the floor, and the first header above a
-  testnet floor comes more than twice the target spacing after the floor entry
+- **WHEN** the final block is at the latest checkpoint, and the first header
+  above the latest checkpoint comes more than twice the target spacing after it
   and carries the limit bits
 - **THEN** the submission accepts the header
 
@@ -298,12 +273,12 @@ keep its headers and its fork.
 
 ### Requirement: [BTC-09] Best fork
 After it adds the headers, a submission SHALL make the target fork best only
-when it has strictly more cumulative work than the best fork. Equal work SHALL
-keep the best fork. No fork SHALL have more work than the best fork.
-The best fork's chain SHALL be the canonical chain. `header_at` SHALL return
-the best chain's header at a height, so when a fork of a fork is best the
-canonical header above the child's first height is the child's, not the
-ancestor's.
+when it contains the latest checkpoint and has strictly more cumulative work than
+the best fork. Equal work SHALL keep the best fork. A fork that does not contain
+the latest checkpoint SHALL NOT become best. No fork that contains the latest
+checkpoint SHALL have more work than the best fork. The best fork's chain SHALL
+be the canonical chain and `header_at` SHALL resolve it, including through
+ancestor forks.
 
 #### Scenario: Heavier wins
 - **WHEN** a submission adds headers on a fork with more cumulative work

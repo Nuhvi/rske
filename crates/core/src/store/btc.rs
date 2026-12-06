@@ -556,6 +556,26 @@ macro_rules! btc_read_methods {
                 .ok_or_else(|| Error::Internal(format!("the best fork {best} has no metadata")))?;
             let zero = || Work::from_be_bytes([0; 32]);
             let best_work = self.fork_chainwork(best)?.unwrap_or_else(zero);
+            let latest_checkpoint = match self.latest_checkpoint()? {
+                Some(height) => Some((
+                    height,
+                    self.checkpoint_at(height)?.ok_or_else(|| {
+                        Error::Internal(format!(
+                            "no stored checkpoint at the latest height {height}"
+                        ))
+                    })?,
+                )),
+                None => None,
+            };
+            let eligible = |fork: u64| -> Result<bool, Error> {
+                match latest_checkpoint {
+                    Some((height, checkpoint)) => Ok(self
+                        .header_at(fork, height)?
+                        .map(|header| header.block_hash())
+                        == Some(checkpoint.block_hash())),
+                    None => Ok(true),
+                }
+            };
 
             for (fork, meta) in self.all_forks()? {
                 if meta.tip_height < meta.forkpoint {
@@ -565,7 +585,7 @@ macro_rules! btc_read_methods {
                     )));
                 }
                 let work = self.fork_chainwork(fork)?.unwrap_or_else(zero);
-                if work > best_work {
+                if eligible(fork)? && work > best_work {
                     return Err(Error::Internal(format!(
                         "fork {fork} carries more work than the best fork {best}"
                     )));
@@ -670,44 +690,43 @@ macro_rules! btc_read_methods {
                 )));
             }
 
-            if let Some(floor) = self.checkpoint_floor()? {
-                if floor > best_meta.tip_height {
+            if let Some((height, checkpoint)) = latest_checkpoint {
+                let on_best = self.header_at(best, height)?;
+                if height > best_meta.tip_height
+                    || on_best.map(|header| header.block_hash()) != Some(checkpoint.block_hash())
+                {
                     return Err(Error::Internal(format!(
-                        "the checkpoint floor {floor} is above the best tip {}",
-                        best_meta.tip_height
-                    )));
-                }
-                let entry = self.checkpoint_at(floor)?.ok_or_else(|| {
-                    Error::Internal(format!("no stored checkpoint at the floor {floor}"))
-                })?;
-                let on_best = self.header_at(best, floor)?;
-                if on_best.map(|header| header.block_hash()) != Some(entry.block_hash()) {
-                    return Err(Error::Internal(format!(
-                        "the checkpoint floor {floor} is not on the best chain"
+                        "the latest checkpoint {height} is not on the best chain"
                     )));
                 }
             }
-
-            if let Some((mark_height, mark_hash)) = self.finalized_mark()? {
-                if mark_height > best_meta.tip_height {
+            if let Some((final_height, final_hash)) = self.final_block()? {
+                if final_height > best_meta.tip_height {
                     return Err(Error::Internal(format!(
-                        "the finality mark {mark_height} is above the best tip {}",
+                        "the final block {final_height} is above the best tip {}",
                         best_meta.tip_height
                     )));
                 }
-                let on_best = self.header_at(best, mark_height)?;
-                if on_best.map(|header| header.block_hash()) != Some(mark_hash) {
+                let on_best = self.header_at(best, final_height)?;
+                if on_best.map(|header| header.block_hash()) != Some(final_hash) {
                     return Err(Error::Internal(format!(
-                        "the finality mark {mark_hash} at {mark_height} is not on the best chain"
+                        "the final block {final_hash} at {final_height} is not on the best chain"
                     )));
                 }
-                if let Some(floor) = self.checkpoint_floor()?
-                    && mark_height < floor
+                if let Some((latest, _)) = latest_checkpoint
+                    && final_height < latest
                 {
                     return Err(Error::Internal(format!(
-                        "the finality mark {mark_height} is below the checkpoint floor {floor}"
+                        "the final block {final_height} is below the latest checkpoint {latest}"
                     )));
                 }
+            }
+            if let Some((height, checkpoint)) = latest_checkpoint
+                && self.canonical_at(height)? != Some(checkpoint.block_hash())
+            {
+                return Err(Error::Internal(format!(
+                    "the canonical index does not name the latest checkpoint {height}"
+                )));
             }
 
             Ok(())
@@ -741,23 +760,36 @@ impl ReadTxn {
 
     /// Cached tag states for the coinbase rows in `from..=to`.
     ///
-    /// Rows are pruned when they stop being canonical, so the scan trusts
-    /// the stored canonicity and reads only the coinbase table.
+    /// A row whose block is not canonical reads as [`CoinbaseTag::Missing`],
+    /// matching `coinbase_tag_at`. Stored rows are kept, so a row from a chain a
+    /// fork switch replaced must not feed the scan its tag.
     pub(crate) fn coinbase_tags(
         &self,
         from: u64,
         to: u64,
     ) -> Result<Vec<(u64, CoinbaseTag)>, Error> {
+        let canonical = self.txn.open_table(BTC_CANONICAL)?;
         let table = self.txn.open_table(BTC_COINBASES)?;
         let mut out = Vec::new();
         for item in table.range(from..=to)? {
             let (height, row) = item?;
+            let height = height.value();
             let row = row.value();
-            let state = match row.tag {
-                Some(payload) => CoinbaseTag::Tagged(Tag::from_payload(&payload)),
-                None => CoinbaseTag::Legacy,
+            let on_best = canonical
+                .get(height)?
+                .map(|value| value.value().0.to_byte_array());
+            let state = if on_best != Some(row.block_hash) {
+                // The row belongs to a fork that is no longer canonical, such
+                // as after a checkpoint-triggered switch on open. Match
+                // `coinbase_tag_at`: the height is missing, not tagged.
+                CoinbaseTag::Missing
+            } else {
+                match row.tag {
+                    Some(payload) => CoinbaseTag::Tagged(Tag::from_payload(&payload)),
+                    None => CoinbaseTag::Legacy,
+                }
             };
-            out.push((height.value(), state));
+            out.push((height, state));
         }
         Ok(out)
     }
@@ -867,13 +899,47 @@ impl WriteTxn {
             )));
         }
 
-        // `tip_work` was just proved equal to the best tip row's work, so
-        // the metadata holds the comparison value; no parent walk needed.
+        // The latest checkpoint selects the eligible chain: the best fork
+        // must contain it, and only forks that contain it compete on work. A
+        // fork that diverged below it is an ineligible dead fork; it may carry
+        // more work but cannot be best.
+        let latest = self.latest_checkpoint()?;
+        let latest_checkpoint = match latest {
+            Some(height) => Some((
+                height,
+                self.checkpoint_at(height)?.ok_or_else(|| {
+                    Error::Internal(format!(
+                        "no stored checkpoint at the latest height {height}"
+                    ))
+                })?,
+            )),
+            None => None,
+        };
+        if let Some((height, checkpoint)) = latest_checkpoint {
+            let on_best = self.header_at(best, height)?;
+            if height > tip_height
+                || on_best.map(|header| header.block_hash()) != Some(checkpoint.block_hash())
+            {
+                return Err(Error::Internal(format!(
+                    "the latest checkpoint {height} is not on the best chain"
+                )));
+            }
+        }
+        let eligible = |fork: u64| -> Result<bool, Error> {
+            match latest_checkpoint {
+                Some((height, checkpoint)) => Ok(self
+                    .header_at(fork, height)?
+                    .map(|header| header.block_hash())
+                    == Some(checkpoint.block_hash())),
+                None => Ok(true),
+            }
+        };
+
         let best_work = best_meta.tip_work;
         match touched {
             None => {
                 for (fork, meta) in self.all_forks()? {
-                    if meta.tip_work > best_work {
+                    if eligible(fork)? && meta.tip_work > best_work {
                         return Err(Error::Internal(format!(
                             "fork {fork} carries more work than the best fork {best}"
                         )));
@@ -888,7 +954,7 @@ impl WriteTxn {
                     let meta = self.fork_meta(fork)?.ok_or_else(|| {
                         Error::Internal(format!("the written fork {fork} has no metadata"))
                     })?;
-                    if meta.tip_work > best_work {
+                    if eligible(fork)? && meta.tip_work > best_work {
                         return Err(Error::Internal(format!(
                             "fork {fork} carries more work than the best fork {best}"
                         )));
@@ -897,61 +963,39 @@ impl WriteTxn {
             }
         }
 
-        let floor = self.checkpoint_floor()?;
-        if let Some(floor) = floor {
-            if floor > tip_height {
+        let final_block = self.final_block()?;
+        if let Some((final_height, final_hash)) = final_block {
+            if final_height > tip_height {
                 return Err(Error::Internal(format!(
-                    "the checkpoint floor {floor} is above the best tip {tip_height}"
+                    "the final block {final_height} is above the best tip {tip_height}"
                 )));
             }
-            let entry = self.checkpoint_at(floor)?.ok_or_else(|| {
-                Error::Internal(format!("no stored checkpoint at the floor {floor}"))
-            })?;
-            let on_best = self.header_at(best, floor)?;
-            if on_best.map(|header| header.block_hash()) != Some(entry.block_hash()) {
+            let on_best = self.header_at(best, final_height)?;
+            if on_best.map(|header| header.block_hash()) != Some(final_hash) {
                 return Err(Error::Internal(format!(
-                    "the checkpoint floor {floor} is not on the best chain"
+                    "the final block {final_hash} at {final_height} is not on the best chain"
+                )));
+            }
+            if let Some((latest, _)) = latest_checkpoint
+                && final_height < latest
+            {
+                return Err(Error::Internal(format!(
+                    "the final block {final_height} is below the latest checkpoint {latest}"
                 )));
             }
         }
-
-        if let Some((mark_height, mark_hash)) = self.finalized_mark()? {
-            if mark_height > tip_height {
-                return Err(Error::Internal(format!(
-                    "the finality mark {mark_height} is above the best tip {tip_height}"
-                )));
-            }
-            let on_best = self.header_at(best, mark_height)?;
-            if on_best.map(|header| header.block_hash()) != Some(mark_hash) {
-                return Err(Error::Internal(format!(
-                    "the finality mark {mark_hash} at {mark_height} is not on the best chain"
-                )));
-            }
-            if let Some(floor) = floor
-                && mark_height < floor
-            {
-                return Err(Error::Internal(format!(
-                    "the finality mark {mark_height} is below the checkpoint floor {floor}"
-                )));
-            }
+        if let Some((height, checkpoint)) = latest_checkpoint
+            && self.canonical_at(height)? != Some(checkpoint.block_hash())
+        {
+            return Err(Error::Internal(format!(
+                "the canonical index does not name the latest checkpoint {height}"
+            )));
         }
 
         if self.canonical_at(tip_height)? != Some(best_meta.tip_hash) {
             return Err(Error::Internal(format!(
                 "the canonical index does not name the best tip {tip_height}"
             )));
-        }
-        if let Some(floor) = floor
-            && floor <= tip_height
-        {
-            let entry = self.checkpoint_at(floor)?.ok_or_else(|| {
-                Error::Internal(format!("no stored checkpoint at the floor {floor}"))
-            })?;
-            if self.canonical_at(floor)? != Some(entry.block_hash()) {
-                return Err(Error::Internal(format!(
-                    "the canonical index does not name the floor {floor}"
-                )));
-            }
         }
         if let Some((canonical_tip, _)) = self.canonical_tip()?
             && canonical_tip > tip_height
@@ -1146,21 +1190,32 @@ impl WriteTxn {
         Ok(())
     }
 
-    /// Write checkpoint rows directly. The header rows must already exist;
-    /// only the checkpoint table changes.
+    /// Insert trusted checkpoint rows in one table open.
     ///
-    /// Test-only: production no longer adopts entries into an existing store.
-    /// The specs use this to reproduce the table an older store could hold.
-    #[cfg(test)]
-    pub(crate) fn put_checkpoint_rows(
-        &self,
-        entries: &[(u64, BitcoinHeader)],
-    ) -> Result<(), Error> {
+    /// The header rows and their cumulative work must already be on a stored
+    /// chain; this records the trust markers only. The open calls it to adopt
+    /// the configured suffix the store already has. It never writes a header
+    /// row or a hash location, so adoption cannot change chain selection or
+    /// cumulative work.
+    pub(crate) fn insert_checkpoints(&self, entries: &[(u64, BitcoinHeader)]) -> Result<(), Error> {
         let mut checkpoints = self.txn.open_table(BTC_CHECKPOINTS)?;
         for (height, header) in entries {
             checkpoints.insert(*height, BtcHeader(*header))?;
         }
         Ok(())
+    }
+
+    /// Write checkpoint rows directly. The header rows must already exist;
+    /// only the checkpoint table changes.
+    ///
+    /// Test-only: the specs use this to reproduce the table an older store
+    /// could hold.
+    #[cfg(test)]
+    pub(crate) fn put_checkpoint_rows(
+        &self,
+        entries: &[(u64, BitcoinHeader)],
+    ) -> Result<(), Error> {
+        self.insert_checkpoints(entries)
     }
 
     /// Store (or replace) the canonical coinbase at `height`.
@@ -1183,35 +1238,6 @@ impl WriteTxn {
         row.tag = tag;
         table.insert(height, row)?;
         Ok(true)
-    }
-
-    /// Delete coinbase rows that no longer match the canonical chain. Called
-    /// when a fork wins: rows above the forkpoint belong to the old chain.
-    pub(crate) fn prune_non_canonical_coinbases(&self) -> Result<usize, Error> {
-        let Some(best) = self.best_fork()? else {
-            return Ok(0);
-        };
-        let stale = {
-            let table = self.txn.open_table(BTC_COINBASES)?;
-            let mut stale = Vec::new();
-            for item in table.iter()? {
-                let (key, value) = item?;
-                let height = key.value();
-                let row = value.value();
-                let canonical = self
-                    .header_at(best, height)?
-                    .map(|header| header.block_hash().to_byte_array());
-                if canonical != Some(row.block_hash) {
-                    stale.push(height);
-                }
-            }
-            stale
-        };
-        let mut table = self.txn.open_table(BTC_COINBASES)?;
-        for height in &stale {
-            table.remove(*height)?;
-        }
-        Ok(stale.len())
     }
 
     /// Write one canonical-chain entry.

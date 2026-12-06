@@ -233,57 +233,256 @@ fn first_link_break(headers: &[BitcoinHeader]) -> Option<usize> {
         .map(|index| index + 1)
 }
 
-/// Compare each configured checkpoint entry at or below `tip` with `best`'s
-/// chain.
+/// Check that the configured set is one header per difficulty period.
 ///
-/// A configured entry above the tip is ignored; it is never stored and never
-/// moves the floor. An entry at or below the tip must already be a held
-/// checkpoint row that matches the best-chain header there.
-fn check_configured_entries(
-    txn: &WriteTxn,
-    best: u64,
-    tip: u64,
-    entries: &[(u64, BitcoinHeader)],
-) -> Result<(), Error> {
-    for (height, header) in entries {
-        if *height > tip {
-            continue;
-        }
-        // TODO: adopt an entry that a store written by an older binary lacks.
-        // Until the floor/fork interaction is handled, only a set the store
-        // already holds may reopen it; adding an entry would raise the floor
-        // and could strand a retained fork.
-        let Some(stored) = txn.checkpoint_at(*height)? else {
-            return Err(Error::CheckpointNotHeld { height: *height });
-        };
-        if stored.block_hash() != header.block_hash() {
-            return Err(Error::CheckpointMismatch {
-                height: *height,
-                stored: stored.block_hash(),
-                configured: header.block_hash(),
-            });
-        }
-        let on_best = txn.header_at(best, *height)?;
-        if on_best.map(|header| header.block_hash()) != Some(stored.block_hash()) {
+/// The trusted set is a spine of period starts. An existing store adopts only
+/// a suffix of it, so a non-contiguous set would make the latest checkpoint
+/// meaningless.
+fn validate_checkpoint_shape(checkpoints: &[(u64, BitcoinHeader)]) -> Result<(), Error> {
+    let mut sorted = checkpoints.to_vec();
+    sorted.sort_by_key(|(height, _)| *height);
+    if let Some((height, _)) = sorted.first()
+        && !height.is_multiple_of(DIFFICULTY_PERIOD)
+    {
+        return Err(Error::Internal(format!(
+            "the trusted checkpoints must start at a difficulty-period boundary, got {height}"
+        )));
+    }
+    for window in sorted.windows(2) {
+        if window[1].0 != window[0].0 + DIFFICULTY_PERIOD {
             return Err(Error::Internal(format!(
-                "the stored checkpoint at height {height} is not on the best chain"
+                "checkpoints must be contiguous difficulty periods: {} then {}",
+                window[0].0, window[1].0
             )));
         }
     }
     Ok(())
 }
 
+/// Verify one checkpoint agrees with the final block.
+///
+/// The checkpoint may be on any stored chain. It agrees when it is the final
+/// block's ancestor at its height (a checkpoint at or below the final block), or
+/// when its chain contains the final block (a checkpoint above the final block).
+fn checkpoint_agrees_with_final(
+    txn: &WriteTxn,
+    best: u64,
+    final_block: Option<(u64, BlockHash)>,
+    height: u64,
+    checkpoint: &BitcoinHeader,
+) -> Result<(), Error> {
+    let Some((final_height, final_hash)) = final_block else {
+        return Ok(());
+    };
+    let hash = checkpoint.block_hash();
+    if height <= final_height {
+        // At or below the final block: it must be the block's ancestor. A
+        // missing row cannot be checked here; the open leaves it unadopted.
+        if let Some(on_best) = txn.header_at(best, height)?
+            && on_best.block_hash() != hash
+        {
+            return Err(Error::CheckpointContradictsFinal {
+                height,
+                finalized: final_height,
+            });
+        }
+        return Ok(());
+    }
+    // Above the final block: a stored header must be on a chain that contains
+    // the final block. An unstored header is ignored; the node may be lagging.
+    let Some((fork, stored_height)) = txn.locate(&hash)? else {
+        return Ok(());
+    };
+    if stored_height != height
+        || txn
+            .header_at(fork, final_height)?
+            .map(|header| header.block_hash())
+            != Some(final_hash)
+    {
+        return Err(Error::CheckpointContradictsFinal {
+            height,
+            finalized: final_height,
+        });
+    }
+    Ok(())
+}
+
+/// Compare each configured checkpoint with the store and adopt what is stored.
+///
+/// Adoption covers the configured checkpoints whose headers are stored. A
+/// missing header is allowed above the synced chain, but a stored checkpoint
+/// below a missing configured checkpoint fails the open: adopting it would
+/// leave a hole at a difficulty-period boundary. A checkpoint at or below the
+/// final block must be the final block's ancestor; a checkpoint above it selects
+/// the chain that holds it. The open fails only when a checkpoint contradicts
+/// the final block, a held checkpoint row has a different header, or a missing
+/// checkpoint sits below a stored one.
+fn reconcile_checkpoints(
+    txn: &WriteTxn,
+    best: u64,
+    checkpoints: &[(u64, BitcoinHeader)],
+) -> Result<u64, Error> {
+    let mut sorted = checkpoints.to_vec();
+    sorted.sort_by_key(|(height, _)| *height);
+    let final_block = txn.final_block()?;
+    let mut selected = best;
+    let mut adopted = Vec::new();
+    let mut processed: Vec<(u64, BitcoinHeader)> = Vec::new();
+    // The lowest configured checkpoint with no stored header. A later stored
+    // checkpoint would leave a hole at this height.
+    let mut hole: Option<u64> = None;
+
+    for (height, checkpoint) in &sorted {
+        let hash = checkpoint.block_hash();
+        let held = txn.checkpoint_at(*height)?;
+        if let Some(row) = held
+            && row.block_hash() != hash
+        {
+            return Err(Error::CheckpointMismatch {
+                height: *height,
+                stored: row.block_hash(),
+                configured: hash,
+            });
+        }
+        let held = held.is_some();
+        let Some((fork, stored_height)) = txn.locate(&hash)? else {
+            // No stored header: the node may be behind this checkpoint. It must
+            // not contradict the final block, but a later stored checkpoint
+            // cannot be adopted across it.
+            checkpoint_agrees_with_final(txn, best, final_block, *height, checkpoint)?;
+            hole.get_or_insert(*height);
+            continue;
+        };
+        if stored_height != *height {
+            return Err(Error::Internal(format!(
+                "checkpoint {height} is stored at height {stored_height}"
+            )));
+        }
+        // Even a stored checkpoint must agree with the final block: the
+        // configured set names one chain, and a later checkpoint may reveal a
+        // contradiction that an earlier missing one hid.
+        checkpoint_agrees_with_final(txn, best, final_block, *height, checkpoint)?;
+        if let Some(height) = hole {
+            return Err(Error::CheckpointHole { height });
+        }
+        if !held {
+            adopted.push((*height, *checkpoint));
+        }
+        let above_final = final_block.is_none_or(|(final_height, _)| *height > final_height);
+        if above_final {
+            let on_selected = txn
+                .header_at(selected, *height)?
+                .map(|header| header.block_hash())
+                == Some(hash);
+            if !on_selected {
+                for (earlier_height, earlier) in &processed {
+                    let on_fork = txn.header_at(fork, *earlier_height)?;
+                    if on_fork.map(|header| header.block_hash()) != Some(earlier.block_hash()) {
+                        return Err(Error::CheckpointContradictsFinal {
+                            height: *height,
+                            finalized: final_block.map_or(0, |(height, _)| height),
+                        });
+                    }
+                }
+                selected = fork;
+            }
+        }
+        processed.push((*height, *checkpoint));
+    }
+
+    if !adopted.is_empty() {
+        txn.insert_checkpoints(&adopted)?;
+    }
+    if selected != best {
+        // A checkpoint selects the chain, not one fork of it: a fork of the
+        // checkpoint's fork above the checkpoint also holds it. The heaviest
+        // eligible fork, not merely the fork that owns the checkpoint row, is
+        // best.
+        selected = heaviest_fork_holding_latest(txn, selected)?;
+        txn.set_best_fork(selected)?;
+    }
+    Ok(selected)
+}
+
+/// The heaviest fork that contains the latest checkpoint.
+///
+/// `current` is a fork that holds the checkpoint and stays selected on ties.
+fn heaviest_fork_holding_latest(txn: &WriteTxn, current: u64) -> Result<u64, Error> {
+    let Some(height) = txn.latest_checkpoint()? else {
+        return Ok(current);
+    };
+    let Some(checkpoint) = txn.checkpoint_at(height)? else {
+        return Ok(current);
+    };
+    let hash = checkpoint.block_hash();
+    let mut selected = current;
+    let mut selected_work = txn
+        .fork_chainwork(selected)?
+        .unwrap_or(Work::from_be_bytes([0; 32]));
+    for (fork, meta) in txn.all_forks()? {
+        if fork == selected {
+            continue;
+        }
+        let holds = txn
+            .header_at(fork, height)?
+            .map(|header| header.block_hash())
+            == Some(hash);
+        if holds && meta.tip_work > selected_work {
+            selected = fork;
+            selected_work = meta.tip_work;
+        }
+    }
+    Ok(selected)
+}
+
+/// The highest held checkpoint the best chain contains at or below `tip`.
+///
+/// A checkpoint on another fork does not move the final block: the final block
+/// must stay on the best chain. This picks the greatest held checkpoint the
+/// best chain actually contains.
+fn highest_checkpoint_on_best(
+    txn: &WriteTxn,
+    best: u64,
+    tip: u64,
+) -> Result<Option<(u64, BitcoinHeader)>, Error> {
+    let Some(first) = txn.fork_meta(0)?.map(|meta| meta.forkpoint) else {
+        return Ok(None);
+    };
+    let Some(latest) = txn.latest_checkpoint()? else {
+        return Ok(None);
+    };
+    let mut height = latest.min(tip);
+    if height < first {
+        return Ok(None);
+    }
+    height -= height % DIFFICULTY_PERIOD;
+    loop {
+        if let Some(checkpoint) = txn.checkpoint_at(height)? {
+            let on_best = txn.header_at(best, height)?;
+            if on_best.map(|header| header.block_hash()) == Some(checkpoint.block_hash()) {
+                return Ok(Some((height, checkpoint)));
+            }
+        }
+        if height < first + DIFFICULTY_PERIOD {
+            return Ok(None);
+        }
+        height -= DIFFICULTY_PERIOD;
+    }
+}
+
 impl<M: ClockMode> Core<M> {
     /// Apply the configured trusted checkpoints to the store: initialize a
-    /// fresh store, or refuse a stored checkpoint that the configuration
-    /// disagrees with.
+    /// fresh store, or reconcile the configured suffix with the stored chain.
     ///
     /// The checkpoints are a crate decision, so a store always reopens against
-    /// the same chain identity. An open never removes an entry and never
-    /// changes the chain: a configured entry above the stored tip is ignored,
-    /// and a checkpoint above the latest checkpoint is adopted when its header
-    /// is already stored and agrees with the final block. A checkpoint the
-    /// store does not hold is an error.
+    /// the same chain identity. An open never removes an entry. The configured
+    /// suffix is adopted only while its headers are already stored and agree
+    /// with the final block. A checkpoint above the stored chain is ignored: the
+    /// node may be lagging. A stored checkpoint below a missing configured
+    /// checkpoint fails with [`Error::CheckpointHole`], so adoption never leaves
+    /// a hole at a difficulty-period boundary. A checkpoint above the final
+    /// block selects the chain that holds it, and a checkpoint that contradicts
+    /// the final block fails.
     ///
     /// The store also records this core's clock mode. A store written in the
     /// other mode is refused; a store from before the mode was recorded is
@@ -291,6 +490,7 @@ impl<M: ClockMode> Core<M> {
     pub(crate) fn initialize_with_checkpoints(&self) -> Result<(), Error> {
         let mode = M::KIND;
         let entries = self.config.resolve_checkpoints()?;
+        validate_checkpoint_shape(&entries)?;
 
         // One write transaction for the whole open: the checks and the writes
         // see the same store. A refused open drops the transaction and changes
@@ -329,56 +529,32 @@ impl<M: ClockMode> Core<M> {
         }
 
         if has_chain {
-            // No pruning: the open checks the configured entries, the stored
-            // floor and the mark. Rows and forks are left in place. A dead fork
-            // below the mark stays stored but the finality gate makes it
-            // unextendable.
+            // No pruning: the open reconciles the configured checkpoints with
+            // the stored chain and the final block. Rows and forks are left in place.
+            // A dead fork below the final block stays stored but the finality gate
+            // makes it unextendable.
             let best = txn
                 .best_fork()?
                 .ok_or_else(|| Error::Internal("the store has a chain but no best fork".into()))?;
-            let tip = txn.fork_tip(best)?.map_or(0, |(height, _)| height);
 
-            check_configured_entries(&txn, best, tip, &entries)?;
-
-            // The floor cannot rise here: the check above proved the store
-            // already holds every configured entry at or below the tip, so the
-            // retained forks stay above the floor.
-
-            // The highest stored entry is the finality floor: the mark is
-            // raised to it, and a new fork may not start at or below it. It
-            // must be on the best chain, or the store is inconsistent.
-            let floor = txn.checkpoint_floor()?;
-            if let Some(floor) = floor {
-                let entry = txn.checkpoint_at(floor)?.ok_or_else(|| {
-                    Error::Internal(format!("no stored checkpoint at the floor {floor}"))
-                })?;
-                if floor > tip {
-                    return Err(Error::Internal(format!(
-                        "the checkpoint floor {floor} is above the best tip {tip}"
-                    )));
-                }
-                let on_best = txn.header_at(best, floor)?;
-                if on_best.map(|header| header.block_hash()) != Some(entry.block_hash()) {
-                    return Err(Error::Internal(format!(
-                        "the checkpoint floor {floor} is not on the best chain"
-                    )));
-                }
-            }
-
-            // Materialize the canonical index. A store written before the
-            // index existed is rebuilt from the best chain.
+            // Materialize the canonical index before reconciliation. A legacy
+            // store has none, and the fork switch below rewrites the index
+            // against the old best.
             txn.ensure_canonical(best)?;
 
-            // Raise the mark to the highest checkpoint the store holds at or
-            // below the best tip. The floor check above proved it is on the
-            // best chain.
-            if let Some(floor) = floor {
-                let entry = txn.checkpoint_at(floor)?.ok_or_else(|| {
-                    Error::Internal(format!("no stored checkpoint at the floor {floor}"))
-                })?;
-                if txn.finalized_height()?.is_none_or(|mark| floor > mark) {
-                    txn.set_finalized(floor, entry.block_hash())?;
-                }
+            // Reconciliation may switch the best fork to the chain a trusted
+            // checkpoint selects.
+            let best = reconcile_checkpoints(&txn, best, &entries)?;
+            let tip = txn.fork_tip(best)?.map_or(0, |(height, _)| height);
+
+            // The final block is the greater of the stored block and the
+            // highest held checkpoint the best chain contains.
+            if let Some((height, checkpoint)) = highest_checkpoint_on_best(&txn, best, tip)?
+                && txn
+                    .final_block_height()?
+                    .is_none_or(|final_height| height > final_height)
+            {
+                txn.set_final_block(height, checkpoint.block_hash())?;
             }
             #[cfg(test)]
             txn.validate_chain_state()?;
@@ -954,9 +1130,26 @@ impl<M: ClockMode> Core<M> {
         let target_work = txn
             .fork_chainwork(target_fork)?
             .unwrap_or(Work::from_be_bytes([0; 32]));
-        if target_fork != best && target_work > best_work {
-            // The checkpoint floor is the only reorg limit. A fork above it
-            // wins on work alone; the Bitcoin final block has no say here.
+        let eligible = |fork: u64| -> Result<bool, Error> {
+            match txn.latest_checkpoint()? {
+                Some(latest) => {
+                    let checkpoint = txn.checkpoint_at(latest)?.ok_or_else(|| {
+                        Error::Internal(format!(
+                            "no stored checkpoint at the latest height {latest}"
+                        ))
+                    })?;
+                    Ok(txn
+                        .header_at(fork, latest)?
+                        .map(|header| header.block_hash())
+                        == Some(checkpoint.block_hash()))
+                }
+                None => Ok(true),
+            }
+        };
+        if target_fork != best
+            && eligible(target_fork)?
+            && (!eligible(best)? || target_work > best_work)
+        {
             best = target_fork;
         }
         // The best fork's tip may have grown even when the fork id did not, so
@@ -967,12 +1160,6 @@ impl<M: ClockMode> Core<M> {
             Some(_) => txn.fork_tip(best)?.unwrap_or((0, BlockHash::all_zeros())).0,
             None => forkpoint + (headers.len() - start) as u64 - 1,
         };
-
-        // A fork that won makes the old chain's coinbases stale. Drop them now
-        // rather than leaving rows the sync would have to distinguish later.
-        if best != prev_best.unwrap_or(0) {
-            txn.prune_non_canonical_coinbases()?;
-        }
 
         // The advance: a submission that carries a clock may move the Bitcoin
         // final block, in this same transaction. A clockless submission keeps
@@ -1688,6 +1875,68 @@ mod tests {
 
         assert_eq!(chain.tip_height()?, tip);
         assert_eq!(chain.chainwork()?, work);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_checkpoint_below_a_stored_one_fails_the_open() -> anyhow::Result<()> {
+        let chain = initialized();
+        let run = easy_chain(&canonical(&chain, 0), 3 * DIFFICULTY_PERIOD as usize, 1);
+        chain.submit_bitcoin_headers(&run, NOW)?;
+        let g0 = canonical(&chain, 0);
+        let p1 = canonical(&chain, DIFFICULTY_PERIOD);
+        let p2 = canonical(&chain, 2 * DIFFICULTY_PERIOD);
+        let p3 = canonical(&chain, 3 * DIFFICULTY_PERIOD);
+
+        // A sibling of the first boundary on a fork the store never accepted:
+        // the configured checkpoint at that height has no stored header.
+        let off = easy_chain(&g0, DIFFICULTY_PERIOD as usize, 2);
+        let off_p1 = *off.last().expect("a missing boundary");
+
+        // Submission advances the final block; pin it to genesis so every
+        // configured checkpoint is above the final block and the missing one is
+        // allowed rather than contradicting.
+        {
+            let txn = chain.store.write()?;
+            txn.set_final_block(0, g0.block_hash())?;
+            txn.commit()?;
+        }
+
+        let Core {
+            store,
+            config,
+            mode: _,
+        } = chain;
+        let chain: Core = Core {
+            store,
+            config: config.with_checkpoints(&[
+                (0, g0),
+                (DIFFICULTY_PERIOD, off_p1),
+                (2 * DIFFICULTY_PERIOD, p2),
+                (3 * DIFFICULTY_PERIOD, p3),
+            ]),
+            mode: Default::default(),
+        };
+        // A stored checkpoint below the missing one is a hole, not an
+        // adoptable suffix: the open refuses and changes nothing.
+        let err = chain.initialize_with_checkpoints().unwrap_err();
+        assert!(
+            matches!(err, Error::CheckpointHole { height } if height == DIFFICULTY_PERIOD),
+            "got {err:?}"
+        );
+        assert_eq!(chain.store.read()?.checkpoint_at(DIFFICULTY_PERIOD)?, None);
+        assert_eq!(
+            chain.store.read()?.checkpoint_at(2 * DIFFICULTY_PERIOD)?,
+            None
+        );
+        assert_eq!(
+            chain.store.read()?.checkpoint_at(3 * DIFFICULTY_PERIOD)?,
+            None
+        );
+        assert_eq!(chain.store.read()?.latest_checkpoint()?, Some(0));
+        assert_eq!(chain.btc_final_block()?.map(|b| b.height), Some(0));
+        // The header at `p1` is still on the best chain and untouched.
+        assert_eq!(canonical_hash(&chain, DIFFICULTY_PERIOD), p1.block_hash());
         Ok(())
     }
 

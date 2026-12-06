@@ -134,7 +134,6 @@ fn btc_02_store_identity() {
     let trunk_step = mine(second.block_hash(), second.time + 1, 10);
     history.push_trunk(&[trunk_step]);
     let boundary_run = seeded_contiguous(second, DIFFICULTY_PERIOD as usize, 100);
-    let boundary = *boundary_run.last().expect("a boundary");
     let fork_id = history.add_fork(0, high, &boundary_run);
     history.set_best_heaviest();
     assert_eq!(history.best_fork, fork_id, "the boundary fork is heavier");
@@ -211,46 +210,22 @@ fn btc_02_store_identity() {
     assert_eq!(core.state().expect("state"), before);
     drop(core);
 
-    // Scenario: Entry not held
-    // The synced boundary matches the best chain, but the store never adopted
-    // it, so the open refuses to add it and changes nothing.
-    let core = core_from_history(chain_config(), &history).expect("seeded core");
-    let synced_state = core.state().expect("state");
-    let matching_longer = [
-        (CHECKPOINT_HEIGHT, first),
-        (high, second),
-        (high + DIFFICULTY_PERIOD, boundary),
-    ];
-    let (core, result) = reopen_in_place(core, Network::Bitcoin, &matching_longer);
-    assert!(
-        matches!(
-            result,
-            Err(Error::CheckpointNotHeld { height }) if height == high + DIFFICULTY_PERIOD
-        ),
-        "got {result:?}"
-    );
-    assert_eq!(
-        core.state().expect("state"),
-        synced_state,
-        "a refused open changed the store"
-    );
-    drop(core);
-
     // Scenario: Shorter set
-    // The original set is a subset of the held rows, so it keeps the floor and
+    // The original set is a subset of the held rows, so it keeps the latest checkpoint and
     // leaves the tip alone.
     let core = core_from_history(chain_config(), &history).expect("seeded core");
+    let synced_state = core.state().expect("state");
     let core = reopen(core, Network::Bitcoin, &checkpoints).expect("shorter checkpoint set");
     assert_eq!(core.state().expect("state"), synced_state);
 }
 
-/// BTC-03: the checkpoint floor decides which forks a submission may start.
+/// BTC-03: the latest checkpoint decides which forks a submission may start.
 ///
-/// Covers the first header above the floor, a fork below the floor, the first
-/// fork above the floor, extension, a deep reorg, a genesis floor and testnet's
+/// Covers the first header above the latest checkpoint, a fork below the latest checkpoint, the first
+/// fork above the latest checkpoint, extension, a deep reorg, a genesis latest and testnet's
 /// long-gap first header.
 #[test]
-fn btc_03_checkpoint_floor() {
+fn btc_03_latest_checkpoint() {
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
     let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
     let second = mine(first.block_hash(), CHECKPOINT_TIME + 1, 0);
@@ -1160,6 +1135,33 @@ fn btc_09_an_open_rebuilds_a_missing_canonical_index() {
     assert_eq!(canonical_tip.0, CHECKPOINT_HEIGHT + 10);
 }
 
+/// BTC-09 + FIN-01: a legacy store opens when a checkpoint selects another fork.
+///
+/// The store predates the canonical index and has two forks. The new checkpoint
+/// is on the lighter fork, so the open must rebuild the index and switch.
+#[test]
+fn btc_09_a_legacy_store_adopts_a_checkpoint_on_another_fork() {
+    let anchor = initial_checkpoint();
+    let best = seeded_contiguous(anchor, DIFFICULTY_PERIOD as usize + 10, 10);
+    let other = seeded_contiguous(anchor, DIFFICULTY_PERIOD as usize, 20);
+    let checkpoint = *other.last().expect("a checkpoint");
+    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, anchor)]);
+    let best_id = history.add_fork(0, CHECKPOINT_HEIGHT, &best);
+    let other_id = history.add_fork(0, CHECKPOINT_HEIGHT, &other);
+    history.set_best_heaviest();
+    assert_eq!(history.best_fork, best_id, "the longer fork is best");
+    let core =
+        core_from_history_without_canonical(chain_config(), &history).expect("legacy seeded core");
+
+    let config = chain_config().with_checkpoints(&[
+        (CHECKPOINT_HEIGHT, anchor),
+        (CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD, checkpoint),
+    ]);
+    let (core, result) = core.reopen_with(config);
+    result.expect("a legacy store adopts the checkpoint on another fork");
+    assert_eq!(core.state().expect("state").best_fork, Some(other_id));
+}
+
 /// BTC-10: the submission outcome and the best fork.
 ///
 /// Covers an extension, a best-fork switch, a no-op and a losing fork, checking
@@ -1279,51 +1281,16 @@ fn fin_01_a_stored_checkpoint_above_the_final_block_raises_it() {
     );
 }
 
-/// FIN-01: a checkpoint marker whose header is stored at another height fails.
-///
-/// The row is above the best tip and names a header the trunk holds at a
-/// different height, so it cannot agree with the final block.
-#[test]
-fn fin_01_a_checkpoint_marker_at_the_wrong_height_fails_the_open() {
-    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
-    let trunk = seeded_contiguous(first, 5, 0);
-    let history = History::trunk(CHECKPOINT_HEIGHT, first, &trunk);
-    let core = core_from_history(chain_config(), &history).expect("seeded core");
-    let above = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
-    {
-        let txn = core.store.write().expect("write");
-        txn.put_checkpoint_rows(&[(above, *trunk.last().expect("the trunk tip header"))])
-            .expect("stored checkpoint above the tip");
-        txn.commit().expect("commit");
-    }
-
-    let config = chain_config().with_checkpoints(&[(CHECKPOINT_HEIGHT, first)]);
-    let (core, result) = core.reopen_with(config);
-    assert!(
-        matches!(result, Err(Error::Internal(ref detail)) if detail.contains("above the best tip")),
-        "got {result:?}"
-    );
-
-    // A refused open changes nothing.
-    let state = core.state().expect("state");
-    assert_eq!(state.checkpoint_floor, Some(above));
-    assert_eq!(state.best_fork, Some(0));
-    assert_eq!(
-        core.tip_height().expect("read"),
-        Some(CHECKPOINT_HEIGHT + 5)
-    );
-}
-
-/// BTC-02/FIN-01: the open refuses a checkpoint row that is not on the best
+/// FIN-01: the open refuses a checkpoint row that is not on the best
 /// chain.
 ///
 /// The old sync recorded a root-chain period boundary in the checkpoint table.
 /// A heavier child fork can branch below that boundary and win. The stored
 /// checkpoint is then a root block, not the branch's block, so the checkpoint
-/// and the mark cannot both be placed on the best chain. The open must fail
+/// and the final block cannot both be placed on the best chain. The open must fail
 /// closed.
 #[test]
-fn btc_02_a_stored_checkpoint_off_the_best_chain_is_refused() {
+fn fin_01_a_stored_checkpoint_off_the_best_chain_is_refused() {
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
     let high = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
 

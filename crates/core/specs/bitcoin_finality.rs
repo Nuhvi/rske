@@ -40,13 +40,15 @@ use bitcoin::hashes::Hash as _;
 use bitcoin::pow::Work;
 
 use super::support::{
-    BAR_SCALE, CHECKPOINT_HEIGHT, CHECKPOINT_TIME, History, coinbase_fixture, core_from_history,
-    expect_accepted, expect_err, genesis_time, mainnet_params, mainnet_spec_config,
-    mainnet_zero_bar_core, mine, mine_with_bits, testnet_spec_config,
+    BAR_SCALE, CHECKPOINT_HEIGHT, CHECKPOINT_TIME, EASY_BITS, History, chain_config,
+    coinbase_fixture, core_from_history, expect_accepted, expect_err, genesis_time, mainnet_params,
+    mainnet_spec_config, mainnet_zero_bar_core, mine, mine_with_bits, testnet_spec_config,
 };
 use crate::btc::finality::{bar, estimated_work, margin_factor, median_hashrate};
+use crate::store::CoinbaseRow;
 use crate::{
-    Action, BtcFinalBlock, COINBASE_MATURITY, Clockless, Core, DIFFICULTY_PERIOD, Error, Outcome,
+    Action, BtcFinalBlock, COINBASE_MATURITY, Clockless, CoinbaseTag, Core, DIFFICULTY_PERIOD,
+    Error, Outcome,
 };
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -72,6 +74,24 @@ fn extend(parent: &BitcoinHeader, count: usize, tag: u32) -> Vec<BitcoinHeader> 
     for offset in 0..count {
         prev = mine(prev.block_hash(), prev.time + 1, tag + offset as u32);
         out.push(prev);
+    }
+    out
+}
+
+/// `count` contiguous headers above `parent`, not mined.
+///
+/// Seeded history rows are never submitted, so they do not need proof of work.
+/// Use this for the setup of a scenario; use [`extend`] for headers that the
+/// test actually submits.
+fn seeded_contiguous(parent: BitcoinHeader, count: usize, tag: u32) -> Vec<BitcoinHeader> {
+    let mut out = Vec::with_capacity(count);
+    let mut prev = parent;
+    for offset in 0..count {
+        let mut header =
+            super::support::header_with(prev.block_hash(), prev.time.saturating_add(1), EASY_BITS);
+        header.nonce = tag.wrapping_add(offset as u32);
+        out.push(header);
+        prev = header;
     }
     out
 }
@@ -322,60 +342,329 @@ fn fin_00_a_move_keeps_the_canonical_rows() {
 
 // ── FIN-01: open ───────────────────────────────────────────────────────────
 
-/// FIN-01: a checkpoint above the best-fork tip is ignored.
+/// FIN-01: adoption raises the final block to the new trusted checkpoint.
 ///
-/// Scenario: Checkpoint above the best-fork tip. The final block stays, the latest checkpoint
-/// stays, and the entry is never adopted as a stored header.
+/// Scenario: Adopted checkpoint. The configured suffix is already on the best
+/// chain, so the open adopts it and the final block becomes the adopted checkpoint.
 #[test]
-fn fin_01_a_checkpoint_above_the_tip_is_ignored() {
-    let core = core_at_depth(100);
-    grow_clockless(&core, 5, 1);
-    let above = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
-    // The checkpoint header is not stored, and its height is above the tip.
-    let header = mine(
-        canonical(&core, CHECKPOINT_HEIGHT + 5).block_hash(),
-        CHECKPOINT_TIME,
-        9,
-    );
-    let before = core.state().expect("state");
-    let again =
-        reopened(core, &[(CHECKPOINT_HEIGHT, checkpoint()), (above, header)]).expect("reopen");
-    // Scenario: Checkpoint above the best-fork tip
-    assert_eq!(final_block(&again).height, CHECKPOINT_HEIGHT);
+fn fin_01_an_adopted_checkpoint_raises_the_final_block() {
+    let anchor = checkpoint();
+    let trunk = extend(&anchor, DIFFICULTY_PERIOD as usize, 1);
+    let boundary = *trunk.last().expect("a boundary");
+    let boundary_height = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
+    let history = History::trunk(CHECKPOINT_HEIGHT, anchor, &trunk);
+    let core = core_from_history(mainnet_spec_config(), &history).expect("seeded core");
+    assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT);
+
+    let core = reopened(
+        core,
+        &[(CHECKPOINT_HEIGHT, anchor), (boundary_height, boundary)],
+    )
+    .expect("adopt the boundary");
+    let block = final_block(&core);
+    assert_eq!(block.height, boundary_height);
+    assert_eq!(block.hash, boundary.block_hash());
+    assert_eq!(block.time, u64::from(boundary.time));
     assert_eq!(
-        again.state().expect("state"),
-        before,
-        "the ignored checkpoint changed the store"
-    );
-    assert!(
-        again.header_at(above).expect("read").is_none(),
-        "the ignored checkpoint was adopted"
+        core.state().expect("state").latest_checkpoint,
+        Some(boundary_height)
     );
 }
 
-/// FIN-01: a checkpoint below the stored block does not move it.
+/// FIN-01: a checkpoint at or below the final block is adopted without moving it.
 ///
-/// Scenario: Lower trusted checkpoint. The trusted advance raises the block;
-/// reopening with only the lower entry leaves it alone.
+/// Scenario: Checkpoint below the final block. The checkpoint is on the best
+/// chain below the stored final block, so the open adds it and leaves the final
+/// block where it is.
 #[test]
-fn fin_01_a_lower_checkpoint_does_not_move_the_block() {
-    let core = core_at_depth(2);
-    grow_clockless(&core, 10, 1);
-    // The trusted advance puts the block above the checkpoint.
-    trust(&core);
-    let block = final_block(&core);
-    assert!(block.height > CHECKPOINT_HEIGHT);
+fn fin_01_a_checkpoint_below_the_final_block_is_adopted() {
+    let anchor = checkpoint();
+    let trunk = extend(&anchor, DIFFICULTY_PERIOD as usize + 200, 1);
+    let checkpoint_header = trunk[DIFFICULTY_PERIOD as usize - 1];
+    let final_height = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD + 100;
+    let final_hash = trunk[DIFFICULTY_PERIOD as usize + 99].block_hash();
+    let mut history = History::trunk(CHECKPOINT_HEIGHT, anchor, &trunk);
+    history.set_final(final_height, final_hash);
+    let core = core_from_history(mainnet_spec_config(), &history).expect("seeded core");
+    let before = final_block(&core);
+    assert_eq!(before.height, final_height);
 
-    // A set that names only the lower entry leaves the block alone.
-    let again = reopened(core, &[(CHECKPOINT_HEIGHT, checkpoint())]).expect("reopen");
-    assert_eq!(final_block(&again), block);
+    let core = reopened(
+        core,
+        &[
+            (CHECKPOINT_HEIGHT, anchor),
+            (CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD, checkpoint_header),
+        ],
+    )
+    .expect("adopt the checkpoint below the final block");
+    assert_eq!(final_block(&core), before, "the final block stays");
+    assert_eq!(
+        core.state().expect("state").latest_checkpoint,
+        Some(CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD)
+    );
+}
+
+/// FIN-01: a checkpoint stored on another chain selects that chain.
+///
+/// The old best fork is one block longer, but the checkpoint sits on a sibling
+/// fork at a period boundary. The open adopts it, switches the best fork to the
+/// selected chain, and makes the final block the checkpoint. The old best stays
+/// stored and heavier, but it is ineligible.
+#[test]
+fn fin_01_a_checkpoint_on_another_chain_selects_it() {
+    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let boundary_height = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
+    let best_run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize + 1, 10);
+    let other_run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize, 20);
+    let checkpoint = *other_run.last().expect("a checkpoint");
+
+    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, first)]);
+    let best_id = history.add_fork(0, CHECKPOINT_HEIGHT, &best_run);
+    let other_id = history.add_fork(0, CHECKPOINT_HEIGHT, &other_run);
+    history.set_best_heaviest();
+    assert_eq!(history.best_fork, best_id, "the longer fork is best");
+
+    let base = mainnet_spec_config()
+        .with_final_confirmations(0)
+        .with_bar_scale(0.0);
+    let checkpoints = [(CHECKPOINT_HEIGHT, first), (boundary_height, checkpoint)];
+    let core = core_from_history(base.clone(), &history).expect("seeded core");
+    let (core, result) = core.reopen_with(base.clone().with_checkpoints(&checkpoints));
+    result.expect("adopt the checkpoint on the sibling chain");
+
+    let state = core.state().expect("state");
+    assert_eq!(state.latest_checkpoint, Some(boundary_height));
+    assert_eq!(
+        state.best_fork,
+        Some(other_id),
+        "the checkpoint selects its chain"
+    );
+    assert_eq!(
+        core.btc_final_block()
+            .expect("read")
+            .map(|block| block.height),
+        Some(boundary_height),
+        "the final block becomes the checkpoint"
+    );
+    assert_eq!(
+        core.header_at(boundary_height)
+            .expect("read")
+            .map(|header| header.block_hash()),
+        Some(checkpoint.block_hash()),
+        "the selected chain is canonical at the checkpoint"
+    );
+    assert_eq!(
+        core.locate(&checkpoint.block_hash()).expect("read"),
+        Some((other_id, boundary_height))
+    );
+    // The old best fork stays stored and heavier, but is ineligible.
+    let old_tip = *best_run.last().expect("the old best tip");
+    assert_eq!(
+        core.locate(&old_tip.block_hash()).expect("read"),
+        Some((best_id, CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD + 1))
+    );
+
+    // A clocked extension of the selected chain advances the final block.
+    let next = mine(checkpoint.block_hash(), checkpoint.time + 1, 9_000);
+    assert_eq!(
+        expect_accepted(&core, &[next], Some(u64::from(next.time))),
+        1
+    );
+    assert_eq!(
+        core.btc_final_block()
+            .expect("read")
+            .map(|block| block.height),
+        Some(boundary_height + 1)
+    );
+
+    // The adopted checkpoint reopens: the selected chain is still best.
+    let (core, result) = core.reopen_with(base.with_checkpoints(&checkpoints));
+    result.expect("the adopted checkpoint reopens");
+    assert_eq!(
+        core.state().expect("state").latest_checkpoint,
+        Some(boundary_height)
+    );
+    assert_eq!(core.state().expect("state").best_fork, Some(other_id));
+}
+
+/// A checkpoint switch must not expose the old chain's cached coinbase tags.
+///
+/// The open keeps stored rows: there is no pruning. The bulk tag read is the
+/// fast path for the coinbase scan and must agree with `coinbase_tag_at`: a row
+/// whose block is not canonical is missing, not a tag, so the scanner refetches
+/// it instead of using the old chain's tag.
+#[test]
+fn fin_01_a_checkpoint_switch_does_not_report_stale_coinbase_tags() {
+    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let best = seeded_contiguous(first, DIFFICULTY_PERIOD as usize + 10, 10);
+    let other = seeded_contiguous(first, DIFFICULTY_PERIOD as usize, 20);
+    let checkpoint = *other.last().expect("a checkpoint");
+    let stale_height = CHECKPOINT_HEIGHT + 5;
+    let stale_hash = best[4].block_hash();
+
+    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, first)]);
+    let best_id = history.add_fork(0, CHECKPOINT_HEIGHT, &best);
+    let other_id = history.add_fork(0, CHECKPOINT_HEIGHT, &other);
+    history.set_best_heaviest();
+    assert_eq!(history.best_fork, best_id, "the longer fork is best");
+
+    let base = chain_config();
+    let core = core_from_history(base.clone(), &history).expect("seeded core");
+    // Written through the store seam: the tag read checks the canonical hash,
+    // not the proof, so the row only needs the right block hash and tag.
+    {
+        let txn = core.store.write().expect("write");
+        txn.put_coinbase(
+            stale_height,
+            CoinbaseRow {
+                block_hash: stale_hash.to_byte_array(),
+                merkle_block: Vec::new(),
+                coinbase: Vec::new(),
+                tag: Some([7; 32]),
+            },
+        )
+        .expect("a tag row for the old best chain");
+        txn.commit().expect("commit");
+    }
+
+    let (core, result) = core.reopen_with(base.with_checkpoints(&[
+        (CHECKPOINT_HEIGHT, first),
+        (CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD, checkpoint),
+    ]));
+    result.expect("adopt the checkpoint on the other chain");
+    assert_eq!(core.state().expect("state").best_fork, Some(other_id));
+    assert!(
+        core.store
+            .read()
+            .expect("read")
+            .coinbase_at(stale_height)
+            .expect("read")
+            .is_some(),
+        "the open keeps the row; the reads filter it"
+    );
+
+    assert_eq!(
+        core.coinbase_tag_at(stale_height).expect("read"),
+        CoinbaseTag::Missing,
+        "the single read ignores a stale row"
+    );
+    let bulk: Vec<(u64, CoinbaseTag)> = core
+        .coinbase_tags(stale_height, stale_height)
+        .expect("read")
+        .collect::<Result<_, _>>()
+        .expect("read");
+    assert_eq!(
+        bulk,
+        vec![(stale_height, CoinbaseTag::Missing)],
+        "the bulk read ignores a stale row"
+    );
+}
+
+/// FIN-01: a checkpoint whose chain does not contain the final block is
+/// refused.
+///
+/// The checkpoint sits on a sibling fork that diverged below the final block,
+/// so adopting it would contradict the block. The open names both heights and
+/// changes nothing.
+#[test]
+fn fin_01_a_checkpoint_that_contradicts_the_final_block_is_refused() {
+    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let boundary_height = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
+    let best_run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize + 1, 30);
+    let other_run = seeded_contiguous(first, DIFFICULTY_PERIOD as usize, 40);
+    let checkpoint = *other_run.last().expect("a checkpoint");
+
+    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, first)]);
+    let best_id = history.add_fork(0, CHECKPOINT_HEIGHT, &best_run);
+    history.add_fork(0, CHECKPOINT_HEIGHT, &other_run);
+    history.set_best_heaviest();
+    let final_height = CHECKPOINT_HEIGHT + 100;
+    let final_hash = history
+        .chain_block(best_id, final_height)
+        .expect("the final block");
+    history.set_final(final_height, final_hash);
+
+    let base = mainnet_spec_config()
+        .with_final_confirmations(0)
+        .with_bar_scale(0.0);
+    let core = core_from_history(base.clone(), &history).expect("seeded core");
+    let before = core.state().expect("state");
+    let (core, result) = core.reopen_with(
+        base.with_checkpoints(&[(CHECKPOINT_HEIGHT, first), (boundary_height, checkpoint)]),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(Error::CheckpointContradictsFinal { height, finalized })
+                if height == boundary_height && finalized == final_height
+        ),
+        "got {result:?}"
+    );
+    assert_eq!(
+        core.state().expect("state"),
+        before,
+        "a refused open changed the store"
+    );
+}
+
+/// A checkpoint adoption selects the chain, not one fork of that chain.
+///
+/// `middle` holds the adopted checkpoint, `tip` is a heavier fork of `middle`
+/// above the checkpoint, and `best` is the heaviest fork overall but does not
+/// contain the checkpoint. Once the checkpoint is adopted, `tip` is the
+/// heaviest fork that contains it, so it must become best. Selecting only
+/// `middle` leaves a heavier eligible fork and breaks the best-fork invariant.
+#[test]
+fn fin_01_an_adopted_checkpoint_selects_the_heaviest_fork_that_holds_it() {
+    let anchor = checkpoint();
+    let middle_length = DIFFICULTY_PERIOD as usize + 20;
+    let middle = seeded_contiguous(anchor, middle_length, 10);
+    let checkpoint_header = middle[DIFFICULTY_PERIOD as usize - 1];
+    let checkpoint_height = CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD;
+    let best = seeded_contiguous(anchor, DIFFICULTY_PERIOD as usize + 40, 20);
+    let middle_tip = *middle.last().expect("a middle tip");
+    let middle_tip_height = CHECKPOINT_HEIGHT + middle_length as u64;
+    let tail = seeded_contiguous(middle_tip, 10, 30);
+
+    let mut history = History::new(vec![(CHECKPOINT_HEIGHT, anchor)]);
+    let best_id = history.add_fork(0, CHECKPOINT_HEIGHT, &best);
+    let middle_id = history.add_fork(0, CHECKPOINT_HEIGHT, &middle);
+    let tail_id = history.add_fork(middle_id, middle_tip_height, &tail);
+    history.set_best_heaviest();
+    assert_eq!(history.best_fork, best_id, "the unrelated fork is heaviest");
+
+    let base = chain_config();
+    let core = core_from_history(base.clone(), &history).expect("seeded core");
+    let (core, result) = core.reopen_with(base.with_checkpoints(&[
+        (CHECKPOINT_HEIGHT, anchor),
+        (checkpoint_height, checkpoint_header),
+    ]));
+    result.expect("the adopted checkpoint selects a chain the store holds");
+
+    let state = core.state().expect("state");
+    assert_eq!(state.latest_checkpoint, Some(checkpoint_height));
+    assert_eq!(
+        state.best_fork,
+        Some(tail_id),
+        "the heaviest fork that holds the checkpoint is best"
+    );
+    let block = core.btc_final_block().expect("read").expect("a block");
+    assert_eq!(block.height, checkpoint_height);
+    assert_eq!(block.hash, checkpoint_header.block_hash());
+    assert_eq!(
+        core.header_at(checkpoint_height)
+            .expect("read")
+            .map(|header| header.block_hash()),
+        Some(checkpoint_header.block_hash()),
+        "the checkpoint is canonical"
+    );
 }
 
 // ── FIN-02: the fork gate ──────────────────────────────────────────────────
 
-/// FIN-02: a new fork at the block's height is refused.
+/// FIN-02: a new fork at the final block's height is refused.
 ///
-/// Scenario: New fork at the block. The sibling is checked before storage, so
+/// Scenario: New fork at the final block. The sibling is checked before storage, so
 /// the tree and rows are unchanged.
 #[test]
 fn fin_02_a_new_fork_at_the_block_is_refused() {

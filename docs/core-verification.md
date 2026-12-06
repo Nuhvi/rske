@@ -287,14 +287,11 @@ state-machine transition, or a checkpoint in this list.
 - Median-time-past at a height where an ancestor header is missing from the
   store.
 - The coinbase actions and the Rootstock actions inside the chain machine. They
-  are covered outside this machine only. The coinbase prune on a best-fork
-  switch has no test.
-- Adopting checkpoint entries into an existing store. The open refuses an entry
-  it does not hold with `CheckpointNotHeld` (a TODO in
-  `check_configured_entries`), so a store cannot yet move to a longer embedded
-  set. Because the floor cannot rise on an existing store, every retained fork
-  stays above it and the finality gate's stored-fork-below-floor branch is
-  unreachable.
+  are covered outside this machine only.
+- Off-best checkpoint adoption in the generated machine. The deterministic
+  scenarios cover a checkpoint on another stored chain, a contradiction with
+  the final block, and the advance that stops before it; the state machine's
+  histories keep the latest checkpoint on the best chain.
 - One machine that interleaves Bitcoin and Rootstock actions. The Rootstock
   fixture opens its own Bitcoin tail, so the cross-capability seam is not
   covered.
