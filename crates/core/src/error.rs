@@ -52,6 +52,11 @@ pub enum Error {
     #[error("checkpoint at height {height} contradicts the final block at height {finalized}")]
     CheckpointContradictsFinal { height: u64, finalized: u64 },
 
+    #[error(
+        "final block at height {height} has time {time}, before the hashrate fit starts in 2014"
+    )]
+    FinalBlockBeforeHashrateFit { height: u64, time: u64 },
+
     #[error("unknown ancestor {0}: the batch does not link to any stored header")]
     UnknownAncestor(BlockHash),
 

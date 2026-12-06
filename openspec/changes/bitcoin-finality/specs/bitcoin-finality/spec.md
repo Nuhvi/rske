@@ -7,8 +7,8 @@ reorg. The fork gate refuses a chain that excludes that block. A caller builds
 on the block: the Rootstock scan starts from it, and the finalized period
 boundaries come from it.
 
-The rule needs one work comparison against a price-law bar, one margin on that
-bar, and one confirmation depth. The Core has no clock. A caller supplies one
+The rule needs one work comparison against a fitted-hashrate bar, one margin on
+that bar, and one confirmation depth. The Core has no clock. A caller supplies one
 with a header submission. A caller that has no clock uses `trust_best_chain()`.
 
 ## ADDED Requirements
@@ -55,8 +55,9 @@ On open, the final block SHALL be the greater of the stored block and the
 highest trusted checkpoint at or below the best-fork tip. A checkpoint above
 the stored block and at or below the best-fork tip SHALL lie on its chain, or
 the open SHALL fail with `CheckpointMismatch`. A checkpoint above the
-best-fork tip SHALL NOT move or be adopted. A checkpoint below the stored
-block SHALL NOT move the block.
+best-fork tip SHALL NOT move or be adopted. A checkpoint below the block SHALL
+NOT move it. A clocked mainnet open with a final block before 2014 SHALL fail
+with `FinalBlockBeforeHashrateFit`.
 
 #### Scenario: Higher trusted checkpoint
 - **WHEN** the Core reopens with a trusted checkpoint above the stored block,
@@ -77,6 +78,15 @@ block SHALL NOT move the block.
   best-fork tip is not on the block's chain
 - **THEN** the open fails with `CheckpointMismatch`
 - **AND** the store is unchanged
+
+#### Scenario: Pre-2014 checkpoint
+- **WHEN** a clocked mainnet open would set the final block before 2014
+- **THEN** the open fails with `FinalBlockBeforeHashrateFit` and changes nothing
+
+#### Scenario: Clockless pre-2014 checkpoint
+- **WHEN** a clockless mainnet open sets a final block before 2014
+- **THEN** the open succeeds
+- **AND** the final block advances only on `trust_best_chain()`
 
 ### Requirement: [FIN-02] Fork gate
 A submission SHALL refuse a header whose chain does not contain the final
@@ -255,13 +265,13 @@ SHALL be zero.
 - **AND** the depth alone decides
 
 ### Requirement: [FIN-07] The estimate
-**Source**: [Partition-safe IBD](https://github.com/Nuhvi/partition-safe-ibd); the bottom price law and the frozen dbtc relation.
-The Core SHALL convert price to difficulty with the frozen dbtc relation, and
-difficulty to hashrate. The Core SHALL sum the bottom-law hashrate from the
-final block's time to the effective clock, in work. A block at or before
-genesis SHALL fail closed at `U256::MAX`, before the zero-window rule. A zero
-window SHALL give zero work. A very large window SHALL saturate at
-`U256::MAX`.
+**Source**: [Partition-safe IBD](https://github.com/Nuhvi/partition-safe-ibd); the bottom hashrate power law fitted to the 2014-2024 difficulty periods.
+The Core SHALL use the fitted hashrate law `H(d) = 10^(-30.185 + 8.859 log10 d)`
+EH/s and its bottom variant `H / 4.05`, with `d` days since genesis. It SHALL
+sum the bottom-law hashrate from the final block's time to the effective
+clock, in work. A block at or before genesis SHALL fail closed at `U256::MAX`
+before the zero-window rule. A zero window SHALL give zero work. A very large
+window SHALL saturate at `U256::MAX`.
 
 #### Scenario: Zero window
 - **WHEN** the clock equals the final block's time
@@ -280,11 +290,11 @@ window SHALL give zero work. A very large window SHALL saturate at
 - **THEN** the estimate is `U256::MAX`
 
 ### Requirement: [FIN-08] The margin
-**Source**: [Partition-safe IBD](https://github.com/Nuhvi/partition-safe-ibd); the median price law and the 2.3-year decay of the anchor distance.
+**Source**: [Partition-safe IBD](https://github.com/Nuhvi/partition-safe-ibd); the median hashrate law and the 2.6-year decay of the anchor distance.
 The bar SHALL be the estimate multiplied by `d^omega(T)`. `d` SHALL be the
 stored block header's target work divided by 600 seconds, over the median-law
 hashrate at that header's time. `T` SHALL be the window from that header's
-time to the effective clock. `omega(T)` SHALL be `exp(-(T / 2.3 y)^2)`.
+time to the effective clock. `omega(T)` SHALL be `exp(-(T / 2.6 y)^2)`.
 
 #### Scenario: Distance above one
 - **WHEN** the stored block implies more hashrate than the median law and the
@@ -301,12 +311,12 @@ time to the effective clock. `omega(T)` SHALL be `exp(-(T / 2.3 y)^2)`.
 - **THEN** the bar equals the estimate
 
 #### Scenario: Weight at the decay constant
-- **WHEN** the window is 2.3 years
+- **WHEN** the window is 2.6 years
 - **THEN** the weight is `1/e`
 
 #### Scenario: Weight at five years
 - **WHEN** the window is 5 years
-- **THEN** the weight is below 0.01
+- **THEN** the weight is below 0.03
 
 #### Scenario: The distance comes from the final block
 - **WHEN** the best chain extends past the final block with other bits

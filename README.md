@@ -48,11 +48,16 @@ block.
 A header submission that carries a clock advances the block, in the same
 transaction that stores the headers. The advance moves the block to the
 confirmation depth below the tip, which defaults to `COINBASE_MATURITY`, when
-the chain meets the bar. The bar is the cumulative work the bottom price law
-expects for the elapsed time, times a margin. The margin is the distance from
-the hashrate that the stored block implies to the median price law, and a
-weight decays that distance as the block ages. A hashrate boom raises the bar
-and a bust lowers it, so the rule answers with the network's own level.
+the chain meets the bar. The bar is the cumulative work the bottom hashrate
+power law expects for the elapsed time, times a margin. The law is fitted
+directly to the 2014-2024 difficulty periods; the bottom is the median line
+divided by 4.05. The margin is the distance from the hashrate that the stored
+block implies to the median law, and a weight with a 2.6-year time constant
+decays that distance as the block ages. A hashrate boom raises the bar and a
+bust lowers it, so the rule answers with the network's own level. The fit starts
+in 2014; a clocked mainnet open refuses a spine whose final block is before
+2014, so it must reach a post-2014 checkpoint. A clockless core is exempt: it
+never runs the bar and advances only on explicit trust.
 
 A submission whose chain does not contain the final block is refused. A caller
 with no clock, such as one that proves the chain inside a ZK prover, opens a

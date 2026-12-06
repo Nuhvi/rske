@@ -556,6 +556,7 @@ impl<M: ClockMode> Core<M> {
             {
                 txn.set_final_block(height, checkpoint.block_hash())?;
             }
+            self.validate_final_block_start(&txn)?;
             #[cfg(test)]
             txn.validate_chain_state()?;
 
@@ -574,8 +575,42 @@ impl<M: ClockMode> Core<M> {
         txn.put_checkpoints(&entries)?;
         txn.set_network(self.config.params.network)?;
         txn.set_clock_mode(mode)?;
+        self.validate_final_block_start(&txn)?;
         txn.validate_open_state()?;
         txn.commit()
+    }
+
+    /// Refuse a pre-2014 final block on a clocked mainnet core.
+    ///
+    /// The final block only moves forward, so an open-time check keeps the
+    /// invariant for every later state. The fit is a backward extrapolation
+    /// before 2014 and can sit below a small fork's work. A clockless core
+    /// never uses the law and advances only on explicit trust, so it is exempt.
+    fn validate_final_block_start(&self, txn: &WriteTxn) -> Result<(), Error> {
+        // A clockless core never runs the bar and advances only on an explicit
+        // `trust_best_chain()`, so the hashrate-fit start does not apply.
+        if self.config.params.network != Network::Bitcoin || M::KIND != ClockModeKind::Clocked {
+            return Ok(());
+        }
+        let Some((height, hash)) = txn.final_block()? else {
+            return Ok(());
+        };
+        let best = txn.best_fork()?.ok_or_else(|| {
+            Error::Internal("the store has a final block but no best fork".into())
+        })?;
+        let header = txn
+            .header_at(best, height)?
+            .ok_or_else(|| Error::Internal(format!("no header at the final block {height}")))?;
+        if header.block_hash() != hash {
+            return Err(Error::Internal(format!(
+                "the best chain does not contain the final block at {height}"
+            )));
+        }
+        let time = u64::from(header.time);
+        if time < finality::HASHRATE_FIT_START {
+            return Err(Error::FinalBlockBeforeHashrateFit { height, time });
+        }
+        Ok(())
     }
 
     /// The best (heaviest) chain id, if the store is initialized.

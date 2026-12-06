@@ -21,7 +21,7 @@ the Rootstock scan trusts, so the rule lives in the Bitcoin tree.
 
 **Goals:**
 
-- One rule: the bar is the bottom price law scaled by a decayed margin.
+- One rule: the bar is the bottom hashrate law scaled by a decayed margin.
 - One trigger: a header submission that carries a clock. No decision to
   interpret, and no reason type.
 - The margin in work units, with no stored rate and no new column.
@@ -61,13 +61,13 @@ with u = T/tau, the decay term over the growth term is
 and the maximum of 2u^2 * exp[-u^2] is 2/e = 0.736
 
 so the bar increases while ln(d) < (p+1) * e / 2
-                                 = 9.66 * 1.359
-                                 = 13.1
-and therefore while d < 500 000
+                                 = 9.859 * 1.359
+                                 = 13.4
+and therefore while d < 650 000
 ```
 
 The observed distance between the actual hashrate and the median law stays
-inside 0.74 to 4.8. A failure of monotonicity needs a distance of 500 000.
+inside 0.31 to 2.24. A failure of monotonicity needs a distance of 650 000.
 
 Alternatives considered:
 
@@ -86,19 +86,19 @@ that the trigger ran.
 
 ### D2. The margin in work units
 
-The study states the bar in blocks at the anchor's difficulty:
+The study states the bar in target blocks at the anchor's hashrate:
 
 ```text
-bar_blocks = d^w * r * price_bar
+bar_blocks = d^w * r * law_bar
 r          = H_bottom(anchor) / H_actual(anchor)
-price_bar  = integral H_bottom / (H_bottom(anchor) * TARGET)
+law_bar    = integral H_bottom / (H_bottom(anchor) * TARGET)
 ```
 
 The received work is in hashes, so the comparison multiplies both sides by the
 work of one block at the anchor, `w = H_actual * TARGET`:
 
 ```text
-bar_hashes = d^w * r * price_bar * w
+bar_hashes = d^w * r * law_bar * w
            = d^w * (H_bottom/H_actual)
                  * integral H_bottom / (H_bottom * TARGET)
                  * H_actual * TARGET
@@ -177,6 +177,13 @@ The genesis guard returns `U256::MAX` before the margin and before the scale.
 A zero window returns zero before both. No distance and no scale can turn a
 fail-closed result into a pass.
 
+The fit starts in 2014; before it, the law is a backward extrapolation that can
+fall below a small fork's work. A clocked mainnet open therefore refuses a final
+block before `HASHRATE_FIT_START`, in the same transaction and before commit.
+The final block only moves forward, so an open-time check covers every later
+state; production does not re-check the start on every advance. A clockless core
+never runs the bar and advances only on explicit trust, so it is exempt.
+
 The conversion still saturates, so an absurd product fails closed.
 
 ### D8. The naming sweep
@@ -223,12 +230,12 @@ skip. `SyncReport::final_block` replaces `readiness`.
 | # | Deviation | Bitcoin Core or rskj | Here | Why |
 |---|---|---|---|---|
 | D1 | A local final block | Core has no finality; it uses `assumevalid` and checkpoints | a weak-subjectivity block | the Rootstock scan needs a stable prefix |
-| D2 | Work evidence from a price law | Core relies on peer diversity | a bottom-law bar with a decayed margin | a partition hides the best chain |
+| D2 | Work evidence from a hashrate model | Core relies on peer diversity | a bottom-law bar with a decayed margin | a partition hides the best chain |
 | D3 | The block gates forks | Core reorganises to the most work | `ForkBelowFinalized` | a caller builds on the block |
 | D4 | A block move trims dead forks | Core prunes block data on its own schedule | a trim at the first divergence | the branch can never extend |
 | D5 | The depth is config | coinbase maturity is a consensus constant | 100 by default | the caller sets the margin; the default matches the spend window |
 | D6 | The bar is mainnet-only | not applicable | zero on other networks | minimum-difficulty blocks break the time-to-work link |
-| D7 | The margin uses a second law | not applicable | the median law and a 2.3-year decay | one fixed law cannot track a boom or a bust |
+| D7 | The margin uses a second law | not applicable | the median law and a 2.6-year decay | one fixed law cannot track a boom or a bust |
 | D8 | The advance runs in the submission | Core has no finality | the submit path writes, with a clock | the target depends only on the tip |
 | D9 | No recency test | Core keeps its own tip-age rules | none | the decay bounds a stale view |
 | D10 | f64 arithmetic | Core uses integer arithmetic | f64 and one conversion | the law is a fitted float, and the rule is local |
@@ -238,10 +245,11 @@ skip. `SyncReport::final_block` replaces `readiness`.
 - **The margin is in-sample.** The decay constant and the law constants come
   from the same history as the backtest. Mitigation: the study reports every
   decay between one and six years clean, and the margin moves the bar in the
-  liveness direction when the network is below the median law. The bound is
-  stated as a range, 8.7% to 26.5% of the network, never as a guarantee.
+  liveness direction when the network is below the median law. On the sampled
+  2016+ checkpoints the bound is a range, 8.94% to 19.8% of the network, never
+  a guarantee.
 - **A stale block gives a weaker bound.** At five years the bar keeps out
-  8.7% of the network, not 26.5%. Mitigation: the whole history stays above
+  11.3% of the network, not 19.8%. Mitigation: the whole history stays above
   the 5% line, and the node logs the block's age. The rule does not stop.
 - **A forward clock spike raises the caller-clock mark for good.** Mitigation:
   the caller fixes the clock, and `trust_best_chain()` is the escape. The mark
@@ -265,7 +273,8 @@ skip. `SyncReport::final_block` replaces `readiness`.
 **Layer 1, scenario.** One test per requirement, `fin_00_...` to `fin_10_...`.
 Boundaries: the tip at depth 99, 100 and 101 above the block; the depth 0 and
 50; the received work at the bar and one unit below, and a zero bar; the
-window at zero and at one second; the weight at 2.3 years and at 5 years; the
+window at zero and at one second; a pre-2014 checkpoint refused at open; the
+weight at 2.6 years and at 5 years; the
 distance above, equal to and below one; the clock present and absent; the
 chain time with 10 rows and with 11; the gate at the block, above it, on a
 trimmed prefix and on a fork of a fork; the trim with a prefix fork, a fork of

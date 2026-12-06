@@ -610,7 +610,7 @@ pub(super) fn chain_config() -> Config {
     mainnet_spec_config().with_final_confirmations(u64::MAX)
 }
 
-/// Mainnet's genesis time: the price law is defined on it.
+/// Mainnet's genesis time: the hashrate model is defined on it.
 pub(super) fn genesis_time() -> u64 {
     u64::from(genesis_block(Network::Bitcoin).header.time)
 }

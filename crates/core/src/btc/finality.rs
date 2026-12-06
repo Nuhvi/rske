@@ -1,6 +1,6 @@
-//! The price-law bar and the arithmetic of the Bitcoin finality rule.
+//! The fitted-hashrate bar and the arithmetic of the Bitcoin finality rule.
 //!
-//! This module prices the work the Bitcoin network was expected to do over a
+//! This module estimates the work the Bitcoin network was expected to do over a
 //! time window. [`crate::btc`] applies the result: the final block is a
 //! stored block identity, the confirmation depth is the minimum every advance
 //! obeys, and the bar is the evidence a mainnet submission needs.
@@ -8,21 +8,27 @@
 //! ## The model
 //!
 //! The bar starts as the cumulative work the network did over
-//! `[anchor_time, now]`, in hashes, from the Bitcoin price power law converted
-//! to hashrate with the frozen dbtc relation:
+//! `[anchor_time, now]`, in hashes, from the hashrate power law fitted directly
+//! to the 2014-2024 difficulty periods:
 //!
 //! ```text
-//! price(days)   = 10^(-17.432 + 5.834 * log10(days))            USD/BTC
-//! difficulty    = 54_621_616_002 * (price / 455.910_174)^(1/0.673_473)
-//! hashrate      = difficulty * 2^32 / 600                       hashes/s
-//! work(t0, now) = hashrate(t0) * a0 / (p + 1) * ((1 + T/a0)^(p + 1) - 1)
+//! hashrate(days) = 10^(-30.185 + 8.859 * log10(days))            EH/s
+//! work(t0, now)  = hashrate(t0) * a0 / (p + 1) * ((1 + T/a0)^(p + 1) - 1)
 //! ```
 //!
-//! `p = 5.834 / 0.673_473`. `a0` is the chain's age at the anchor, in seconds,
-//! from the network genesis time. `T` is the window, in seconds.
+//! `p = 8.859`. `a0` is the chain's age at the anchor, in seconds, from the
+//! network genesis time. `T` is the window, in seconds.
 //!
-//! The price law is the **bottom** variant, the low end of the estimate. A
-//! second law, the **median** law, gives the centre of the estimate.
+//! The law is divided by 4.05 for the **bottom** variant, the base level. A
+//! second law, the **median** law, gives the centre of the fit.
+//!
+//! The fit covers the 2014-2024 difficulty periods. Before 2014 it is a
+//! backward extrapolation: it sits above the realised hashrate at some moments
+//! and below it at others, so it is not a useful bound there. A **clocked**
+//! mainnet Core therefore refuses a final block before 2014 at open; the node
+//! needs a checkpoint from 2014 or later. The invariant holds for every later
+//! state because the final block only moves forward. A clockless core never
+//! runs the bar and advances only on explicit trust, so it is exempt.
 //!
 //! ## The margin
 //!
@@ -34,28 +40,30 @@
 //!
 //! ```text
 //! d(anchor) = (work(anchor) / 600) / median_hashrate(anchor)
-//! w(T)      = exp(-(T / 2.3 years)^2)
+//! w(T)      = exp(-(T / 2.6 years)^2)
 //! bar(T)    = d(anchor)^w(T) * work(t0, now)
 //! ```
 //!
-//! The study states the bar in checkpoint blocks as `d^w * r * price_bar`, with
+//! The study states the bar in target blocks as `d^w * r * law_bar`, with
 //! `r = H_bottom / H_actual` at the anchor. The received work here is in
 //! hashes, and the two forms agree: `r` and the anchor's block work cancel, so
 //! the bar in work is the estimate times the decayed distance.
 //!
 //! A distance of one leaves the bar alone. A boom raises it and a bust lowers
-//! it. The study reports no denial and no 5% false positive for anchor ages
-//! from two weeks to five years.
+//! it. The study reports no 5% false positive for anchor ages from two weeks to
+//! five years and keeps the cumulative liveness test under the honest limit;
+//! the weakest sampled 2016+ gate keeps out 8.94% of the network, on the
+//! margin, and 7.94% on the base bar.
 //!
 //! ## Edges
 //!
 //! An anchor at or before the network genesis fails closed at [`U256::MAX`]:
-//! the price law is undefined at the chain's birth, so a genesis-only
-//! checkpoint set cannot price modern work. The guard runs before the
-//! zero-window rule and before the margin, so a genesis anchor never passes. A
-//! clock at the anchor's time gives zero work; the finality advance then lets
-//! the confirmation depth decide. A clock **before** the anchor's time fails
-//! closed:
+//! the hashrate model is undefined at the chain's birth. The genesis guard runs
+//! before the zero-window rule and before the margin, so a genesis anchor never
+//! passes. A pre-2014 anchor never reaches a clocked production core: the open
+//! refuses it. A clock at the anchor's time gives zero work; the finality
+//! advance then lets the confirmation depth decide. A clock **before** the
+//! anchor's time fails closed:
 //! a clockless submission may carry a far-future timestamp, and the final block
 //! can land on that block, so treating the negative window as zero would let
 //! the next advance skip the work evidence. A very large window saturates at
@@ -87,30 +95,37 @@ pub(crate) const SECONDS_PER_YEAR: f64 = 31_557_600.0;
 /// The decay constant of the margin weight, in years.
 ///
 /// The study fits it to the measured mean reversion of `log(actual/median)`:
-/// the slope against its own past is 0.99 at a quarter year, 0.83 at one year,
-/// 0.45 at two, and 0.10 at three.
-const MARGIN_TAU_YEARS: f64 = 2.3;
+/// the slope against its own past is 1.01 at a quarter year, 0.89 at one year,
+/// 0.59 at two, and 0.24 at three.
+const MARGIN_TAU_YEARS: f64 = 2.6;
 
-/// Bottom price law `P(d) = 10^(A + N log10 d)`, USD/BTC, `d` days since
-/// genesis. The low end of the price estimate; the study's security bound is
-/// taken at this level.
-const PRICE_A: f64 = -17.432;
-const PRICE_N: f64 = 5.834;
+/// The hashrate power law, fitted by ordinary least squares in log-log space
+/// over the 2014-2024 difficulty periods: `H(d) = 10^(A + N log10 d)` EH/s,
+/// with `d` days since genesis.
+///
+/// This is the **median** law, the centre of the fit. The bottom law is the same
+/// line divided by [`HASH_BOTTOM_DIV`].
+const HASH_A: f64 = -30.185;
+const HASH_N: f64 = 8.859;
 
-/// Median price law. The centre of the price estimate, and the level that the
-/// margin measures a distance from.
-const PRICE_A_MEDIAN: f64 = -17.016;
-const PRICE_N_MEDIAN: f64 = 5.8;
+/// The bottom law is the median law divided by this factor. It sits about 16%
+/// below the lowest realised hashrate in the 2014-2024 window (the first 2014
+/// period).
+const HASH_BOTTOM_DIV: f64 = 4.05;
 
-/// The frozen dbtc price -> difficulty constants.
-const DBTC_D0: f64 = 54_621_616_002.157_09;
-const DBTC_P0: f64 = 455.910_174_203_227_37;
-const DBTC_B: f64 = 0.673_473_301_558_825_5;
+/// The power-law exponent of hashrate in chain age. The estimated hashrate is
+/// `H(t) = C · age(t)^p`, so its cumulative integral is closed-form.
+const HASH_P: f64 = HASH_N;
 
-/// `p = n / b`: the power-law exponent of hashrate in chain age. The estimated
-/// hashrate is `H(t) = C · age(t)^p`, so its cumulative integral is
-/// closed-form.
-const PRICE_P: f64 = PRICE_N / DBTC_B;
+/// One exahash per second, in hashes per second.
+const HASHES_PER_EH: f64 = 1e18;
+
+/// The first moment covered by the fitted law: 2014-01-01 00:00:00 UTC.
+///
+/// The fit is a backward extrapolation before this point. A clocked mainnet
+/// Core open refuses a final block before it, so such a node must ship a
+/// checkpoint from 2014 or later. A clockless core is exempt.
+pub(crate) const HASHRATE_FIT_START: u64 = 1_388_534_400;
 
 /// Whether `height` is a Bitcoin period boundary: it starts a difficulty
 /// period.
@@ -133,6 +148,10 @@ fn is_checkpoint(height: u64) -> bool {
 ///
 /// The genesis guard and the zero-window rule run before the product, so no
 /// scale can turn a fail-closed result into a pass.
+///
+/// A clocked mainnet Core open refuses a final block before
+/// [`HASHRATE_FIT_START`], so this function never sees a pre-2014 anchor there.
+/// A clockless core never calls the bar.
 pub(crate) fn bar(
     anchor_time: u64,
     anchor_work: Work,
@@ -148,7 +167,7 @@ pub(crate) fn bar(
 
 fn bar_f(anchor_time: u64, anchor_work: Work, genesis_time: u64, now: u64, scale: f64) -> f64 {
     if now < anchor_time {
-        // A clock before the anchor cannot price the window. A clockless
+        // A clock before the anchor cannot estimate the window. A clockless
         // submission may carry a far-future timestamp, and the final block can
         // land on that block; a zero bar there would let the next advance skip
         // the work evidence. Fail closed instead.
@@ -170,7 +189,7 @@ pub(crate) fn work_meets(received: Work, expected: U256) -> bool {
     received.to_be_bytes() >= expected.to_be_bytes()
 }
 
-/// Cumulative work the bottom price law says the network did over
+/// Cumulative work the bottom hashrate law says the network did over
 /// `[anchor_time, now]`, in hashes.
 ///
 /// The power law gives a hashrate `H(t) = C · age(t)^p`; integrating that from
@@ -186,9 +205,9 @@ fn estimated_work_f(anchor_time: u64, genesis_time: u64, now: u64) -> f64 {
         return 0.0;
     }
     let age_years = anchor_time.saturating_sub(genesis_time) as f64 / SECONDS_PER_YEAR;
-    let h0 = law_hashrate(anchor_time, genesis_time, PRICE_A, PRICE_N);
+    let h0 = bottom_hashrate(anchor_time, genesis_time);
     let elapsed_years = (now - anchor_time) as f64 / SECONDS_PER_YEAR;
-    let exponent = PRICE_P + 1.0;
+    let exponent = HASH_P + 1.0;
     h0 * age_years * SECONDS_PER_YEAR / exponent
         * ((1.0 + elapsed_years / age_years).powf(exponent) - 1.0)
 }
@@ -206,7 +225,13 @@ pub(crate) fn estimated_work(anchor_time: u64, genesis_time: u64, now: u64) -> U
 /// The median-law hashrate at `t`, in hashes per second. The margin measures a
 /// distance from this level.
 pub(crate) fn median_hashrate(t: u64, genesis_time: u64) -> f64 {
-    law_hashrate(t, genesis_time, PRICE_A_MEDIAN, PRICE_N_MEDIAN)
+    law_hashrate(t, genesis_time, HASH_A)
+}
+
+/// The bottom-law hashrate at `t`, in hashes per second. The estimate
+/// integrates this level.
+fn bottom_hashrate(t: u64, genesis_time: u64) -> f64 {
+    law_hashrate(t, genesis_time, HASH_A) / HASH_BOTTOM_DIV
 }
 
 /// The margin: the distance from the anchor's hashrate to the median law,
@@ -236,15 +261,16 @@ fn margin_weight(age: u64) -> f64 {
     (-(years / MARGIN_TAU_YEARS).powi(2)).exp()
 }
 
-/// A price-law hashrate at `t`, in hashes per second.
-fn law_hashrate(t: u64, genesis_time: u64, a: f64, n: f64) -> f64 {
+/// A hashrate from the fitted law at `t`, in hashes per second.
+///
+/// `a` is the log10 amplitude of the law in EH/s. The median law passes
+/// [`HASH_A`]; the bottom law divides the result by [`HASH_BOTTOM_DIV`].
+fn law_hashrate(t: u64, genesis_time: u64, a: f64) -> f64 {
     let days = t.saturating_sub(genesis_time) as f64 / 86_400.0;
     if days <= 0.0 {
         return 0.0;
     }
-    let price = 10f64.powf(a + n * days.log10());
-    let difficulty = DBTC_D0 * (price / DBTC_P0).powf(1.0 / DBTC_B);
-    difficulty * (1u64 << 32) as f64 / TARGET_BLOCK_SECONDS as f64
+    10f64.powf(a + HASH_N * days.log10()) * HASHES_PER_EH
 }
 
 /// A [`Work`] as an `f64`. Each step rounds, so the result is exact to about
@@ -433,7 +459,7 @@ mod proofs {
 mod tests {
     use super::*;
 
-    /// The mainnet genesis time the price law is defined on.
+    /// The mainnet genesis time the hashrate model is defined on.
     const GENESIS: u64 = 1_231_006_505;
 
     #[test]
@@ -446,34 +472,47 @@ mod tests {
         assert!(!is_checkpoint(DIFFICULTY_PERIOD + 1));
     }
 
-    /// The weight the study publishes: 1 at the anchor, 0.83 at one year, and
-    /// 0.01 at five years.
+    /// The weight the study publishes: 1 at the anchor, 0.86 at one year, and
+    /// 0.02 at five years.
     #[test]
     fn the_weight_falls_with_the_age() {
         let year = SECONDS_PER_YEAR as u64;
         assert_eq!(margin_weight(0), 1.0);
-        assert!((margin_weight(year) - 0.828).abs() < 0.01);
+        assert!((margin_weight(year) - 0.862).abs() < 0.01);
         assert!(
-            (margin_weight((2.3 * SECONDS_PER_YEAR) as u64) - 1.0 / std::f64::consts::E).abs()
+            (margin_weight((2.6 * SECONDS_PER_YEAR) as u64) - 1.0 / std::f64::consts::E).abs()
                 < 1e-3
         );
-        assert!((margin_weight(3 * year) - 0.183).abs() < 0.01);
-        assert!(margin_weight(5 * year) < 0.01);
+        assert!((margin_weight(3 * year) - 0.264).abs() < 0.01);
+        assert!(margin_weight(5 * year) < 0.03);
         // Monotone down.
         assert!(margin_weight(year) > margin_weight(2 * year));
         assert!(margin_weight(2 * year) > margin_weight(3 * year));
     }
 
-    /// The median law sits about 2.66 times above the bottom law at a modern
-    /// time. The study reports the two levels, so this pins the constants.
+    /// The fitted line at a fixed time, from the study's equation. This pins
+    /// the amplitude and the exponent, which the ratio test cannot.
+    #[test]
+    fn the_hashrate_law_matches_the_fitted_line() {
+        let t = 1_700_000_000u64;
+        let expected = 7.948_617_622_136_234e20;
+        let got = median_hashrate(t, GENESIS);
+        assert!(
+            (got / expected - 1.0).abs() < 1e-9,
+            "median hashrate at {t} is {got}, want {expected}"
+        );
+    }
+
+    /// The median law sits 4.05 times above the bottom law. The study reports
+    /// the two levels, so this pins the division.
     #[test]
     fn the_two_laws_keep_their_ratio() {
         let t = 1_785_000_000u64; // 2026-07
-        let bottom = law_hashrate(t, GENESIS, PRICE_A, PRICE_N);
-        let median = law_hashrate(t, GENESIS, PRICE_A_MEDIAN, PRICE_N_MEDIAN);
+        let bottom = bottom_hashrate(t, GENESIS);
+        let median = median_hashrate(t, GENESIS);
         let ratio = median / bottom;
         assert!(
-            (ratio - 2.66).abs() < 0.03,
+            (ratio - HASH_BOTTOM_DIV).abs() < 1e-9,
             "median over bottom at {t} is {ratio}"
         );
     }
@@ -486,28 +525,26 @@ mod tests {
         let (_, header) = *checkpoints.last().expect("non-empty checkpoints");
         let t0 = header.time as u64;
         let work = header.target().to_work();
-        let distance = work_to_f64(work)
-            / TARGET_BLOCK_SECONDS as f64
-            / law_hashrate(t0, GENESIS, PRICE_A_MEDIAN, PRICE_N_MEDIAN);
+        let distance =
+            work_to_f64(work) / TARGET_BLOCK_SECONDS as f64 / median_hashrate(t0, GENESIS);
         let factor = margin_factor(work, t0, GENESIS, t0);
         assert!((factor - distance).abs() / distance < 1e-12);
     }
 
-    /// The decay pulls the distance back to one: at 2.3 years the factor is
-    /// `d^(1/e)`, and at five years it is within 2% of one.
+    /// The decay pulls the distance back to one: at 2.6 years the factor is
+    /// `d^(1/e)`, and at five years it is within 5% of one.
     #[test]
     fn the_decay_reverts_the_distance() {
         let checkpoints = crate::btc::checkpoints::parse().expect("embedded checkpoints parse");
         let (_, header) = *checkpoints.last().expect("non-empty checkpoints");
         let t0 = header.time as u64;
         let work = header.target().to_work();
-        let distance = work_to_f64(work)
-            / TARGET_BLOCK_SECONDS as f64
-            / law_hashrate(t0, GENESIS, PRICE_A_MEDIAN, PRICE_N_MEDIAN);
-        let at_tau = margin_factor(work, t0, GENESIS, t0 + (2.3 * SECONDS_PER_YEAR) as u64);
+        let distance =
+            work_to_f64(work) / TARGET_BLOCK_SECONDS as f64 / median_hashrate(t0, GENESIS);
+        let at_tau = margin_factor(work, t0, GENESIS, t0 + (2.6 * SECONDS_PER_YEAR) as u64);
         assert!((at_tau - distance.powf(1.0 / std::f64::consts::E)).abs() / at_tau < 1e-6);
         let at_five = margin_factor(work, t0, GENESIS, t0 + (5.0 * SECONDS_PER_YEAR) as u64);
-        assert!((at_five - 1.0).abs() < 0.02, "five-year factor {at_five}");
+        assert!((at_five - 1.0).abs() < 0.05, "five-year factor {at_five}");
     }
 
     /// A clock at the anchor's time is a zero window: no work is expected. A
@@ -530,7 +567,7 @@ mod tests {
         assert!(bar(t0, work, GENESIS, t0 + 1, 1.0) > U256::ZERO);
     }
 
-    /// A genesis final block cannot be priced: the bar fails closed, at every scale.
+    /// A genesis final block cannot be estimated: the bar fails closed, at every scale.
     #[test]
     fn a_genesis_mark_fails_closed() {
         let work = Work::from_be_bytes([0xff; 32]);
@@ -546,6 +583,19 @@ mod tests {
             bar(GENESIS, work, GENESIS, GENESIS + 86_400, 0.0),
             U256::MAX
         );
+    }
+
+    /// The first covered day has a finite bar.
+    #[test]
+    fn a_2014_mark_has_a_finite_bar() {
+        let checkpoints = crate::btc::checkpoints::parse().expect("embedded checkpoints parse");
+        let (_, header) = checkpoints
+            .iter()
+            .find(|(_, header)| u64::from(header.time) >= HASHRATE_FIT_START)
+            .expect("a 2014 checkpoint");
+        let t0 = u64::from(header.time);
+        let value = bar(t0, header.target().to_work(), GENESIS, t0 + 86_400, 1.0);
+        assert!(value > U256::ZERO && value < U256::MAX, "bar {value}");
     }
 
     /// An absurdly large window saturates at the maximum, which fails closed.
@@ -567,7 +617,7 @@ mod tests {
         let steps = 20_000u64;
         let dt = (now - t0) as f64 / steps as f64;
         let numeric: f64 = (0..steps)
-            .map(|i| law_hashrate(t0 + (i as f64 * dt) as u64, GENESIS, PRICE_A, PRICE_N) * dt)
+            .map(|i| bottom_hashrate(t0 + (i as f64 * dt) as u64, GENESIS) * dt)
             .sum();
         let relative = (analytic - numeric).abs() / analytic;
         assert!(
@@ -576,11 +626,11 @@ mod tests {
         );
     }
 
-    /// A month after the shipped trusted checkpoint tip the estimate is a few
-    /// thousand blocks — well below the `T/600` age term, because the bottom
-    /// law prices the network below its realised work.
+    /// A month after the shipped trusted checkpoint tip the estimate is about
+    /// 4,400 target blocks, close to the `T/600` age term: at this checkpoint
+    /// the bottom law sits just below the realised hashrate.
     #[test]
-    fn a_modern_anchor_is_priced_below_its_age() {
+    fn a_modern_anchor_is_estimated_near_its_age() {
         let checkpoints = crate::btc::checkpoints::parse().expect("embedded checkpoints parse");
         let (_, header) = *checkpoints.last().expect("non-empty checkpoints");
         let w0 = header.target().to_work();
@@ -588,14 +638,9 @@ mod tests {
         let now = t0 + 31 * 86_400;
 
         let blocks = estimated_work_f(t0, GENESIS, now) / work_to_f64(w0);
-        let age_blocks = (31 * 86_400 / TARGET_BLOCK_SECONDS) as f64;
         assert!(
-            blocks > 2_000.0 && blocks < 3_500.0,
+            blocks > 3_500.0 && blocks < 5_000.0,
             "estimate {blocks} blocks"
-        );
-        assert!(
-            blocks < age_blocks,
-            "the bottom law must price below the age term"
         );
     }
 

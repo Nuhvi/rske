@@ -2,11 +2,11 @@
 
 ## Why
 
-The Bitcoin finality rule uses only the bottom price law. That rule has two
+The Bitcoin finality rule uses only the bottom hashrate law. That rule has two
 failure modes.
 
-- A hashrate boom makes the bar too low to be evidence. At the 2018 anchor the
-  sampled work shows that a 6% fork clears the bar.
+- A hashrate boom makes the bar too low to be evidence. At the weakest sampled
+  anchor the work shows that a 7.9% fork clears the base bar.
 - A hashrate bust makes the bar too high to pass. The honest chain then waits
   for work that the model does not expect.
 
@@ -15,10 +15,11 @@ only automatic evidence. The operator must then choose between a rule that can
 deny and a rule that checks nothing.
 
 The upstream study adds a margin to the bar. The margin is the distance from
-the actual hashrate to the median price law at the Bitcoin final block. A
+the actual hashrate to the median hashrate law at the Bitcoin final block. A
 weight scales that distance, and the weight falls with the age of the block.
-The backtest reports no denial and no 5% false positive for anchor ages from
-two weeks to five years. The margin covers both failure modes. The switch, the
+The backtest reports no 5% false positive and keeps the cumulative liveness
+test under the honest limit for anchor ages from two weeks to five years. The
+margin covers both failure modes. The switch, the
 recency test and the readiness outcome therefore have no work left.
 
 See [Partition-safe IBD](https://github.com/Nuhvi/partition-safe-ibd).
@@ -27,8 +28,8 @@ See [Partition-safe IBD](https://github.com/Nuhvi/partition-safe-ibd).
 
 - Scale the bar with the margin: `bar(T) = d^omega(T) * h_hat(T)`, where `d`
   is the actual-to-median distance at the final block, `h_hat(T)` the
-  cumulative bottom-law work, and `omega(T) = exp(-(T / 2.3 y)^2)`. Add the
-  median price-law constants.
+  cumulative bottom-law work, and `omega(T) = exp(-(T / 2.6 y)^2)`. Add the
+  median hashrate-law constants and the bottom divisor.
 - Advance the Bitcoin final block inside a header submission. A submission
   that carries a clock advances the block to `tip - depth` when the chainwork
   from the stored block to the new tip meets the bar. A submission with no

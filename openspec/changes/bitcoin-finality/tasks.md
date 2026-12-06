@@ -6,9 +6,9 @@ change adds no byte parser. The skip reasons are in `design.md`.
 
 ## 1. The bar
 
-- [x] 1.1 Add `PRICE_A_MEDIAN`, `PRICE_N_MEDIAN` and `MARGIN_TAU_YEARS` to
+- [x] 1.1 Add `HASH_A`, `HASH_N`, `HASH_BOTTOM_DIV` and `MARGIN_TAU_YEARS` to
   `crates/core/src/btc/finality.rs`, with a `margin_factor` function.
-  Verify: unit tests pin the weight at 0, 1, 2.3 and 5 years, and pin the
+  Verify: unit tests pin the weight at 0, 1, 2.6 and 5 years, and pin the
   distance from a header of known target work. Read the expected values from
   `research/margin_lookback.py` of the upstream study, not from the Rust code.
 - [x] 1.2 Replace `estimated_work` with `bar(anchor_time, anchor_work,

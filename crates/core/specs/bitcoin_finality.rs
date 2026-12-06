@@ -16,8 +16,9 @@
 //! Boundaries covered here: the depth at, below and above the final block, and the
 //! depth 0 and 50; the received work at the bar and one unit below, and a zero
 //! bar; the estimate at a zero window, at one second, at genesis and at
-//! saturation; the margin above, at and below a distance of one, at the
-//! 2.3-year weight and at five years, and from the final block's own header across a
+//! saturation; the open refusing a pre-2014 final block; the margin above, at
+//! and below a distance of one, at the
+//! 2.6-year weight and at five years, and from the final block's own header across a
 //! difficulty boundary; the effective clock with 10 rows and with 11, the bar
 //! on the caller-clock mark and on the chain time; the fork gate at the final block,
 //! above it, on a stored fork and on a fork of a fork; the retention of a
@@ -44,7 +45,9 @@ use super::support::{
     coinbase_fixture, core_from_history, expect_accepted, expect_err, genesis_time, mainnet_params,
     mainnet_spec_config, mainnet_zero_bar_core, mine, mine_with_bits, testnet_spec_config,
 };
-use crate::btc::finality::{bar, estimated_work, margin_factor, median_hashrate};
+use crate::btc::finality::{
+    HASHRATE_FIT_START, bar, estimated_work, margin_factor, median_hashrate,
+};
 use crate::store::CoinbaseRow;
 use crate::{
     Action, BtcFinalBlock, COINBASE_MATURITY, Clockless, CoinbaseTag, Core, DIFFICULTY_PERIOD,
@@ -657,6 +660,76 @@ fn fin_01_an_adopted_checkpoint_selects_the_heaviest_fork_that_holds_it() {
             .map(|header| header.block_hash()),
         Some(checkpoint_header.block_hash()),
         "the checkpoint is canonical"
+    );
+}
+
+/// FIN-01: a clocked mainnet open refuses a pre-2014 final block.
+///
+/// Scenario: Pre-2014 checkpoint. The final block is the highest checkpoint on
+/// a fresh store, so a 2013 checkpoint would become the anchor. The open refuses
+/// it before writing anything.
+#[test]
+fn fin_01_a_pre_2014_checkpoint_is_refused() {
+    let time = (HASHRATE_FIT_START - 86_400) as u32;
+    let anchor = mine(BlockHash::all_zeros(), time, 0);
+    let err =
+        match Core::try_new(mainnet_spec_config().with_checkpoints(&[(CHECKPOINT_HEIGHT, anchor)]))
+        {
+            Ok(_) => panic!("a pre-2014 mainnet checkpoint must be refused"),
+            Err(err) => err,
+        };
+    assert!(
+        matches!(
+            err,
+            Error::FinalBlockBeforeHashrateFit { height, time: got }
+                if height == CHECKPOINT_HEIGHT && got == u64::from(time)
+        ),
+        "got {err:?}"
+    );
+}
+
+/// FIN-01: an existing store with a pre-2014 final block is refused at open.
+///
+/// The invariant covers a legacy or seeded store, not only a fresh one. The
+/// final block is already 2013 before the reopen, and the reopen refuses it
+/// without moving the block.
+#[test]
+fn fin_01_an_existing_pre_2014_mark_is_refused() {
+    let time = (HASHRATE_FIT_START - 86_400) as u32;
+    let anchor = mine(BlockHash::all_zeros(), time, 0);
+    let history = History::trunk(CHECKPOINT_HEIGHT, anchor, &[]);
+    let core = core_from_history(mainnet_spec_config(), &history).expect("seeded core");
+
+    let (core, result) = reopened_in_place(core, &[(CHECKPOINT_HEIGHT, anchor)]);
+    assert!(
+        matches!(
+            result,
+            Err(Error::FinalBlockBeforeHashrateFit { height, time: got })
+                if height == CHECKPOINT_HEIGHT && got == u64::from(time)
+        ),
+        "got {result:?}"
+    );
+    assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT);
+}
+
+/// FIN-01: a clockless mainnet core accepts a pre-2014 final block.
+///
+/// Scenario: Clockless pre-2014 checkpoint. A clockless core never runs the bar
+/// and cannot advance automatically, so the hashrate-fit start does not apply.
+#[test]
+fn fin_01_a_clockless_pre_2014_checkpoint_is_accepted() {
+    let time = (HASHRATE_FIT_START - 86_400) as u32;
+    let anchor = mine(BlockHash::all_zeros(), time, 0);
+    let core = Core::<Clockless>::try_new_clockless(
+        mainnet_spec_config().with_checkpoints(&[(CHECKPOINT_HEIGHT, anchor)]),
+    )
+    .expect("a clockless core is exempt from the hashrate-fit start");
+    assert_eq!(
+        core.btc_final_block()
+            .expect("read")
+            .expect("a final block")
+            .height,
+        CHECKPOINT_HEIGHT
     );
 }
 
@@ -1327,8 +1400,8 @@ fn fin_06_a_future_mark_does_not_zero_the_bar() {
 /// FIN-07: the estimate's zero, one-second, genesis and saturation edges.
 ///
 /// Scenarios: Zero window, One second from the final block, Genesis block,
-/// Saturation. The genesis guard runs before the zero-window rule, so a
-/// genesis block fails closed even at a zero window.
+/// Saturation. The genesis guard runs before the zero-window rule, so a genesis
+/// block fails closed even at a zero window.
 #[test]
 fn fin_07_the_estimate_edges() {
     let t0 = CHECKPOINT_TIME as u64;
@@ -1407,22 +1480,22 @@ fn fin_08_the_weight_falls_with_the_age() {
     let fresh = margin_factor(work, t0, genesis, t0);
     assert!((fresh - 2.0).abs() < 1e-6, "fresh factor {fresh}");
     // At the decay constant the weight is 1/e.
-    let tau = (2.3 * crate::btc::finality::SECONDS_PER_YEAR) as u64;
+    let tau = (2.6 * crate::btc::finality::SECONDS_PER_YEAR) as u64;
     let at_tau = margin_factor(work, t0, genesis, t0 + tau);
     assert!(
         (at_tau - 2f64.powf(1.0 / std::f64::consts::E)).abs() < 1e-3,
         "tau factor {at_tau}"
     );
     // Scenario: Weight at five years
-    // At five years the weight is below 0.01. With a distance of two the factor
-    // is `2^omega`, so it must be below `2^0.01`.
+    // At five years the weight is below 0.03. With a distance of two the factor
+    // is `2^omega`, so it must be below `2^0.03`.
     let five = margin_factor(
         work,
         t0,
         genesis,
         t0 + (5.0 * crate::btc::finality::SECONDS_PER_YEAR) as u64,
     );
-    let bound = 2f64.powf(0.01);
+    let bound = 2f64.powf(0.03);
     assert!(
         five > 1.0 && five < bound,
         "five-year factor {five}, bound {bound}"
