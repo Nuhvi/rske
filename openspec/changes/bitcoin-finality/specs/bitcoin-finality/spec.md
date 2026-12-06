@@ -200,39 +200,46 @@ and SHALL advance it to the target when the target is above it.
 - **WHEN** the network is testnet
 - **THEN** the call advances the final block
 
-### Requirement: [FIN-05] The advance
-An advance SHALL write the final block in one transaction. The advance SHALL
-NOT change the block when the target is at or below the block or the bar
-fails. A successful advance SHALL trim every fork whose chain does not contain
-the block at its first divergence from the canonical chain, and SHALL remove a
-fork with no row left.
+### Requirement: [FIN-05] The advance and the prune
+An advance SHALL write the final block atomically. The advance SHALL NOT
+change the final block when the target is at or below it or the bar fails. A
+successful advance SHALL prune every fork that excludes the block: keep rows
+before the first divergence from the canonical chain, remove rows from the
+divergence to the tip, and remove a fork with no row left. A fork that contains
+the block SHALL keep every row. No fork SHALL reach the block's height without
+containing it.
 
 #### Scenario: Advance
-- **WHEN** the target is above the block and the bar passes
+- **WHEN** the target is above the final block and the bar passes
 - **THEN** the final block is the target
 
-#### Scenario: Failure keeps the block and the rows
+#### Scenario: Failure keeps the final block and the headers
 - **WHEN** the bar fails
 - **THEN** the final block is unchanged
-- **AND** every header row that the submission stored stays
-- **AND** every coinbase row is unchanged
+- **AND** every header the submission added stays
+- **AND** every canonical coinbase is unchanged
 
 #### Scenario: Idempotent
 - **WHEN** an advance runs and a second advance runs at the same tip with the
   same clock
 - **THEN** the second advance does not move the final block
 
-#### Scenario: Forks trimmed at the divergence
-- **WHEN** the advance moves the block past a fork whose chain does not contain
-  the block
+#### Scenario: Forks pruned at the divergence
+- **WHEN** the advance moves the block past a fork whose chain excludes it
 - **THEN** the fork keeps its rows before its first divergence from the
   canonical chain
 - **AND** every row from the divergence to the fork tip is gone
-- **AND** every canonical header and coinbase row stays
+- **AND** a fork that diverged at its first row is gone
 
 #### Scenario: Fork above the block stays
 - **WHEN** a stored fork's chain contains the block and diverges above it
-- **THEN** the advance keeps every one of its rows
+- **THEN** every one of its rows stays
+
+#### Scenario: Canonical prefix stays
+- **WHEN** a non-best fork's rows are all canonical and its tip is below the
+  block
+- **THEN** the fork and its rows stay
+- **AND** the best chain still resolves through it
 
 ### Requirement: [FIN-06] Work evidence
 **Source**: [Partition-safe IBD](https://github.com/Nuhvi/partition-safe-ibd)

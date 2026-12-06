@@ -426,10 +426,11 @@ impl StateMachineTest for RskMachine {
 
 /// R1 regression: a proposal anchored on a stale ancestor block is refused.
 ///
-/// A heavier child fork makes the base trunk a dead branch. The trunk keeps its
-/// rows above the child's forkpoint; the advance no longer trims them. One of those
-/// stale rows sits inside the finalized Bitcoin tail, but it is not canonical:
-/// the anchor rule must refuse a checkpoint built on it.
+/// A heavier child fork makes the base trunk a dead branch. This test seeds the
+/// store in its pre-prune shape: the trunk rows above the child's forkpoint are
+/// still stored, including one inside the finalized Bitcoin tail, but they are
+/// not canonical. The anchor rule must refuse a checkpoint built on a stale row
+/// even though `locate` still finds it.
 #[test]
 fn r1_a_stale_ancestor_anchor_is_refused() {
     let checkpoint = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
@@ -458,13 +459,28 @@ fn r1_a_stale_ancestor_anchor_is_refused() {
     let final_hash = history
         .chain_block(fork_id, final_height)
         .expect("the canonical final block");
-    history.set_final(final_height, final_hash);
 
     let stale_height = CHECKPOINT_HEIGHT + 7;
     let stale = history
         .chain_block(0, stale_height)
         .expect("the stale trunk block");
     let core = core_from_history(mainnet_spec_config(), &history).expect("seeded core");
+
+    // Write the final block directly, after the fixture's own write. The fixture
+    // would prune a store that excludes it, but this test needs the stale row
+    // stored so `height_of` has to reject it for being non-canonical rather
+    // than for being absent.
+    {
+        let txn = core.store.write().expect("write");
+        txn.set_final_block(final_height, final_hash)
+            .expect("legacy final block");
+        txn.commit().expect("commit");
+    }
+    assert_eq!(
+        core.locate(&stale).expect("read").map(|(_, height)| height),
+        Some(stale_height),
+        "the legacy stale row is still stored"
+    );
     assert_eq!(
         core.height_of(&stale).expect("read"),
         None,

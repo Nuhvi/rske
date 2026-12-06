@@ -227,10 +227,12 @@ pub(super) fn assert_outcome(
 /// I15 the store's own structural invariants pass: contiguous reachable rows,
 ///     exact hash locations, increasing work, and the latest checkpoint/final block on the best
 ///     chain (BTC-08, BTC-09)
+/// I16 no fork reaches the final block height without containing the final
+///     block; the advance prunes those forks (FIN-05)
 ///
 /// The per-step outcome check (`assert_outcome`) is separate: it pins the exact
 /// `Outcome` fields or error variant, and for a no-op or refusal it compares
-/// full store snapshots before and after. I8, I11, I13, I14 and I15 have
+/// full store snapshots before and after. I8, I11, I13, I14, I15 and I16 have
 /// negative controls below; add one for every new invariant. An invariant that
 /// cannot be made to fail is a tautology, not evidence.
 pub(super) fn check_chain_invariants(sut: &BitcoinSut, model: &BitcoinChainModel) {
@@ -340,6 +342,18 @@ pub(super) fn check_chain_invariants(sut: &BitcoinSut, model: &BitcoinChainModel
         model.contains(model.best_fork, model.final_height, model.final_hash),
         "the best chain lost the final block"
     );
+
+    // I16, FIN-05: a fork that reaches the final block must contain it. A
+    // fork that excludes it may only survive as a canonical prefix entirely
+    // below the block.
+    for fork in model.forks.iter().flatten() {
+        if fork.tip_height() >= model.final_height {
+            assert!(
+                model.contains(fork.id, model.final_height, model.final_hash),
+                "a fork reaches the final block without containing it"
+            );
+        }
+    }
 
     // I10, FIN-09: only the caller clock raises the stored final block.
     assert_eq!(
@@ -689,6 +703,47 @@ fn i15_rejects_a_canonical_index_divergence() {
     sut.core
         .validate_chain_state()
         .expect("a diverged canonical index must be refused");
+}
+
+/// I16 must reject a fork that reaches the final block height without
+/// containing the final block.
+///
+/// The fork is written directly to the store at the final height, as an older
+/// store or a corrupted transaction could leave it. Its rows are reachable,
+/// its work is below the best fork and its tip metadata matches, so only the
+/// final fork gate catches it.
+#[test]
+#[should_panic(expected = "does not contain the final block")]
+fn i16_rejects_a_fork_that_reaches_the_final_block_without_it() {
+    let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
+    let mut trunk = Vec::new();
+    let mut previous = first;
+    for offset in 0..10u32 {
+        previous = mine(previous.block_hash(), previous.time + 1, 500 + offset);
+        trunk.push(previous);
+    }
+    let mut history = History::trunk(CHECKPOINT_HEIGHT, first, &trunk);
+    // trunk[0] is the first row above the checkpoint, so trunk[4] is at +5.
+    let final_height = CHECKPOINT_HEIGHT + 5;
+    let final_hash = trunk[4].block_hash();
+    history.set_final(final_height, final_hash);
+    let case = Case::chain(history);
+    let sut = <RskeMachine as StateMachineTest>::init_test(&case);
+
+    let bad = mine(first.block_hash(), CHECKPOINT_TIME + 1_000, 7_100);
+    let work = stored_work(&sut.core, 0, final_height).expect("the final row work");
+    {
+        let txn = sut.core.store.write().expect("write");
+        let fork = txn
+            .create_fork(0, final_height, bad.block_hash())
+            .expect("fork");
+        txn.put_headers(fork, &[(final_height, &bad, work)])
+            .expect("row");
+        txn.commit().expect("commit");
+    }
+    sut.core
+        .validate_chain_state()
+        .expect("a fork that reaches the final block must contain it");
 }
 
 /// The pre-action work must be captured before each action, not in the

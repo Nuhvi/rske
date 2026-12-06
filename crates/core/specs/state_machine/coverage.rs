@@ -8,7 +8,7 @@ use proptest::strategy::ValueTree;
 use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
 use proptest_state_machine::ReferenceStateMachine;
 
-use super::super::support::{CHECKPOINT_TIME, model_work};
+use super::super::support::CHECKPOINT_TIME;
 use super::actions::{BitcoinTransitionKind, RskeAction, extend_best_tip};
 use super::history::{
     LOOKBACK_PERIODS, PERIOD_SECONDS, RECENT_PERIODS, TIP_PERIOD, history_strategy,
@@ -61,7 +61,6 @@ struct GeneratorCoverage {
     tied_rival: bool,
     near_rival: bool,
     below_final_tip: bool,
-    below_final_tip_would_win: bool,
     max_depth: usize,
     extension_then_fork: bool,
     one_step_best_switch: bool,
@@ -204,10 +203,6 @@ impl GeneratorCoverage {
             "the generator never extended a tip that misses the final block"
         );
         assert!(
-            self.below_final_tip_would_win,
-            "no below-final tip extension would have won on work"
-        );
-        assert!(
             self.one_step_best_switch,
             "no first transition switched the best fork"
         );
@@ -300,15 +295,7 @@ fn walk_generator(
             let kind = transition.kind;
             coverage.transition_kinds.insert(kind.name());
             if kind == BitcoinTransitionKind::ExtendBelowFinalTip {
-                let (parent_fork, _) = state
-                    .model
-                    .locate(transition.header.prev_blockhash)
-                    .expect("the below-final tip is stored");
-                let parent_work = state.model.fork(parent_fork).tip_work();
-                let new_work = parent_work + model_work(&transition.header);
-                let best_work = state.model.fork(state.model.best_fork).tip_work();
                 coverage.below_final_tip = true;
-                coverage.below_final_tip_would_win |= new_work > best_work;
             }
             let forks_before = state.model.forks.len();
             let best_before = state.model.best_fork;
@@ -440,7 +427,7 @@ fn machine_generator_exercises_the_bar() {
     let mut positive_expected_advance = false;
     let mut trusted = false;
     let mut trusted_moved = false;
-    let mut dead_fork_kept = false;
+    let mut dead_fork_pruned = false;
 
     for _ in 0..128 {
         let history = history_strategy()
@@ -473,6 +460,13 @@ fn machine_generator_exercises_the_bar() {
                 RskeAction::BtcTrustBestChain => false,
             };
             let trusted_action = matches!(&transition, RskeAction::BtcTrustBestChain);
+            let before_rows: Vec<(u64, usize)> = state
+                .model
+                .forks
+                .iter()
+                .flatten()
+                .map(|fork| (fork.id, fork.rows.len()))
+                .collect();
             state = <RskeMachine as ReferenceStateMachine>::apply(state, &transition);
 
             let connected = matches!(
@@ -480,15 +474,26 @@ fn machine_generator_exercises_the_bar() {
                 Prediction::Chain(BitcoinPrediction::Connected { .. })
             );
             if state.model.final_height > before_final {
+                // The advance must leave no fork that reaches the final block
+                // without containing it, and at least one move must actually
+                // remove rows or a whole fork.
                 let dead = state.model.forks.iter().flatten().any(|fork| {
                     fork.id != state.model.best_fork
+                        && fork.tip_height() >= state.model.final_height
                         && !state.model.contains(
                             fork.id,
                             state.model.final_height,
                             state.model.final_hash,
                         )
                 });
-                dead_fork_kept |= dead;
+                assert!(!dead, "an advance kept a fork below the final block");
+                let pruned = before_rows.iter().any(|(id, len)| {
+                    match state.model.forks.get(*id as usize).and_then(Option::as_ref) {
+                        None => true,
+                        Some(fork) => fork.rows.len() < *len,
+                    }
+                });
+                dead_fork_pruned |= pruned;
             }
             if trusted_action {
                 trusted = true;
@@ -526,5 +531,8 @@ fn machine_generator_exercises_the_bar() {
         trusted_moved,
         "the trusted advance never moved the final block"
     );
-    assert!(dead_fork_kept, "no advance kept a dead fork");
+    assert!(
+        dead_fork_pruned,
+        "no advance pruned a fork below the final block"
+    );
 }

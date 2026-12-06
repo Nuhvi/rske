@@ -441,6 +441,9 @@ fn core_from_history_with(
         txn.rebuild_canonical(history.best_fork)?;
         txn.set_best_fork(history.best_fork)?;
         txn.set_final_block(history.final_height, history.final_hash)?;
+        // The store would have pruned every fork the final block excludes
+        // when it advanced. Seed the same post-prune tree the model expects.
+        txn.prune_to_final_block(history.final_height, history.final_hash)?;
         if let Some(now) = history.caller_clock {
             txn.set_caller_clock_mark(now)?;
         }

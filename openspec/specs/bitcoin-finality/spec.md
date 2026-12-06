@@ -208,11 +208,14 @@ and SHALL advance it to the target when the target is above it.
 - **WHEN** the network is testnet
 - **THEN** the call advances the final block
 
-### Requirement: [FIN-05] The advance
+### Requirement: [FIN-05] The advance and the prune
 An advance SHALL write the final block atomically. The advance SHALL NOT
-change the final block when the target is at or below the final block or the bar
-fails. A successful advance SHALL change only the final block; every fork and
-header stays.
+change the final block when the target is at or below it or the bar fails. A
+successful advance SHALL prune every fork that excludes the block: keep rows
+before the first divergence from the canonical chain, remove rows from the
+divergence to the tip, and remove a fork with no row left. A fork that contains
+the block SHALL keep every row. No fork SHALL reach the block's height without
+containing it.
 
 #### Scenario: Advance
 - **WHEN** the target is above the final block and the bar passes
@@ -223,6 +226,34 @@ header stays.
 - **THEN** the final block is unchanged
 - **AND** every header the submission added stays
 - **AND** every canonical coinbase is unchanged
+
+#### Scenario: Idempotent
+- **WHEN** an advance runs and a second advance runs at the same tip with the
+  same clock
+- **THEN** the second advance does not move the final block
+
+#### Scenario: Forks pruned at the divergence
+- **WHEN** the advance moves the block past a fork whose chain excludes it
+- **THEN** the fork keeps its rows before its first divergence from the
+  canonical chain
+- **AND** every row from the divergence to the fork tip is gone
+- **AND** a fork that diverged at its first row is gone
+
+#### Scenario: Fork above the block stays
+- **WHEN** a stored fork's chain contains the block and diverges above it
+- **THEN** every one of its rows stays
+
+#### Scenario: Canonical prefix stays
+- **WHEN** a non-best fork's rows are all canonical and its tip is below the
+  block
+- **THEN** the fork and its rows stay
+- **AND** the best chain still resolves through it
+
+#### Scenario: Invariant after the advance
+- **WHEN** an advance, a trusted advance, or an open finishes
+- **THEN** no stored fork reaches the final block's height without containing
+  the final block
+- **AND** the canonical headers and coinbase rows are unchanged
 
 ### Requirement: [FIN-06] Work evidence
 **Source**: [Partition-safe IBD](https://github.com/Nuhvi/partition-safe-ibd)

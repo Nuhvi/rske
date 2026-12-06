@@ -25,9 +25,11 @@
 //! The **Bitcoin final block** is a stored block identity with teeth. A
 //! submission that carries a clock advances it, and [`Core::trust_best_chain`]
 //! advances it without one; those two are the only writers after open. A
-//! submission whose chain does not contain the final block is refused. A move leaves
-//! stored forks in place; the fork gate makes a chain that excludes the block
-//! unwinnable. The bar that a submission must meet is in
+//! submission whose chain does not contain the final block is refused. A move
+//! prunes every fork that excludes the new block: rows from the first
+//! divergence to the tip are removed, and the fork itself goes when no row is
+//! left. A fork above the block, or a canonical prefix the best chain still
+//! resolves through, stays. The bar that a submission must meet is in
 //! [`crate::btc::finality`].
 //!
 //! Deliberate simplifications, stated explicitly so they are easy to revisit:
@@ -529,10 +531,10 @@ impl<M: ClockMode> Core<M> {
         }
 
         if has_chain {
-            // No pruning: the open reconciles the configured checkpoints with
-            // the stored chain and the final block. Rows and forks are left in place.
-            // A dead fork below the final block stays stored but the finality gate
-            // makes it unextendable.
+            // The open reconciles the configured checkpoints with the stored
+            // chain and the final block, then prunes forks the final block has
+            // left behind. That also repairs a store written before the prune
+            // existed; the finality gate already made those forks unextendable.
             let best = txn
                 .best_fork()?
                 .ok_or_else(|| Error::Internal("the store has a chain but no best fork".into()))?;
@@ -557,6 +559,13 @@ impl<M: ClockMode> Core<M> {
                 txn.set_final_block(height, checkpoint.block_hash())?;
             }
             self.validate_final_block_start(&txn)?;
+            // Establish the fork/final-block invariant even when the stored
+            // block did not move: an older store may still hold a dead fork
+            // below it. A refused open drops the transaction and changes
+            // nothing.
+            if let Some((height, hash)) = txn.final_block()? {
+                txn.prune_to_final_block(height, hash)?;
+            }
             #[cfg(test)]
             txn.validate_chain_state()?;
 
@@ -1156,8 +1165,8 @@ impl<M: ClockMode> Core<M> {
 
         // Re-select the best chain by cumulative work (strictly heavier wins).
         // A fork that does not contain the latest checkpoint is ineligible:
-        // the checkpoint selects the chain, and the fork keeps its rows but
-        // cannot become best.
+        // the checkpoint selects the chain, so the fork cannot become best.
+        // Its rows stay until an advance in this same submission prunes them.
         let mut best = txn.best_fork()?.unwrap_or(0);
         let best_work = txn
             .fork_chainwork(best)?
@@ -1198,12 +1207,14 @@ impl<M: ClockMode> Core<M> {
 
         // The advance: a submission that carries a clock may move the Bitcoin
         // final block, in this same transaction. A clockless submission keeps
-        // the final block where it is.
-        if let Some(now) = now {
-            self.advance_final_block_in(&txn, now)?;
-        }
+        // the final block where it is. A move may also prune the fork this
+        // submission just wrote, so the commit check needs the pruned ids.
+        let pruned = match now {
+            Some(now) => self.advance_final_block_in(&txn, now)?.1,
+            None => Vec::new(),
+        };
 
-        txn.validate_committed_state(&[target_fork])?;
+        txn.validate_committed_state(&[target_fork], &pruned)?;
         txn.commit()?;
 
         Ok(SubmitBitcoinOutcome {
@@ -1219,8 +1230,8 @@ impl<M: ClockMode> Core<M> {
     ///
     /// The call takes no clock. It skips the bar, advances the Bitcoin final
     /// block to the confirmation-depth target when that target is above the
-    /// current block, and returns the block. It does not change the
-    /// caller-clock mark.
+    /// current block, prunes the forks the new block excludes, and returns the
+    /// block. It does not change the caller-clock mark.
     pub fn trust_best_chain(&self) -> Result<BtcFinalBlock, Error> {
         match self.apply(crate::Action::TrustBestChain)? {
             crate::Outcome::FinalBlockTrusted(block) => Ok(block),
@@ -1240,7 +1251,8 @@ impl<M: ClockMode> Core<M> {
         let block = stored_block(&txn, best, target)?
             .ok_or_else(|| Error::Internal(format!("the target {target} is not stored")))?;
         txn.set_final_block(block.height, block.hash)?;
-        txn.validate_committed_state(&[])?;
+        let pruned = txn.prune_to_final_block(block.height, block.hash)?;
+        txn.validate_committed_state(&[], &pruned)?;
         txn.commit()?;
         Ok(block)
     }
@@ -1253,12 +1265,17 @@ impl<M: ClockMode> Core<M> {
     /// call but is not persisted.
     /// A target at or below the current block writes nothing more. Otherwise
     /// it compares the chainwork from the final block to the new tip with the bar; a
-    /// short chain keeps the final block where it is.
+    /// short chain keeps the final block where it is. A move prunes every fork
+    /// the new block excludes, in the same transaction.
+    ///
+    /// Returns the resulting block and the ids of the forks the move removed,
+    /// so the caller's commit check can tell a write-then-prune from a lost
+    /// fork.
     pub(crate) fn advance_final_block_in(
         &self,
         txn: &WriteTxn,
         now: u64,
-    ) -> Result<BtcFinalBlock, Error> {
+    ) -> Result<(BtcFinalBlock, Vec<u64>), Error> {
         let (best, tip, first, block, block_work) = open_final_block(txn)?;
         let caller_clock_mark = txn.caller_clock_mark()?;
         let effective = effective_clock(now, caller_clock_mark, chain_time_at(txn, best, tip)?);
@@ -1268,16 +1285,17 @@ impl<M: ClockMode> Core<M> {
 
         let target = standard_target(txn, best, tip, first, self.config.final_confirmations)?;
         if !is_above_final_block(target, block.height) {
-            return Ok(block);
+            return Ok((block, Vec::new()));
         }
         let received = received_work(txn, best, block.height, tip)?;
         if !work_meets(received, self.expected_bar(block, block_work, effective)) {
-            return Ok(block);
+            return Ok((block, Vec::new()));
         }
         let next = stored_block(txn, best, target)?
             .ok_or_else(|| Error::Internal(format!("the target {target} is not stored")))?;
         txn.set_final_block(next.height, next.hash)?;
-        Ok(next)
+        let pruned = txn.prune_to_final_block(next.height, next.hash)?;
+        Ok((next, pruned))
     }
 
     /// The bar for a submission at `effective`, in hashes.
@@ -2735,10 +2753,12 @@ mod tests {
         Ok(())
     }
 
-    /// A final block move keeps dead forks. It no longer trims them; the fork gate
-    /// makes a chain below the final block unwinnable and unextendable.
+    /// A final block move prunes a dead fork and its child.
+    ///
+    /// Both forks exclude the new block, so both lose every row and the tree
+    /// keeps only the canonical chain.
     #[test]
-    fn a_mark_move_keeps_dead_forks() -> anyhow::Result<()> {
+    fn a_mark_move_prunes_dead_forks() -> anyhow::Result<()> {
         let chain = Core::try_new(
             crate::Config::in_memory(Network::Regtest)
                 .with_final_confirmations(0)
@@ -2755,23 +2775,61 @@ mod tests {
         // Fork B of A from a[1] (height 6), two rows to height 7.
         let b = easy_chain(&a[1], 2, 40);
         chain.submit_clockless(&b)?;
+        assert_eq!(chain.store.read()?.fork_count()?, 3);
 
         // A submission with a clock advances the block along the canonical root
-        // chain. The forks are left in place.
+        // chain and prunes both forks.
         let more = easy_chain(&root[9], 1, 1);
         chain.submit_bitcoin_headers(&more, NOW)?;
         assert_eq!(chain.btc_final_block()?.map(|b| b.height), Some(11));
-        assert!(chain.locate(&a[0].block_hash())?.is_some());
-        assert!(chain.locate(&b[0].block_hash())?.is_some());
-        assert_eq!(chain.store.read()?.fork_count()?, 3);
+        assert_eq!(chain.locate(&a[0].block_hash())?, None);
+        assert_eq!(chain.locate(&b[0].block_hash())?, None);
+        assert_eq!(chain.store.read()?.fork_count()?, 1);
+        chain.validate_chain_state()?;
 
-        // Extending a fork whose tip is below the final block is refused.
+        // Extending a pruned fork's tip is no longer a known ancestor.
         let dead_child = easy_chain(&b[1], 1, 60);
         let err = chain.submit_bitcoin_headers(&dead_child, NOW).unwrap_err();
+        assert!(matches!(err, Error::UnknownAncestor(_)), "got {err:?}");
+        Ok(())
+    }
+
+    /// A written fork that vanished without a prune still fails closed.
+    ///
+    /// A missing fork is legitimate only when the same transaction's finality
+    /// advance removed it. The commit check must reject any other missing
+    /// written fork instead of silently accepting the loss.
+    #[test]
+    fn a_written_fork_that_vanishes_without_a_prune_is_rejected() -> anyhow::Result<()> {
+        let chain = Core::try_new(
+            crate::Config::in_memory(Network::Regtest)
+                .with_final_confirmations(0)
+                .with_checkpoints(&[(0, mine_genesis(0))]),
+        )?;
+        let root = easy_chain(&canonical(&chain, 0), 10, 1);
+        chain.submit_clockless(&root)?;
+        // A fork from root[3] (height 4), five rows to height 8.
+        let fork_rows = easy_chain(&root[3], 5, 20);
+        chain.submit_clockless(&fork_rows)?;
+        let fork = chain
+            .locate(&fork_rows[0].block_hash())?
+            .expect("the fork row is stored")
+            .0;
+
+        let txn = chain.store.write()?;
+        let block = canonical(&chain, 10);
+        txn.set_final_block(10, block.block_hash())?;
+        let pruned = txn.prune_to_final_block(10, block.block_hash())?;
         assert!(
-            matches!(err, Error::ForkBelowFinalized { .. }),
-            "got {err:?}"
+            pruned.contains(&fork),
+            "the advance must prune the excluded fork"
         );
+
+        let err = txn
+            .validate_committed_state(&[fork], &[])
+            .expect_err("a missing written fork outside the pruned set must fail");
+        assert!(matches!(err, Error::Internal(_)), "got {err:?}");
+        txn.validate_committed_state(&[fork], &pruned)?;
         Ok(())
     }
 

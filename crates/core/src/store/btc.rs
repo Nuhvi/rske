@@ -505,6 +505,35 @@ macro_rules! btc_read_methods {
             Ok(self.final_block()?.map(|(height, _)| height))
         }
 
+        /// Every fork that reaches the final block's height must contain it.
+        ///
+        /// A fork whose chain excludes the final block cannot win or be
+        /// extended past the fork gate, so keeping rows at or above the final
+        /// block only retains state that no reader can use. The advance prunes
+        /// those rows (and the fork, when no row is left). This check is the
+        /// invariant that makes the prune safe: a fork may sit entirely below
+        /// the final block only when its rows are a canonical prefix, which
+        /// `prune_to_final_block` keeps for ancestor resolution.
+        #[allow(dead_code)] // both transaction types; production uses it on the writer, tests read it from a snapshot
+        pub(crate) fn validate_final_fork_gate(&self) -> Result<(), Error> {
+            let Some((final_height, final_hash)) = self.final_block()? else {
+                return Ok(());
+            };
+            for (fork, meta) in self.all_forks()? {
+                if meta.tip_height < final_height {
+                    continue;
+                }
+                let at = self.header_at(fork, final_height)?;
+                if at.map(|header| header.block_hash()) != Some(final_hash) {
+                    return Err(Error::Internal(format!(
+                        "fork {fork} reaches the final block height {final_height} but does not \
+                         contain the final block {final_hash}"
+                    )));
+                }
+            }
+            Ok(())
+        }
+
         /// The best-chain block hash at `height`, if the canonical index holds
         /// one. A gap below the highest checkpoint is not an error: the store
         /// is sparse there by design.
@@ -550,6 +579,11 @@ macro_rules! btc_read_methods {
                 }
                 return Ok(());
             };
+
+            // A fork that reaches the final block must contain it. The prune
+            // establishes this on every advance; this catches a store written
+            // by an older version or corrupted outside the Core.
+            self.validate_final_fork_gate()?;
 
             let best_meta = self
                 .fork_meta(best)?
@@ -858,7 +892,7 @@ impl WriteTxn {
     /// transaction wrote. The full row scan is [`validate_chain_state`],
     /// which is test/debug-only.
     pub(crate) fn validate_open_state(&self) -> Result<(), Error> {
-        self.validate_state(None)
+        self.validate_state(None, &[])
     }
 
     /// The per-commit structural check: the same invariants as
@@ -868,11 +902,19 @@ impl WriteTxn {
     /// A fork is never rewritten outside the commit that writes it, so a
     /// fork the transaction did not touch cannot become heavier than the
     /// best fork. The open proves the whole set once per process.
-    pub(crate) fn validate_committed_state(&self, touched: &[u64]) -> Result<(), Error> {
-        self.validate_state(Some(touched))
+    ///
+    /// `pruned` names the forks the same transaction's finality advance
+    /// removed. A written fork may be missing only when it is in that set;
+    /// any other missing fork means the transaction lost state it wrote.
+    pub(crate) fn validate_committed_state(
+        &self,
+        touched: &[u64],
+        pruned: &[u64],
+    ) -> Result<(), Error> {
+        self.validate_state(Some(touched), pruned)
     }
 
-    fn validate_state(&self, touched: Option<&[u64]>) -> Result<(), Error> {
+    fn validate_state(&self, touched: Option<&[u64]>, pruned: &[u64]) -> Result<(), Error> {
         let Some(best) = self.best_fork()? else {
             return Ok(());
         };
@@ -951,9 +993,19 @@ impl WriteTxn {
                     if fork == best {
                         continue;
                     }
-                    let meta = self.fork_meta(fork)?.ok_or_else(|| {
-                        Error::Internal(format!("the written fork {fork} has no metadata"))
-                    })?;
+                    // The finality advance in this same transaction may have
+                    // pruned a touched fork because the new final block
+                    // excludes it. That is the only valid way for a written
+                    // fork to disappear, so a missing fork outside `pruned`
+                    // still fails closed.
+                    let Some(meta) = self.fork_meta(fork)? else {
+                        if pruned.contains(&fork) {
+                            continue;
+                        }
+                        return Err(Error::Internal(format!(
+                            "the written fork {fork} has no metadata and was not pruned"
+                        )));
+                    };
                     if eligible(fork)? && meta.tip_work > best_work {
                         return Err(Error::Internal(format!(
                             "fork {fork} carries more work than the best fork {best}"
@@ -983,6 +1035,10 @@ impl WriteTxn {
                     "the final block {final_height} is below the latest checkpoint {latest}"
                 )));
             }
+            // No fork may reach the final block height without carrying the
+            // final block. The advance prunes those forks in the same
+            // transaction; a committed state that still has one is invalid.
+            self.validate_final_fork_gate()?;
         }
         if let Some((height, checkpoint)) = latest_checkpoint
             && self.canonical_at(height)? != Some(checkpoint.block_hash())
@@ -1216,6 +1272,149 @@ impl WriteTxn {
         entries: &[(u64, BitcoinHeader)],
     ) -> Result<(), Error> {
         self.insert_checkpoints(entries)
+    }
+
+    /// Drop every fork and row that cannot be on a chain containing the final
+    /// block.
+    ///
+    /// The best chain must contain `hash` at `height`; the caller has just
+    /// moved the final block onto it. Every other fork either contains the
+    /// same block (it may diverge above it and stay extendable) or excludes it.
+    /// An excluding fork loses every row from its first divergence from the
+    /// canonical chain to its tip; when it diverged at its forkpoint, no row
+    /// is left and the fork is removed. A fork with no divergence is a
+    /// canonical prefix (an ancestor of the best chain), so it is kept: the
+    /// canonical read still resolves through it below its tip.
+    ///
+    /// Only non-canonical rows are deleted. The canonical index, the best fork,
+    /// the checkpoint table and the coinbase rows are untouched.
+    ///
+    /// Returns the ids of the forks it removed. A partially pruned fork keeps
+    /// its id, so a commit's touched-fork check can still find it.
+    pub(crate) fn prune_to_final_block(
+        &self,
+        height: u64,
+        hash: BlockHash,
+    ) -> Result<Vec<u64>, Error> {
+        let Some(best) = self.best_fork()? else {
+            return Err(Error::Internal(
+                "the final block moved without a best chain".into(),
+            ));
+        };
+        if !self.fork_contains(best, height, hash)? {
+            return Err(Error::Internal(format!(
+                "the best chain does not contain the final block {hash} at {height}"
+            )));
+        }
+        let first_stored = self.fork_meta(0)?.map_or(0, |meta| meta.forkpoint);
+
+        // Descending id: a child is pruned before its parent. A surviving
+        // child always implies its parent contains the final block (or is a
+        // canonical prefix), so a parent is never removed from under it.
+        let mut forks = self.all_forks()?;
+        forks.sort_by_key(|(fork, _)| std::cmp::Reverse(*fork));
+        let mut removed = Vec::new();
+        for (fork, meta) in forks {
+            if fork == best || self.fork_contains(fork, height, hash)? {
+                continue;
+            }
+            // The first height whose block on this fork's chain differs from
+            // the canonical block there. Below its forkpoint the chain resolves
+            // through the ancestors, so a shared prefix compares equal and is
+            // kept: the canonical chain needs those rows. A divergence below
+            // the forkpoint forces the fork's own first row to differ too, so
+            // starting at the forkpoint cannot miss one and skips the dead
+            // ancestor range.
+            let start = first_stored.max(meta.forkpoint);
+            let mut divergence = None;
+            for h in start..=meta.tip_height {
+                let here = self.header_at(fork, h)?.map(|header| header.block_hash());
+                let canonical = self.header_at(best, h)?.map(|header| header.block_hash());
+                if here != canonical {
+                    divergence = Some(h);
+                    break;
+                }
+            }
+            let Some(first) = divergence else {
+                // Every surviving row is canonical. Keep the fork so a caller
+                // can still resolve the shared prefix.
+                continue;
+            };
+            let from = first.max(meta.forkpoint);
+            self.remove_fork_rows(fork, from, meta.tip_height)?;
+            if from == meta.forkpoint {
+                let mut forks = self.txn.open_table(BTC_FORKS)?;
+                forks.remove(fork)?;
+                removed.push(fork);
+                continue;
+            }
+            // Keep the rows below the divergence and move the tip to the last
+            // kept row.
+            let mut meta = meta;
+            meta.tip_height = from - 1;
+            meta.tip_hash = self
+                .header_at(fork, from - 1)?
+                .ok_or_else(|| Error::Internal(format!("no kept row below {from}")))?
+                .block_hash();
+            meta.tip_work = self.work_at(fork, from - 1)?.ok_or_else(|| {
+                Error::Internal(format!("no work at the pruned tip {}", from - 1))
+            })?;
+            let mut forks = self.txn.open_table(BTC_FORKS)?;
+            forks.insert(fork, meta)?;
+        }
+        Ok(removed)
+    }
+
+    /// Whether `fork`'s chain has `hash` at `height`. A fork whose tip is below
+    /// `height` does not reach it.
+    fn fork_contains(&self, fork: u64, height: u64, hash: BlockHash) -> Result<bool, Error> {
+        let Some(meta) = self.fork_meta(fork)? else {
+            return Ok(false);
+        };
+        if meta.tip_height < height {
+            return Ok(false);
+        }
+        Ok(self
+            .header_at(fork, height)?
+            .is_some_and(|header| header.block_hash() == hash))
+    }
+
+    /// Delete every row of `fork` in `from..=tip`.
+    fn remove_fork_rows(&self, fork: u64, from: u64, tip: u64) -> Result<(), Error> {
+        if tip < from {
+            return Ok(());
+        }
+        let rows: Vec<(u64, BlockHash)> = {
+            let headers = self.txn.open_table(BTC_HEADERS)?;
+            let mut out = Vec::new();
+            for item in headers.range((fork, from)..=(fork, tip))? {
+                let (key, row) = item?;
+                out.push((key.value().1, row.value().header.block_hash()));
+            }
+            out
+        };
+        for (height, hash) in rows {
+            self.remove_header_row(fork, height, hash)?;
+        }
+        Ok(())
+    }
+
+    fn remove_header_row(&self, fork: u64, height: u64, hash: BlockHash) -> Result<(), Error> {
+        // The prune must never delete a row the canonical index still names.
+        // If it tries to, the store is inconsistent: fail closed instead of
+        // leaving a dangling canonical entry.
+        if self.canonical_at(height)? == Some(hash) {
+            return Err(Error::Internal(format!(
+                "the prune would remove the canonical header {hash} at {height}"
+            )));
+        }
+        {
+            let mut headers = self.txn.open_table(BTC_HEADERS)?;
+            headers.remove((fork, height))?;
+        }
+        let mut hash_loc = self.txn.open_table(BTC_HASH_LOC)?;
+        hash_loc.remove(hash.as_byte_array().as_slice())?;
+        Ok(())
     }
 
     /// Store (or replace) the canonical coinbase at `height`.

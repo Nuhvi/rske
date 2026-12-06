@@ -254,9 +254,10 @@ between trusted checkpoints. Two forks SHALL not share a first hash.
 ### Requirement: [BTC-08] Headers and work
 The submission SHALL add each new header at its height on the target fork,
 with its cumulative work. The work SHALL be the parent's work plus the work of
-the new headers. Adding the new headers SHALL remove no header. An open and an
-advance SHALL remove no header or fork. A fork that does not become best SHALL
-keep its headers and its fork.
+the new headers. Adding the new headers SHALL remove no header. An advance or
+an open MAY remove a fork and its non-canonical rows when the final block
+excludes it; canonical headers and coinbase rows stay. A fork that stays
+stored keeps its headers.
 
 #### Scenario: Cumulative work
 - **WHEN** a submission adds a run above a parent
@@ -267,7 +268,7 @@ keep its headers and its fork.
 - **WHEN** a submission adds headers on a fork that does not become best
 - **THEN** the core keeps those headers and the fork
 
-#### Scenario: No removal
+#### Scenario: No removal on submission
 - **WHEN** a fork becomes best and no advance runs
 - **THEN** the headers of the old best fork stay
 

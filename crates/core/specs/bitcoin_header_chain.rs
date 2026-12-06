@@ -1046,10 +1046,11 @@ fn btc_09_two_ancestor_forks() {
 /// BTC-08/BTC-09: a row on the old branch above the winning child's forkpoint
 /// is not canonical.
 ///
-/// A heavier child fork makes the base trunk a dead branch. The trunk keeps its
-/// rows above the child's forkpoint; the advance no longer trims them. `height_of`
-/// must not report those stale rows as canonical: the RSK checkpoint anchor
-/// rule uses it to decide whether a Bitcoin block is canonical.
+/// A heavier child fork makes the base trunk a dead branch. The final block sits
+/// at the shared checkpoint, so the trunk still contains it and keeps its rows
+/// above the child's forkpoint. `height_of` must not report those stale rows as
+/// canonical: the RSK checkpoint anchor rule uses it to decide whether a
+/// Bitcoin block is canonical.
 #[test]
 fn btc_09_height_of_rejects_a_stale_ancestor_row() {
     let checkpoint = initial_checkpoint();

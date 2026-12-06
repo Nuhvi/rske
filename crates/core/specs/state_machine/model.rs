@@ -124,7 +124,7 @@ impl BitcoinChainModel {
             .collect();
         let best_fork = history.best_fork;
         let tip_height = history.fork(best_fork).tip_height();
-        Self {
+        let mut model = Self {
             network,
             latest_checkpoint: history
                 .checkpoints
@@ -141,7 +141,11 @@ impl BitcoinChainModel {
                 best_fork,
                 tip_height,
             },
-        }
+        };
+        // A seeded history is the state a previous session left. The store
+        // prunes on open, so the model starts from the same post-prune tree.
+        model.prune_to_final_block();
+        model
     }
 
     /// The live fork with `id`.
@@ -267,6 +271,50 @@ impl BitcoinChainModel {
             }
         }
         chain
+    }
+
+    /// Drop every fork the final block leaves behind.
+    ///
+    /// Mirrors the store's prune: a fork that reaches the final block must
+    /// contain it; one that excludes it loses the rows from its first
+    /// divergence and disappears when no row remains. A canonical prefix is
+    /// kept so the best chain still resolves through it.
+    pub(super) fn prune_to_final_block(&mut self) {
+        let first = self.first_stored_height();
+        let best = self.best_fork;
+        let final_height = self.final_height;
+        let final_hash = self.final_hash;
+        let ids: Vec<u64> = self.forks.iter().flatten().map(|fork| fork.id).collect();
+        // Descending id: a dead child is removed before its parent, so a kept
+        // parent is never deleted from under a surviving child.
+        for id in ids.into_iter().rev() {
+            if id == best || self.contains(id, final_height, final_hash) {
+                continue;
+            }
+            let Some(fork) = self.forks[id as usize].as_ref() else {
+                continue;
+            };
+            let mut divergence = None;
+            // A divergence below the forkpoint forces the fork's own first row
+            // to differ too, so the scan may start at the forkpoint.
+            let start = first.max(fork.forkpoint);
+            for height in start..=fork.tip_height() {
+                if self.chain_block(id, height) != self.chain_block(best, height) {
+                    divergence = Some(height);
+                    break;
+                }
+            }
+            let Some(first_diff) = divergence else {
+                continue;
+            };
+            let from = first_diff.max(fork.forkpoint);
+            if from == fork.forkpoint {
+                self.forks[id as usize] = None;
+            } else if let Some(fork) = self.forks[id as usize].as_mut() {
+                fork.rows.retain(|(height, _, _)| *height < from);
+                debug_assert!(!fork.rows.is_empty(), "a kept fork has a prefix");
+            }
+        }
     }
 
     /// Apply one submission to the model.
@@ -473,7 +521,7 @@ impl Case {
             .max(self.model.first_stored_height())
     }
 
-    /// Move the block. Stored forks are left in place.
+    /// Move the block and prune the forks it leaves behind.
     fn advance_block(&mut self, height: u64) {
         let hash = self
             .model
@@ -481,6 +529,7 @@ impl Case {
             .expect("the target is on the best chain");
         self.model.final_height = height;
         self.model.final_hash = hash;
+        self.model.prune_to_final_block();
     }
 
     /// The automatic advance: the clock, then the target, then the bar.

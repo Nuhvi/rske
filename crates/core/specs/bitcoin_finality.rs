@@ -21,9 +21,9 @@
 //! 2.6-year weight and at five years, and from the final block's own header across a
 //! difficulty boundary; the effective clock with 10 rows and with 11, the bar
 //! on the caller-clock mark and on the chain time; the fork gate at the final block,
-//! above it, on a stored fork and on a fork of a fork; the retention of a
-//! dead fork and of a fork above the final block; and coinbase retention across a
-//! move.
+//! above it, on a stored fork and on a fork of a fork; the pruning of a dead
+//! fork and the retention of a fork above the final block; and coinbase
+//! retention across a move.
 //!
 //! The generated history model and the Bitcoin state machine live in
 //! `state_machine/`; this file owns the deterministic FIN scenarios.
@@ -460,11 +460,22 @@ fn fin_01_a_checkpoint_on_another_chain_selects_it() {
         core.locate(&checkpoint.block_hash()).expect("read"),
         Some((other_id, boundary_height))
     );
-    // The old best fork stays stored and heavier, but is ineligible.
+    // The old best fork diverged at its first height and the new final block
+    // excludes it, so the open pruned every one of its rows and the fork.
     let old_tip = *best_run.last().expect("the old best tip");
     assert_eq!(
         core.locate(&old_tip.block_hash()).expect("read"),
-        Some((best_id, CHECKPOINT_HEIGHT + DIFFICULTY_PERIOD + 1))
+        None,
+        "the fork excluded by the adopted checkpoint was not pruned"
+    );
+    assert!(
+        !core
+            .state()
+            .expect("state")
+            .forks
+            .iter()
+            .any(|fork| fork.id == best_id),
+        "the pruned fork stayed in the tree"
     );
 
     // A clocked extension of the selected chain advances the final block.
@@ -492,10 +503,11 @@ fn fin_01_a_checkpoint_on_another_chain_selects_it() {
 
 /// A checkpoint switch must not expose the old chain's cached coinbase tags.
 ///
-/// The open keeps stored rows: there is no pruning. The bulk tag read is the
-/// fast path for the coinbase scan and must agree with `coinbase_tag_at`: a row
-/// whose block is not canonical is missing, not a tag, so the scanner refetches
-/// it instead of using the old chain's tag.
+/// The open may prune the old chain's header rows, but it keeps coinbase rows
+/// and the reads must not surface a stale one. The bulk tag read is the fast
+/// path for the coinbase scan and must agree with `coinbase_tag_at`: a row whose
+/// block is not canonical is missing, not a tag, so the scanner refetches it
+/// instead of using the old chain's tag.
 #[test]
 fn fin_01_a_checkpoint_switch_does_not_report_stale_coinbase_tags() {
     let first = mine(BlockHash::all_zeros(), CHECKPOINT_TIME, 0);
@@ -585,12 +597,20 @@ fn fin_01_a_checkpoint_that_contradicts_the_final_block_is_refused() {
     let final_hash = history
         .chain_block(best_id, final_height)
         .expect("the final block");
-    history.set_final(final_height, final_hash);
 
     let base = mainnet_spec_config()
         .with_final_confirmations(0)
         .with_bar_scale(0.0);
     let core = core_from_history(base.clone(), &history).expect("seeded core");
+    // A store from before the prune could hold a dead fork below a final block
+    // written by a previous advance. Write that legacy state directly so the
+    // reopen still has the fork whose checkpoint contradicts the block.
+    {
+        let txn = core.store.write().expect("write");
+        txn.set_final_block(final_height, final_hash)
+            .expect("block");
+        txn.commit().expect("commit");
+    }
     let before = core.state().expect("state");
     let (core, result) = core.reopen_with(
         base.with_checkpoints(&[(CHECKPOINT_HEIGHT, first), (boundary_height, checkpoint)]),
@@ -834,15 +854,23 @@ fn fin_02_a_tied_tip_below_the_block_is_refused() {
         "the branch must tie the best fork"
     );
 
-    // The final block sits on the trunk, not on the equal-work fork.
+    // The final block sits on the trunk, not on the equal-work fork. Seed the
+    // latest checkpoint and then write the higher block directly: this is a
+    // store from before the prune, where a dead fork can still sit below the
+    // final block and the fork gate must still refuse it.
     let block_height = CHECKPOINT_HEIGHT + 8;
     let block_hash = history
         .chain_block(0, block_height)
         .expect("the trunk block");
-    history.set_final(block_height, block_hash);
 
     let core = core_from_history(mainnet_spec_config().with_final_confirmations(2), &history)
         .expect("seeded core");
+    {
+        let txn = core.store.write().expect("write");
+        txn.set_final_block(block_height, block_hash)
+            .expect("block");
+        txn.commit().expect("commit");
+    }
     assert_eq!(final_block(&core).height, block_height);
     let before = stored_rows(&core);
 
@@ -927,24 +955,24 @@ fn fin_02_a_fork_of_a_fork_above_the_block_extends() {
     );
 }
 
-/// FIN-02: extending a stored fork below the final block is refused.
+/// FIN-02: extending a dead fork below the final block is refused.
 ///
-/// Scenario: Stored fork below the final block. The dead fork stays stored after the
-/// advance; a sibling of its root is below the final block at its forkpoint and is
-/// refused.
+/// Scenario: Stored fork below the final block. The advance prunes the dead
+/// fork's divergent rows and keeps the canonical prefix. A sibling of a kept
+/// prefix row is below the final block at its forkpoint and is refused.
 #[test]
 fn fin_02_a_stored_fork_below_the_block_is_refused() {
     let core = zero_bar_core(2);
     // The root chain: five rows above the checkpoint.
     let root = grow_clockless(&core, 5, 1);
     // A heavier fork from root[2] (height +3): six rows. It wins on work, so
-    // the root chain becomes a dead fork.
+    // the root chain above the divergence becomes a dead fork.
     let fork = extend(&root[2], 6, 20);
     expect_accepted(&core, &fork, None);
     assert_ne!(core.best_fork().expect("read"), Some(0));
 
-    // A clocked submission advances along the new best chain. The dead fork
-    // stays stored.
+    // A clocked submission advances along the new best chain and prunes the
+    // dead fork above its canonical prefix.
     let more = extend(&fork[5], 1, 1);
     expect_accepted(&core, &more, Some(clock_after(10)));
     let block = final_block(&core);
@@ -954,11 +982,16 @@ fn fin_02_a_stored_fork_below_the_block_is_refused() {
     );
 
     assert!(
-        core.locate(&root[4].block_hash()).expect("read").is_some(),
-        "the dead fork stays stored"
+        core.locate(&root[2].block_hash()).expect("read").is_some(),
+        "the canonical prefix stays"
+    );
+    assert_eq!(
+        core.locate(&root[4].block_hash()).expect("read"),
+        None,
+        "the dead fork above the prefix was pruned"
     );
 
-    // A sibling of a dead-fork row: its parent is below the final block.
+    // A sibling of a kept prefix row: its parent is below the final block.
     let sibling = mine(root[2].block_hash(), root[2].time + 1, 55);
     let err = expect_err(&core, &[sibling], None);
     assert!(
@@ -1110,12 +1143,12 @@ fn fin_04_the_trusted_call_works_on_testnet() {
 
 // ── FIN-05: the advance ────────────────────────────────────────────────────
 
-/// FIN-05: a move keeps a dead fork in place.
+/// FIN-05: a move prunes a dead fork at its first divergence.
 ///
-/// The advance no longer trims stored forks. A branch whose chain excludes the
-/// final block stays stored but the fork gate refuses to extend it.
+/// Scenarios: Advance, Forks pruned at the divergence. The dead fork loses
+/// every row and is removed; canonical rows stay.
 #[test]
-fn fin_05_a_move_keeps_a_dead_fork() {
+fn fin_05_a_move_prunes_a_dead_fork() {
     let core = zero_bar_core(2);
     grow_clockless(&core, 10, 1);
     // A dead fork from height +5, five rows to +9.
@@ -1127,29 +1160,200 @@ fn fin_05_a_move_keeps_a_dead_fork() {
     let more = extend(&canonical(&core, CHECKPOINT_HEIGHT + 10), 1, 1);
     expect_accepted(&core, &more, Some(clock_after(11)));
     assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 9);
-    // Every row of the fork stays.
-    assert!(
-        core.locate(&fork[0].block_hash()).expect("read").is_some(),
-        "the dead fork was removed by the move"
+    // Every row of the fork is gone: it diverged at its first height.
+    assert_eq!(
+        core.locate(&fork[0].block_hash()).expect("read"),
+        None,
+        "the dead fork survived the move"
     );
-    assert!(core.locate(&fork[4].block_hash()).expect("read").is_some());
-    // The fork stays in the tree.
-    assert_eq!(core.state().expect("state").forks.len(), 2);
-
-    // Extending it is refused because its chain excludes the final block.
-    let dead_child = mine(fork[4].block_hash(), fork[4].time + 1, 31);
-    let err = core
-        .submit_bitcoin_headers(&[dead_child], clock_after(12))
-        .expect_err("a dead fork below the final block must not extend");
-    assert!(
-        matches!(err, Error::ForkBelowFinalized { .. }),
-        "got {err:?}"
+    assert_eq!(core.locate(&fork[4].block_hash()).expect("read"), None);
+    // With no row left, the fork itself is gone.
+    assert_eq!(
+        core.state().expect("state").forks.len(),
+        1,
+        "the empty fork stayed in the tree"
     );
-
     // The canonical rows stay.
     for height in CHECKPOINT_HEIGHT..=CHECKPOINT_HEIGHT + 11 {
         assert!(core.header_at(height).expect("read").is_some());
     }
+
+    // A header of the pruned fork is no longer a known ancestor.
+    let dead_child = mine(fork[4].block_hash(), fork[4].time + 1, 31);
+    let err = core
+        .submit_bitcoin_headers(&[dead_child], clock_after(12))
+        .expect_err("a pruned fork cannot be extended");
+    assert!(
+        matches!(err, Error::UnknownAncestor(hash) if hash == fork[4].block_hash()),
+        "got {err:?}"
+    );
+}
+
+/// FIN-05: the trusted call prunes a dead fork too.
+///
+/// The automatic and trusted advances share the prune, so a clockless core
+/// cannot keep a fork the block excluded.
+#[test]
+fn fin_05_the_trusted_call_prunes_a_dead_fork() {
+    let core = zero_bar_core(0);
+    grow_clockless(&core, 10, 1);
+    // A dead fork from height +5 to +9, below the new block at +10.
+    let fork = extend(&canonical(&core, CHECKPOINT_HEIGHT + 4), 5, 30);
+    expect_accepted(&core, &fork, None);
+    assert!(core.locate(&fork[0].block_hash()).expect("read").is_some());
+
+    let block = trust(&core);
+    assert_eq!(block.height, CHECKPOINT_HEIGHT + 10);
+    assert_eq!(
+        core.locate(&fork[0].block_hash()).expect("read"),
+        None,
+        "the trusted advance kept the dead fork"
+    );
+    assert_eq!(core.locate(&fork[4].block_hash()).expect("read"), None);
+    assert_eq!(core.state().expect("state").forks.len(), 1);
+}
+
+/// FIN-05: an open prunes a dead fork left by a store that predates the prune.
+///
+/// The block is written directly after seeding, so the store starts in the
+/// shape an older session could leave. The open must remove the excluded fork
+/// before it validates and commits, but keep every canonical row.
+#[test]
+fn fin_05_an_open_prunes_a_legacy_dead_fork() {
+    let anchor = checkpoint();
+    let trunk = seeded_contiguous(anchor, 10, 10);
+    let mut history = History::trunk(CHECKPOINT_HEIGHT, anchor, &trunk);
+    // A dead fork from trunk[4] (height +5), three rows to +8. It stays
+    // lighter than the trunk but reaches the final block's height.
+    let fork = seeded_contiguous(trunk[4], 3, 20);
+    let fork_id = history.add_fork(0, CHECKPOINT_HEIGHT + 5, &fork);
+    history.set_best_heaviest();
+    assert_eq!(history.best_fork, 0, "the trunk is still best");
+
+    let config = mainnet_spec_config()
+        .with_final_confirmations(2)
+        .with_checkpoints(&[(CHECKPOINT_HEIGHT, anchor)]);
+    let core = core_from_history(config.clone(), &history).expect("seeded core");
+    let final_height = CHECKPOINT_HEIGHT + 8;
+    let final_hash = trunk[7].block_hash();
+    {
+        let txn = core.store.write().expect("write");
+        txn.set_final_block(final_height, final_hash)
+            .expect("block");
+        txn.commit().expect("commit");
+    }
+    assert!(
+        core.locate(&fork[0].block_hash()).expect("read").is_some(),
+        "the legacy fork is seeded"
+    );
+
+    let (core, result) = core.reopen_with(config);
+    result.expect("the open repairs the legacy state");
+    assert_eq!(
+        core.locate(&fork[0].block_hash()).expect("read"),
+        None,
+        "the open kept the dead fork"
+    );
+    assert!(
+        !core
+            .state()
+            .expect("state")
+            .forks
+            .iter()
+            .any(|stored| stored.id == fork_id)
+    );
+    for height in CHECKPOINT_HEIGHT..=CHECKPOINT_HEIGHT + 10 {
+        assert!(core.header_at(height).expect("read").is_some());
+    }
+    core.validate_chain_state()
+        .expect("the repaired store is structurally valid");
+}
+
+/// FIN-05: an advance may prune the fork the same submission extended.
+///
+/// The submission extends a losing fork while the clocked advance moves the
+/// block past that fork's divergence on the best chain. The new rows are
+/// accepted at the old block, then pruned by the new block in the same
+/// transaction. The commit must still validate: the touched fork is gone, not
+/// missing.
+#[test]
+fn fin_05_an_advance_can_prune_the_submitted_losing_fork() {
+    let core = zero_bar_core(0);
+    grow_clockless(&core, 10, 1);
+    // A losing fork from height +5, two rows to +6.
+    let fork = extend(&canonical(&core, CHECKPOINT_HEIGHT + 4), 2, 30);
+    expect_accepted(&core, &fork, None);
+    let child = mine(fork[1].block_hash(), fork[1].time + 1, 31);
+
+    // The depth is zero, so the clocked submission moves the block to the best
+    // tip (+10), above the losing fork's divergence, while extending the fork.
+    let outcome = core
+        .submit_bitcoin_headers(&[child], clock_after(10))
+        .expect("the submission and advance commit");
+    assert_eq!(outcome.accepted, 1);
+    assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 10);
+    assert_eq!(
+        core.tip_height().expect("read"),
+        Some(CHECKPOINT_HEIGHT + 10)
+    );
+
+    for header in fork.iter().chain(std::iter::once(&child)) {
+        assert_eq!(
+            core.locate(&header.block_hash()).expect("read"),
+            None,
+            "the submission's dead fork was not pruned"
+        );
+    }
+    assert_eq!(core.state().expect("state").forks.len(), 1);
+    core.validate_chain_state()
+        .expect("write-then-prune is a valid committed state");
+}
+
+/// FIN-05: pruning removes a fork of a dead fork with its parent.
+///
+/// Both forks exclude the final block, so neither survives. The descending
+/// prune order removes the child before the parent and cannot leave an orphan
+/// child or a dangling parent reference.
+#[test]
+fn fin_05_a_move_prunes_a_fork_of_a_dead_fork() {
+    let core = zero_bar_core(2);
+    grow_clockless(&core, 10, 1);
+    // Fork A from canonical height +4, five rows to +9.
+    let fork = extend(&canonical(&core, CHECKPOINT_HEIGHT + 4), 5, 30);
+    expect_accepted(&core, &fork, None);
+    let fork_id = core
+        .locate(&fork[0].block_hash())
+        .expect("read")
+        .expect("the fork is stored")
+        .0;
+    // Fork B of A from A's second row, three rows.
+    let of_fork = extend(&fork[1], 3, 40);
+    expect_accepted(&core, &of_fork, None);
+    let of_fork_id = core
+        .locate(&of_fork[0].block_hash())
+        .expect("read")
+        .expect("the fork of a fork is stored")
+        .0;
+    assert_ne!(fork_id, of_fork_id);
+
+    // The clocked advance prunes both forks.
+    let more = extend(&canonical(&core, CHECKPOINT_HEIGHT + 10), 1, 1);
+    expect_accepted(&core, &more, Some(clock_after(11)));
+    assert_eq!(final_block(&core).height, CHECKPOINT_HEIGHT + 9);
+    for header in fork.iter().chain(of_fork.iter()) {
+        assert_eq!(
+            core.locate(&header.block_hash()).expect("read"),
+            None,
+            "a dead fork row survived"
+        );
+    }
+    let state = core.state().expect("state");
+    assert!(state.forks.iter().all(|stored| stored.id != fork_id));
+    assert!(state.forks.iter().all(|stored| stored.id != of_fork_id));
+    assert_eq!(state.forks.len(), 1);
+    // The store still passes its structural invariant.
+    core.validate_chain_state()
+        .expect("the pruned tree is structurally valid");
 }
 
 /// FIN-05: a fork above the final block survives the move.

@@ -59,13 +59,15 @@ in 2014; a clocked mainnet open refuses a spine whose final block is before
 2014, so it must reach a post-2014 checkpoint. A clockless core is exempt: it
 never runs the bar and advances only on explicit trust.
 
-A submission whose chain does not contain the final block is refused. A caller
-with no clock, such as one that proves the chain inside a ZK prover, opens a
-`Core<Clockless>`: its header submissions skip the future-time check and the
-automatic advance. It can call `trust_best_chain()` to advance the block to the
-same depth explicitly, without the bar. That call is also available to a
-clocked core. The bar is a mainnet rule: a test network gets a zero bar, so the
-depth alone decides there.
+A submission whose chain does not contain the final block is refused. An
+advance prunes a fork the new block excludes, up to its first divergence from
+the canonical chain; a fork above the block, or a canonical prefix, stays. A
+caller with no clock, such as one that proves the chain inside a ZK prover,
+opens a `Core<Clockless>`: its header submissions skip the future-time check
+and the automatic advance. It can call `trust_best_chain()` to advance the
+block to the same depth explicitly, without the bar. That call is also
+available to a clocked core. The bar is a mainnet rule: a test network gets a
+zero bar, so the depth alone decides there.
 
 See [Partition-safe IBD](https://github.com/Nuhvi/partition-safe-ibd) for the
 derivation and the backtest of the bar and the margin.

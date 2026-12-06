@@ -244,12 +244,17 @@ the fork and checkpoint rules; the live cases own the finality bar and the fork
 gate. The deterministic scenarios own the exact boundaries.
 
 The chain machine also checks the store's own structural invariants after every
-step (I15), with one negative control per observation. The same rule applies to
-the open and to canonical reads: decide which chain is authoritative, validate
-against it before mutating or reading, and let the validator prove the result
-instead of relying on a post-hoc guard. The open and the finality advance leave
-stored rows and forks in place; the latest checkpoint and finality gates, not deletion, are
-what make a dead fork unwinnable.
+step (I15), with one negative control per observation, and the fork/final-block
+invariant (I16): no fork may reach the final block height without containing
+it. The same rule applies to the open and to canonical reads: decide which
+chain is authoritative, validate against it before mutating or reading, and let
+the validator prove the result instead of relying on a post-hoc guard. An open
+and a finality advance prune only a fork the final block excludes: rows from
+its first divergence to its tip go, and the fork goes with them when no row is
+left. A fork above the block survives, and a canonical prefix survives because
+the best chain still resolves through it. The latest checkpoint and finality
+gates remain the rules that make a fork unwinnable; the prune only reclaims the
+state those gates have already excluded.
 
 Two fixture strategies are worth reusing. The finality fixture's anchor is an
 easy target, so the production bar scale truncates to zero; `with_bar_scale`
